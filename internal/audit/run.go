@@ -588,6 +588,7 @@ const alertSeverity = 7
 // reflects the whole run.
 func (r *runner) decide() {
 	complete := !r.partial
+	now := r.now()
 	for _, a := range r.accounts {
 		switch {
 		case a.deleted:
@@ -598,7 +599,7 @@ func (r *runner) decide() {
 			a.dec = Decide(Input{
 				User: a.user, Privileged: a.privileged, Breached: a.breached, Excepted: a.excepted,
 				InRotateGroup: a.inGroup, RunComplete: complete, Flag: a.flag, Known: a.known,
-				NoPassword: a.noPassword,
+				NoPassword: a.noPassword, PwdExpired: PasswordExpired(a.user, now),
 			})
 		}
 	}

@@ -20,7 +20,7 @@ const (
 	uacPwdNeverExp   = 0x10000
 	inChainOID       = "1.2.840.113556.1.4.1941"
 	uacBitAndOID     = "1.2.840.113556.1.4.803"
-	userAttrList     = "objectGUID,sAMAccountName,distinguishedName,userAccountControl,pwdLastSet,adminCount,servicePrincipalName"
+	userAttrList     = "objectGUID,sAMAccountName,distinguishedName,userAccountControl,pwdLastSet,adminCount,servicePrincipalName,msDS-UserPasswordExpiryTimeComputed"
 	dialTimeout      = 15 * time.Second
 	requestTimeout   = 5 * time.Minute
 	defaultLDAPSPort = "636"
@@ -280,11 +280,16 @@ func entryToUser(e *ldap.Entry) (User, error) {
 	if err != nil {
 		return User{}, fmt.Errorf("ad: %s: pwdLastSet missing or invalid", e.DN)
 	}
+	exp, expErr := strconv.ParseInt(e.GetAttributeValue("msDS-UserPasswordExpiryTimeComputed"), 10, 64)
+	if expErr != nil {
+		exp = 0
+	}
 	return User{
 		GUID: g, SAM: e.GetAttributeValue("sAMAccountName"), DN: e.DN,
 		Enabled: uac&uacDisabled == 0, PwdNeverExpires: uac&uacPwdNeverExp != 0,
 		PwdLastSet: pls, AdminCount: e.GetAttributeValue("adminCount") == "1",
-		HasSPN: len(e.GetAttributeValues("servicePrincipalName")) > 0,
+		HasSPN:    len(e.GetAttributeValues("servicePrincipalName")) > 0,
+		PwdExpiry: exp, PwdExpiryUnknown: expErr != nil,
 	}, nil
 }
 

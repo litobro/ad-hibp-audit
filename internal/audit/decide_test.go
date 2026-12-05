@@ -121,3 +121,27 @@ func TestDecideNoReset(t *testing.T) {
 		t.Fatalf("retry: %+v", d)
 	}
 }
+
+func TestPasswordExpired(t *testing.T) {
+	now := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	cases := []struct {
+		u    ad.User
+		want bool
+	}{
+		{ad.User{PwdExpiry: FileTime(now)}, true}, // <= now
+		{ad.User{PwdExpiry: FileTime(now.Add(-time.Hour))}, true},
+		{ad.User{PwdExpiry: FileTime(now.Add(time.Second))}, false},
+		{ad.User{PwdExpiry: 0}, false},                  // never expires
+		{ad.User{PwdExpiry: 0x7FFFFFFFFFFFFFFF}, false}, // never expires
+		{ad.User{PwdExpiryUnknown: true}, true},         // unreadable: stricter
+	}
+	for i, c := range cases {
+		if got := PasswordExpired(c.u, now); got != c.want {
+			t.Errorf("case %d: got %v", i, got)
+		}
+	}
+	d := Decide(Input{Known: true, User: ad.User{Enabled: true, PwdLastSet: 5}, Breached: true, PwdExpired: true})
+	if d.Action != Flag || !d.NoReset || reasonCode(d) != "already_expired" {
+		t.Fatalf("expired: %+v", d)
+	}
+}

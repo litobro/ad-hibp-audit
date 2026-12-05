@@ -3,6 +3,7 @@
 package audit
 
 import (
+	"math"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
@@ -55,6 +56,10 @@ type Input struct {
 	// NoPassword is true when replication returned no unicodePwd. Such an
 	// account is never cleared or closed as clean (fail closed).
 	NoPassword bool
+	// PwdExpired is true when the password has already expired (or its
+	// expiry could not be read): writing -1 would make it valid again, so
+	// the account only goes into the rotate group.
+	PwdExpired bool
 }
 
 // Decision is the engine's verdict. Severity 0 means the event's default.
@@ -63,9 +68,41 @@ type Decision struct {
 	Event    int
 	Reason   string
 	Severity int
-	// NoReset is set on Flag/EnforceRetry when pwdLastSet is already 0, so
-	// the runner must not write -1 (group add only).
+	// NoReset is set on Flag/EnforceRetry when pwdLastSet is already 0 or
+	// the password has already expired, so the runner must not write -1
+	// (group add only).
 	NoReset bool
+}
+
+// Reasons for a Flag or EnforceRetry that must not write -1.
+const (
+	reasonPwdZero = "no-reset: pwdLastSet already 0, group add only"
+	reasonExpired = "group add only: password had already expired"
+)
+
+// noReset returns the reason the -1 write must be skipped, or "".
+func noReset(in Input) string {
+	switch {
+	case in.User.PwdLastSet == 0:
+		return reasonPwdZero
+	case in.PwdExpired:
+		return reasonExpired
+	}
+	return ""
+}
+
+// PasswordExpired reports whether u's password had expired at now, from
+// msDS-UserPasswordExpiryTimeComputed. 0 and 0x7FFFFFFFFFFFFFFF mean it
+// never expires; an unreadable value counts as expired (group add only is
+// the stricter choice).
+func PasswordExpired(u ad.User, now time.Time) bool {
+	if u.PwdExpiryUnknown {
+		return true
+	}
+	if u.PwdExpiry == 0 || u.PwdExpiry == math.MaxInt64 {
+		return false
+	}
+	return u.PwdExpiry <= FileTime(now)
 }
 
 // changeTolerance is added to the flag time before comparing. The tool's own
@@ -180,9 +217,8 @@ func Decide(in Input) Decision {
 		return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged", Severity: privilegedSeverity}
 	}
 	d := Decision{Action: Flag, Event: evFlagged}
-	if in.User.PwdLastSet == 0 {
-		d.Reason = "no-reset: pwdLastSet already 0, group add only"
-		d.NoReset = true
+	if why := noReset(in); why != "" {
+		d.Reason, d.NoReset = why, true
 	}
 	return d
 }
@@ -194,7 +230,7 @@ func decideFlagged(in Input, f *state.Flag, priv bool) Decision {
 			// Privileged accounts get no grace: group add only, no -1 retry.
 			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged", Severity: privilegedSeverity}
 		case in.Breached:
-			return Decision{Action: EnforceRetry, Event: evEnforceErr, Reason: "enforce failed, retrying", NoReset: in.User.PwdLastSet == 0}
+			return Decision{Action: EnforceRetry, Event: evEnforceErr, Reason: "enforce failed, retrying", NoReset: noReset(in) != ""}
 		case in.RunComplete:
 			return Decision{Action: Clear, Event: evCleared, Reason: "clean"}
 		}

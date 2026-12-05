@@ -511,6 +511,9 @@ func reasonCode(d Decision) string {
 	case FlagNoGrace:
 		return "privileged"
 	case Flag:
+		if d.Reason == reasonExpired {
+			return "already_expired"
+		}
 		if d.NoReset {
 			return "no_reset"
 		}

@@ -1487,3 +1487,65 @@ func TestRunReportOnlyWouldBeScopeFailsClosed(t *testing.T) {
 		t.Fatalf("summary = %+v", s)
 	}
 }
+
+// --- already-expired passwords (I-3) ---
+
+func TestRunExpiredPasswordGroupAddOnly(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, 400*24*time.Hour, func(u *ad.User) { u.PwdExpiry = FileTime(runNow.Add(-24 * time.Hour)) })
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 {
+		t.Fatalf("-1 written over an expired password: %v", e.dir.Calls)
+	}
+	if !e.members()[u.GUID] {
+		t.Fatal("not added to the rotate group")
+	}
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || !f.ExpiresAt.Equal(f.FlaggedAt) || !f.FlaggedAt.Equal(runNow) {
+		t.Fatalf("flag = %+v", f)
+	}
+	ev := e.bus.byID(events.EvFlagged)
+	if len(ev) != 1 || ev[0].Fields["reason"] != "already_expired" {
+		t.Fatalf("1100 = %+v", ev)
+	}
+}
+
+func TestRunExpiryUnreadableGroupAddOnly(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, 90*24*time.Hour, func(u *ad.User) { u.PwdExpiryUnknown = true })
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 {
+		t.Fatalf("-1 written with an unreadable expiry: %v", e.dir.Calls)
+	}
+	if !e.members()[u.GUID] {
+		t.Fatal("not added to the rotate group")
+	}
+}
+
+func TestRunNotExpiredStillResets(t *testing.T) {
+	for _, exp := range []int64{FileTime(runNow.Add(24 * time.Hour)), 0, 0x7FFFFFFFFFFFFFFF} {
+		e := newEnv(t)
+		e.setMode(state.ModeEnforced, 1)
+		e.markBacklogDone()
+		u := e.addUser(true, 90*24*time.Hour, func(u *ad.User) { u.PwdExpiry = exp })
+		e.mustRun(Nightly)
+		if callIndex(e.dir.Calls, "pwdlastset") < 0 || !e.members()[u.GUID] {
+			t.Fatalf("expiry %d: calls %v, want -1 then group add", exp, e.dir.Calls)
+		}
+	}
+}
+
+func TestRunEnforceRetryExpiredNoReset(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 400*24*time.Hour, func(u *ad.User) { u.PwdExpiry = FileTime(runNow.Add(-time.Hour)) })
+	e.flagged(u, runNow.Add(-24*time.Hour), state.StatusEnforceFailed)
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 || !e.members()[u.GUID] {
+		t.Fatalf("retry over an expired password: calls %v", e.dir.Calls)
+	}
+}

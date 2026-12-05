@@ -179,3 +179,37 @@ func TestReadUserFilterIsUsersOnly(t *testing.T) {
 		t.Fatalf("filter %q", f)
 	}
 }
+
+func TestEntryToUserPasswordExpiry(t *testing.T) {
+	base := map[string][]string{"userAccountControl": {"512"}, "pwdLastSet": {"133000000000000000"}}
+	cases := []struct {
+		val     []string // nil: attribute absent
+		want    int64
+		unknown bool
+	}{
+		{[]string{"134000000000000000"}, 134000000000000000, false},
+		{[]string{"0"}, 0, false},
+		{[]string{"9223372036854775807"}, 9223372036854775807, false},
+		{nil, 0, true},
+		{[]string{"zz"}, 0, true},
+	}
+	for i, c := range cases {
+		attrs := map[string][]string{}
+		for k, v := range base {
+			attrs[k] = v
+		}
+		if c.val != nil {
+			attrs["msDS-UserPasswordExpiryTimeComputed"] = c.val
+		}
+		u, err := entryToUser(entry("CN=u,DC=x", attrs, guid16(1)))
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		if u.PwdExpiry != c.want || u.PwdExpiryUnknown != c.unknown {
+			t.Errorf("case %d: expiry %d unknown %v, want %d %v", i, u.PwdExpiry, u.PwdExpiryUnknown, c.want, c.unknown)
+		}
+	}
+	if !strings.Contains(userAttrList, "msDS-UserPasswordExpiryTimeComputed") {
+		t.Error("user reads do not request msDS-UserPasswordExpiryTimeComputed")
+	}
+}

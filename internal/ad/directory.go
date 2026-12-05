@@ -21,6 +21,12 @@ type User struct {
 	PwdLastSet      int64 // FILETIME; 0 = must change at next logon
 	AdminCount      bool
 	HasSPN          bool
+	// PwdExpiry is msDS-UserPasswordExpiryTimeComputed (FILETIME). 0 and
+	// 0x7FFFFFFFFFFFFFFF mean the password never expires.
+	PwdExpiry int64
+	// PwdExpiryUnknown is set when that attribute was missing or invalid;
+	// the audit then treats the password as already expired.
+	PwdExpiryUnknown bool
 }
 
 var (
