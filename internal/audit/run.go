@@ -114,6 +114,8 @@ type runner struct {
 	mode        state.Mode
 	cleanRuns   int
 	backlogDone bool
+	privFailed  bool // a privileged-group lookup failed: no new enforcement
+	backlogRan  bool // this run performed backlog selection
 	storeVer    string
 
 	openFlags  map[ad.GUID]*state.Flag
@@ -346,8 +348,9 @@ func (r *runner) loadPrivileged() {
 				continue
 			}
 			// Unknown privilege could give a privileged account a grace
-			// period: treat the run as partial.
-			r.ldapErr, r.partial = true, true
+			// period: the run is partial (no clears) and apply suppresses
+			// all new enforcement (Flag, FlagNoGrace, EnforceRetry, Adopt).
+			r.ldapErr, r.partial, r.privFailed = true, true, true
 			r.sum.Errors++
 			continue
 		}

@@ -1057,16 +1057,13 @@ func TestRunBacklogDone(t *testing.T) {
 	e.setMode(state.ModeEnforced, 0)
 	bad := e.addUser(true, 90*24*time.Hour, nil)
 	e.repl.fail[bad.GUID] = true
-	e.mustRun(Nightly) // partial backlog run: repeated next time
-	if done, _ := e.ledger.BacklogDone(); done {
-		t.Fatal("partial run marked the backlog done")
+	e.mustRun(Nightly) // partial backlog run: the backlog is still one-shot
+	if done, _ := e.ledger.BacklogDone(); !done {
+		t.Fatal("partial backlog run did not mark the backlog done")
 	}
 	delete(e.repl.fail, bad.GUID)
 	if s := e.mustRun(Nightly); !s.Clean {
 		t.Fatalf("summary = %+v", s)
-	}
-	if done, _ := e.ledger.BacklogDone(); !done {
-		t.Fatal("complete enforced run did not mark the backlog done")
 	}
 	if _, n, _ := e.ledger.Mode(); n != 1 {
 		t.Fatalf("clean_runs = %d, want 1", n)
@@ -1175,7 +1172,9 @@ func TestRunPartialDefersDeletedClose(t *testing.T) {
 }
 
 // (h3) an unresolvable privileged group makes the run partial.
-func TestRunPrivilegedLookupFailureIsPartial(t *testing.T) {
+// newEnvNoBackupOperators is newEnv with the Backup Operators group missing,
+// so every privileged lookup fails.
+func newEnvNoBackupOperators(t *testing.T) *env {
 	e := newEnv(t)
 	e.dir = ad.NewFake()
 	for _, g := range privilegedGroupDNs(testDomainDN) {
@@ -1186,6 +1185,11 @@ func TestRunPrivilegedLookupFailureIsPartial(t *testing.T) {
 	e.dir.AddGroup(scopeDN)
 	e.dir.AddGroup(rotateDN)
 	e.deps.Dir = e.dir
+	return e
+}
+
+func TestRunPrivilegedLookupFailureIsPartial(t *testing.T) {
+	e := newEnvNoBackupOperators(t)
 	e.setMode(state.ModeEnforced, 1)
 	old := e.addUser(false, time.Hour, nil)
 	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
@@ -1195,5 +1199,84 @@ func TestRunPrivilegedLookupFailureIsPartial(t *testing.T) {
 	}
 	if f := e.flagOf(old.GUID); f.Status != state.StatusFlagged {
 		t.Fatalf("cleared on a partial run: %+v", f)
+	}
+}
+
+// (i) the backlog is one-shot even when every run is partial.
+func TestRunBacklogOneShotWhenAlwaysPartial(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 0)
+	e.deps.Dom.Enforcement.Backlog.Mode = "all"
+	e.deps.Dom.Enforcement.MaxNewPerRun = 1
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true // persistent replication failure
+	for i := 0; i < 3; i++ {
+		e.addUser(true, 90*24*time.Hour, nil)
+	}
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Flagged != 3 || s.BreakerTripped {
+		t.Fatalf("backlog run: %+v", s)
+	}
+	if done, _ := e.ledger.BacklogDone(); !done {
+		t.Fatal("partial backlog run did not use up the backlog")
+	}
+	for i := 0; i < 2; i++ {
+		e.addUser(true, 90*24*time.Hour, nil)
+	}
+	e.clock.now = runNow.Add(24 * time.Hour)
+	s = e.mustRun(Nightly)
+	if !s.Partial || !s.BreakerTripped || s.Flagged != 0 {
+		t.Fatalf("second partial run not breaker-limited: %+v", s)
+	}
+}
+
+// (j) a failed privileged lookup suppresses all new enforcement, and such a
+// run does not use up the backlog.
+func TestRunPrivilegedFailureSuppressesEnforcement(t *testing.T) {
+	e := newEnvNoBackupOperators(t)
+	e.setMode(state.ModeEnforced, 0)
+	nw := e.addUser(true, 90*24*time.Hour, nil)
+	retry := e.addUser(true, 90*24*time.Hour, nil)
+	e.flagged(retry, runNow.Add(-24*time.Hour), state.StatusEnforceFailed)
+	adopt := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember(rotateDN, adopt.GUID)
+
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Flagged != 0 || len(e.dir.Calls) != 0 {
+		t.Fatalf("enforced with unknown privilege: %+v %v", s, e.dir.Calls)
+	}
+	if f := e.flagOf(nw.GUID); f != nil {
+		t.Fatalf("new flag recorded: %+v", f)
+	}
+	if f := e.flagOf(adopt.GUID); f != nil {
+		t.Fatalf("adoption recorded: %+v", f)
+	}
+	if f := e.flagOf(retry.GUID); f.Status != state.StatusEnforceFailed {
+		t.Fatalf("retry applied: %+v", f)
+	}
+	for _, id := range []int{events.EvFlagged, events.EvEnforceFailed} {
+		ev := e.bus.byID(id)
+		if len(ev) == 0 {
+			t.Fatalf("no %d events", id)
+		}
+		for _, x := range ev {
+			if x.Fields["mode"] != "report-only" {
+				t.Fatalf("%d without mode=report-only: %+v", id, x)
+			}
+		}
+	}
+	if done, _ := e.ledger.BacklogDone(); done {
+		t.Fatal("a suppressed run used up the backlog")
+	}
+
+	// Once the lookup works, the next run is the backlog run.
+	e.dir.AddGroup("CN=Backup Operators,CN=Builtin," + testDomainDN)
+	e.deps.Dom.Enforcement.MaxNewPerRun = 0
+	s = e.mustRun(Nightly)
+	if s.Partial || s.BreakerTripped || s.Flagged != 3 {
+		t.Fatalf("backlog run after recovery: %+v", s)
+	}
+	if done, _ := e.ledger.BacklogDone(); !done {
+		t.Fatal("backlog not marked done")
 	}
 }

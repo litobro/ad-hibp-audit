@@ -28,6 +28,11 @@ const (
 	outNone       = "none"
 )
 
+// isEnforcement reports whether an action would enforce (or record) a flag.
+func isEnforcement(a Action) bool {
+	return a == Flag || a == FlagNoGrace || a == EnforceRetry || a == Adopt
+}
+
 // isNewFlag reports whether a decision would create a new flag: Flag or
 // FlagNoGrace with no open ledger row. Retries and adoptions are not new.
 func isNewFlag(a *account) bool {
@@ -45,7 +50,10 @@ func (r *runner) apply() error {
 
 	allowed := map[ad.GUID]string{} // new flags: outcome when not applied
 	if r.kind == Nightly {
-		if enforcing {
+		if enforcing && r.privFailed {
+			// Suppressed below; no backlog selection, so the backlog run
+			// is not used up by a run that enforced nothing.
+		} else if enforcing {
 			if err := r.selectNewFlags(allowed); err != nil {
 				return err
 			}
@@ -71,6 +79,10 @@ func (r *runner) apply() error {
 			a.outcome = outDryRun
 			r.emitDecision(a, false, nil)
 			continue
+		case r.privFailed && isEnforcement(d.Action):
+			a.outcome = outSuppressed
+			r.emitDecision(a, false, map[string]string{"outcome": outSuppressed})
+			continue
 		}
 		if isNewFlag(a) {
 			if out, held := allowed[a.user.GUID]; held {
@@ -93,6 +105,7 @@ func (r *runner) apply() error {
 // pwdLastSet first, and queues the rest. Later runs take up to per_day
 // accounts from the queue; any other new flag counts towards the breaker.
 func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
+	r.backlogRan = !r.backlogDone
 	var cands []*account
 	for _, a := range r.accounts {
 		if isNewFlag(a) {
@@ -402,11 +415,14 @@ func (r *runner) writeFlag(a *account, f state.Flag) error {
 }
 
 // recordRun feeds the clean-run counter, marks the backlog run done and
-// switches auto to enforced (section 6.5). The backlog run is done after the
-// first complete enforced run; a partial one is repeated as the backlog run
-// so no account is left out of it.
+// switches auto to enforced (section 6.5). The backlog is one-shot: it is
+// done after the first enforced nightly run that performed backlog
+// selection, partial or not, so a persistently partial domain cannot get a
+// breaker-exempt run every night. Accounts that run did not decide are
+// ordinary new flags later, counted by the breaker. A run whose enforcement
+// was suppressed (privileged lookup failed) did no selection and leaves it.
 func (r *runner) recordRun() error {
-	if r.mode == state.ModeEnforced && !r.backlogDone && !r.partial && r.inGroup != nil {
+	if r.backlogRan {
 		if err := r.d.Ledger.SetBacklogDone(true); err != nil {
 			return err
 		}
