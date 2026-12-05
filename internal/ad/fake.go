@@ -30,6 +30,8 @@ type fakeGroup struct {
 	guid    GUID
 	dn      string
 	members []GUID
+	rid     uint32 // 0 = none
+	builtin bool
 }
 
 var _ Directory = (*Fake)(nil)
@@ -51,8 +53,48 @@ func (f *Fake) AddGroup(dn string) GUID {
 	f.nextGroupID++
 	var g GUID
 	g[0], g[1] = 0xF0, f.nextGroupID
-	f.groups[strings.ToLower(dn)] = &fakeGroup{guid: g, dn: dn}
+	gr := &fakeGroup{guid: g, dn: dn}
+	gr.rid, gr.builtin = wellKnownRID(dn)
+	f.groups[strings.ToLower(dn)] = gr
 	return g
+}
+
+// AddGroupRID adds a group with the given well-known RID wherever its DN is
+// (for a group moved out of its default container).
+func (f *Fake) AddGroupRID(dn string, builtin bool, rid uint32) GUID {
+	g := f.AddGroup(dn)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gr := f.groups[strings.ToLower(dn)]
+	gr.rid, gr.builtin = rid, builtin
+	return g
+}
+
+var _ SIDGroupFinder = (*Fake)(nil)
+
+func (f *Fake) GroupByRID(_ context.Context, builtin bool, rid uint32) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, gr := range f.groups {
+		if gr.rid == rid && gr.builtin == builtin {
+			return gr.dn, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+// wellKnownRID gives the default-DN groups their RID, so tests that only
+// know DNs keep working.
+func wellKnownRID(dn string) (uint32, bool) {
+	cn, rest, _ := strings.Cut(dn, ",")
+	rest = strings.ToLower(rest)
+	switch {
+	case strings.HasPrefix(rest, "cn=users,"):
+		return map[string]uint32{"cn=domain admins": 512, "cn=schema admins": 518, "cn=enterprise admins": 519}[strings.ToLower(cn)], false
+	case strings.HasPrefix(rest, "cn=builtin,"):
+		return map[string]uint32{"cn=administrators": 544, "cn=account operators": 548, "cn=server operators": 549, "cn=backup operators": 551}[strings.ToLower(cn)], true
+	}
+	return 0, false
 }
 
 // AddOU creates an organizational unit and returns its generated GUID

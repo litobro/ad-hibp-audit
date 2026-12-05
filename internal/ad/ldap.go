@@ -259,6 +259,37 @@ func (d *ldapDir) FindGroup(ctx context.Context, sam string) (string, error) {
 	}
 }
 
+var _ SIDGroupFinder = (*ldapDir)(nil)
+
+// GroupByRID finds a group by objectSid (see SIDGroupFinder). Builtin groups
+// live in the domain naming context under CN=Builtin, so the search is over
+// the whole domain either way.
+func (d *ldapDir) GroupByRID(ctx context.Context, builtin bool, rid uint32) (string, error) {
+	prefix := "S-1-5-32"
+	if !builtin {
+		e, err := d.one(ctx, d.baseDN, ldap.ScopeBaseObject, "(objectClass=*)", []string{"objectSid"})
+		if err != nil {
+			return "", fmt.Errorf("ad: reading the domain SID: %w", err)
+		}
+		if prefix, err = sidOf(e); err != nil {
+			return "", err
+		}
+	}
+	b, err := SIDBytes(fmt.Sprintf("%s-%d", prefix, rid))
+	if err != nil {
+		return "", err
+	}
+	var f strings.Builder
+	for _, c := range b {
+		fmt.Fprintf(&f, "\\%02x", c)
+	}
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(&(objectClass=group)(objectSid="+f.String()+"))", []string{"distinguishedName"})
+	if err != nil {
+		return "", err
+	}
+	return e.DN, nil
+}
+
 func (d *ldapDir) GUIDOf(ctx context.Context, dn string) (GUID, error) {
 	e, err := d.one(ctx, dn, ldap.ScopeBaseObject, "(objectClass=*)", []string{"objectGUID"})
 	if err != nil {

@@ -387,33 +387,50 @@ func (r *runner) load() error {
 }
 
 type privGroup struct {
-	dn       string
+	dn       string // default DN, used only when the directory cannot look up by SID
+	builtin  bool   // RID is under S-1-5-32, otherwise under the domain SID
+	rid      uint32
 	optional bool // absent outside the forest root domain
 }
 
-// privilegedGroupDNs lists the section 6.4 privileged groups by their
-// default DNs: Domain/Enterprise/Schema Admins under CN=Users, the builtin
-// groups under CN=Builtin. The Directory interface has no SID lookup, so
-// they are found by DN. Localized domains (where these CNs are translated)
-// and renamed groups fail the lookup, which makes every run partial; such
-// domains rely on adminCount=1 (set by SDProp on members of protected
-// groups) until a RID/well-known-SID lookup is added.
+// privilegedGroupDNs lists the section 6.4 privileged groups: Domain,
+// Enterprise and Schema Admins (domain SID + 512, 519, 518) and the builtin
+// Administrators, Account, Server and Backup Operators (S-1-5-32-544, 548,
+// 549, 551). The DN is the default location; it is only used when the
+// directory has no SID lookup. Normally the group is found by SID, so a
+// moved or localized group is still found.
 func privilegedGroupDNs(domainDN string) []privGroup {
 	return []privGroup{
-		{"CN=Domain Admins,CN=Users," + domainDN, false},
-		{"CN=Enterprise Admins,CN=Users," + domainDN, true},
-		{"CN=Schema Admins,CN=Users," + domainDN, true},
-		{"CN=Administrators,CN=Builtin," + domainDN, false},
-		{"CN=Account Operators,CN=Builtin," + domainDN, false},
-		{"CN=Server Operators,CN=Builtin," + domainDN, false},
-		{"CN=Backup Operators,CN=Builtin," + domainDN, false},
+		{"CN=Domain Admins,CN=Users," + domainDN, false, 512, false},
+		{"CN=Enterprise Admins,CN=Users," + domainDN, false, 519, true},
+		{"CN=Schema Admins,CN=Users," + domainDN, false, 518, true},
+		{"CN=Administrators,CN=Builtin," + domainDN, true, 544, false},
+		{"CN=Account Operators,CN=Builtin," + domainDN, true, 548, false},
+		{"CN=Server Operators,CN=Builtin," + domainDN, true, 549, false},
+		{"CN=Backup Operators,CN=Builtin," + domainDN, true, 551, false},
 	}
+}
+
+// privilegedGroupDN resolves g to the DN to search, verifying that the
+// group exists: a missing group is an error, never "no members".
+func (r *runner) privilegedGroupDN(g privGroup) (string, error) {
+	if f, ok := r.d.Dir.(ad.SIDGroupFinder); ok {
+		return f.GroupByRID(r.ctx, g.builtin, g.rid)
+	}
+	if _, err := r.d.Dir.GUIDOf(r.ctx, g.dn); err != nil {
+		return "", err
+	}
+	return g.dn, nil
 }
 
 func (r *runner) loadPrivileged() {
 	r.privileged = map[ad.GUID]bool{}
 	for _, g := range privilegedGroupDNs(domainDN(r.d.Dom.Name)) {
-		users, err := r.d.Dir.InChainUsers(r.ctx, g.dn)
+		dn, err := r.privilegedGroupDN(g)
+		var users []ad.User
+		if err == nil {
+			users, err = r.d.Dir.InChainUsers(r.ctx, dn)
+		}
 		if err != nil {
 			if g.optional && errors.Is(err, ad.ErrNotFound) {
 				continue

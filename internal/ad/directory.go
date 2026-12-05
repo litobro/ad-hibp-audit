@@ -45,6 +45,17 @@ type GroupFinder interface {
 	FindGroup(ctx context.Context, sam string) (dn string, err error)
 }
 
+// SIDGroupFinder finds a group by well-known SID, so a group that was moved
+// out of its default container or renamed is still found. The LDAP directory
+// and the fake implement it; it is kept off Directory so other test doubles
+// need not.
+type SIDGroupFinder interface {
+	// GroupByRID returns the DN of the group whose objectSid is S-1-5-32-<rid>
+	// when builtin is set, otherwise <domain SID>-<rid>. It returns ErrNotFound
+	// when there is no such group.
+	GroupByRID(ctx context.Context, builtin bool, rid uint32) (dn string, err error)
+}
+
 // Directory is the set of directory operations used by adhibp.
 type Directory interface {
 	// ResolveGUID returns the DN for a GUID, or ErrNotFound if it is gone.

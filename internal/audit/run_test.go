@@ -1383,6 +1383,62 @@ func newEnvNoBackupOperators(t *testing.T) *env {
 	return e
 }
 
+// A privileged group moved out of CN=Users is still found by its RID, so its
+// members stay privileged and the lookup does not fail.
+func TestRunPrivilegedGroupMovedIsFound(t *testing.T) {
+	e := newEnv(t)
+	e.dir = ad.NewFake()
+	for _, g := range privilegedGroupDNs(testDomainDN) {
+		if g.rid == 512 && !g.builtin {
+			e.dir.AddGroupRID("CN=Domain Admins,OU=Tier0,"+testDomainDN, false, 512)
+			continue
+		}
+		e.dir.AddGroup(g.dn)
+	}
+	e.dir.AddGroup(scopeDN)
+	e.dir.AddGroup(rotateDN)
+	e.deps.Dir = e.dir
+	e.setMode(state.ModeEnforced, 1)
+	s := e.mustRun(Nightly)
+	if s.Partial || s.Errors != 0 {
+		t.Fatalf("a moved group must not fail the lookup: %+v", s)
+	}
+}
+
+// A mandatory privileged group that does not exist is a failed lookup (1303
+// and a partial run), not "no members": here the group was deleted.
+func TestRunPrivilegedGroupMissingIsFailedLookup(t *testing.T) {
+	e := newEnvNoBackupOperators(t)
+	e.setMode(state.ModeEnforced, 1)
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Errors == 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+}
+
+// laxDir mimics real LDAP: an in-chain search for a DN that does not exist
+// returns no entries instead of an error. Embedding the interface hides the
+// SID lookup, so the DN fallback must verify the group itself.
+type laxDir struct{ ad.Directory }
+
+func (l laxDir) InChainUsers(ctx context.Context, dn string) ([]ad.User, error) {
+	us, err := l.Directory.InChainUsers(ctx, dn)
+	if errors.Is(err, ad.ErrNotFound) {
+		return nil, nil
+	}
+	return us, err
+}
+
+func TestRunPrivilegedGroupMissingNotNoMembers(t *testing.T) {
+	e := newEnvNoBackupOperators(t)
+	e.deps.Dir = laxDir{e.dir}
+	e.setMode(state.ModeEnforced, 1)
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Errors == 0 {
+		t.Fatalf("a missing group was read as no members: %+v", s)
+	}
+}
+
 func TestRunPrivilegedLookupFailureIsPartial(t *testing.T) {
 	e := newEnvNoBackupOperators(t)
 	e.setMode(state.ModeEnforced, 1)
