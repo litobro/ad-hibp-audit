@@ -161,7 +161,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` as for `plan`. |
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
 | `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since. |
-| `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. |
+| `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
 | `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception list` and `exception remove <user>` too. Expired exceptions lapse by themselves. |
 | `unflag <user>` | Removes the account from the rotate group and records it in the ledger. |
 | `run sync\|hashes\|audit` | Runs a job now. `hashes update` is the same as `run hashes`. |
