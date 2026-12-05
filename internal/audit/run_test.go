@@ -214,7 +214,7 @@ func newEnv(t *testing.T) *env {
 		Dir: e.dir, Repl: e.repl, Store: st, Ledger: l, Bus: e.bus, Dom: testDomain(),
 		Window: schedule.Window{Start: "01:00", End: "05:00", Loc: time.UTC},
 		Now:    e.clock.Now, RotateGroupDN: rotateDN, ReportDir: t.TempDir(),
-		MaxStoreAge: 7 * 24 * time.Hour, ScopeGroupDNs: []string{scopeDN},
+		MaxStoreAge: 7 * 24 * time.Hour, ScopeGroupDNs: []string{scopeDN}, AllowTestStore: true,
 	}
 	return e
 }
@@ -266,6 +266,13 @@ func (e *env) setMode(m state.Mode, cleanRuns int) {
 		if _, err := e.ledger.RecordRun(true); err != nil {
 			e.t.Fatal(err)
 		}
+	}
+}
+
+func (e *env) markBacklogDone() {
+	e.t.Helper()
+	if err := e.ledger.SetBacklogDone(true); err != nil {
+		e.t.Fatal(err)
 	}
 }
 
@@ -358,10 +365,8 @@ func TestRunRefusesShrunkStore(t *testing.T) {
 	if !e.members()[old.GUID] {
 		t.Fatal("existing flag removed from the rotate group")
 	}
-	// Enforced mode counts enforced runs; a reset would make the next run a
-	// breaker-exempt backlog run.
-	if _, n, _ := e.ledger.Mode(); n != 3 {
-		t.Fatalf("enforced-run counter %d after a refused store, want 3", n)
+	if _, n, _ := e.ledger.Mode(); n != 0 {
+		t.Fatalf("clean-run counter %d after a refused store, want 0", n)
 	}
 }
 
@@ -416,18 +421,21 @@ func TestRunNoStore(t *testing.T) {
 
 func TestStoreBootstrap(t *testing.T) {
 	cases := []struct {
-		bits  int
-		count uint64
-		ok    bool
+		bits      int
+		count     uint64
+		allowTest bool
+		ok        bool
 	}{
-		{20, 499_999_999, false},
-		{20, 500_000_000, true},
-		{20, 1, false},
-		{4, 1, true},
+		{20, 499_999_999, false, false},
+		{20, 500_000_000, false, true},
+		{20, 1, true, false},
+		{4, 1, false, false},
+		{16, 600_000_000, false, false},
+		{4, 1, true, true},
 	}
 	for _, c := range cases {
-		if got := bootstrapOK(hashstore.Manifest{PrefixBits: c.bits, Count: c.count}); got != c.ok {
-			t.Fatalf("bits=%d count=%d: got %v", c.bits, c.count, got)
+		if got := bootstrapOK(hashstore.Manifest{PrefixBits: c.bits, Count: c.count}, c.allowTest); got != c.ok {
+			t.Fatalf("bits=%d count=%d allowTest=%v: got %v", c.bits, c.count, c.allowTest, got)
 		}
 	}
 }
@@ -774,7 +782,8 @@ func TestRunBacklogWaves(t *testing.T) {
 
 func TestRunBreaker(t *testing.T) {
 	e := newEnv(t)
-	e.setMode(state.ModeEnforced, 2) // not the backlog run
+	e.setMode(state.ModeEnforced, 2)
+	e.markBacklogDone() // not the backlog run
 	var news []ad.User
 	for i := 0; i < 201; i++ {
 		news = append(news, e.addUser(true, 90*24*time.Hour, nil))
@@ -932,28 +941,216 @@ func TestRunPartialDefersExceptedClear(t *testing.T) {
 	}
 }
 
-func TestRunEnforcedCounter(t *testing.T) {
+// --- fix round 1 ---
+
+// repeatEnv has one flagged account whose user changed the password after
+// the flag (still breached).
+func repeatEnv(t *testing.T) (*env, ad.User) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, time.Hour, nil) // pwdLastSet = runNow-1h
+	e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	return e, u
+}
+
+func assertOneRepeat(t *testing.T, e *env, u ad.User) {
+	t.Helper()
+	if n := len(e.bus.byID(events.EvRepeatOffence)); n != 1 {
+		t.Fatalf("%d 1106 events, want 1", n)
+	}
+	f := e.flagOf(u.GUID)
+	want := fromFileTime(u.PwdLastSet)
+	if f.Offences != 1 || !f.FlaggedAt.Equal(want) || !f.ExpiresAt.Equal(want.Add(14*24*time.Hour)) || f.OrigPwdLastSet != 1 {
+		t.Fatalf("flag after repeat = %+v", f)
+	}
+}
+
+func TestRunRepeatCountedOnceAcrossNightlies(t *testing.T) {
+	e, u := repeatEnv(t)
+	e.mustRun(Nightly)
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.mustRun(Nightly)
+	assertOneRepeat(t, e, u)
+}
+
+func TestRunRepeatCountedOnceNightlyThenRecheck(t *testing.T) {
+	e, u := repeatEnv(t)
+	e.mustRun(Nightly)
+	e.clock.now = runNow.Add(30 * time.Minute)
+	e.mustRun(Recheck)
+	assertOneRepeat(t, e, u)
+	if len(e.repl.calls) != 1 {
+		t.Fatalf("recheck replicated the rebased flag again: %d calls", len(e.repl.calls))
+	}
+}
+
+func TestRunAutoHypotheticalBreaker(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 6)
+	e.deps.Dom.Enforcement.MaxNewPerRun = 2
+	for i := 0; i < 3; i++ {
+		e.addUser(true, 90*24*time.Hour, nil)
+	}
+	s := e.mustRun(Nightly)
+	if s.Clean || !s.BreakerTripped {
+		t.Fatalf("summary = %+v", s)
+	}
+	ev := e.bus.byID(events.EvCircuitBreaker)
+	if len(ev) != 1 || ev[0].Fields["mode"] != "report-only" || ev[0].Fields["new_flags"] != "3" {
+		t.Fatalf("1200 = %+v", ev)
+	}
+	if m, n, _ := e.ledger.Mode(); m != state.ModeAuto || n != 0 {
+		t.Fatalf("mode %s counter %d, want auto 0", m, n)
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("writes: %v", e.dir.Calls)
+	}
+}
+
+// (a) backlog_done marks the backlog run; clean_runs means clean runs again.
+func TestRunBacklogDone(t *testing.T) {
 	e := newEnv(t)
 	e.setMode(state.ModeEnforced, 0)
 	bad := e.addUser(true, 90*24*time.Hour, nil)
 	e.repl.fail[bad.GUID] = true
-	e.mustRun(Nightly) // partial: still the backlog run next time
-	if _, n, _ := e.ledger.Mode(); n != 0 {
-		t.Fatalf("counter %d after a partial backlog run, want 0", n)
+	e.mustRun(Nightly) // partial backlog run: repeated next time
+	if done, _ := e.ledger.BacklogDone(); done {
+		t.Fatal("partial run marked the backlog done")
 	}
 	delete(e.repl.fail, bad.GUID)
-	e.addUser(false, time.Hour, nil)
-	e.mustRun(Nightly)
+	if s := e.mustRun(Nightly); !s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+	if done, _ := e.ledger.BacklogDone(); !done {
+		t.Fatal("complete enforced run did not mark the backlog done")
+	}
 	if _, n, _ := e.ledger.Mode(); n != 1 {
-		t.Fatalf("counter %d after a complete enforced run, want 1", n)
+		t.Fatalf("clean_runs = %d, want 1", n)
 	}
-	// A complete but unclean run (breaker) never resets it.
-	e.deps.Dom.Enforcement.MaxNewPerRun = 0
+	// Pausing and resuming enforcement is not a new backlog run.
+	e.setMode(state.ModeReportOnly, 0)
+	e.setMode(state.ModeEnforced, 0)
+	e.deps.Dom.Enforcement.MaxNewPerRun = 1
 	e.addUser(true, 90*24*time.Hour, nil)
-	if s := e.mustRun(Nightly); !s.BreakerTripped {
-		t.Fatalf("breaker not tripped: %+v", s)
+	e.addUser(true, 90*24*time.Hour, nil)
+	s := e.mustRun(Nightly)
+	if !s.BreakerTripped || s.Flagged != 0 || s.Clean {
+		t.Fatalf("resumed enforcement treated as a backlog run: %+v", s)
 	}
-	if _, n, _ := e.ledger.Mode(); n != 2 {
-		t.Fatalf("counter %d after an unclean enforced run, want 2", n)
+	if _, n, _ := e.ledger.Mode(); n != 0 {
+		t.Fatalf("clean_runs = %d after an unclean run, want 0", n)
+	}
+}
+
+// (b) without AllowTestStore a narrow store with no previous is refused.
+func TestRunTestStoreNeedsOptIn(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	e.deps.AllowTestStore = false
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "no_baseline")
+}
+
+// (c) privileged accounts skip the waves but count towards the breaker.
+func TestRunPrivilegedBypassesWaves(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 0)
+	e.deps.Dom.Enforcement.Backlog.PerDay = 1
+	e.deps.Dom.Enforcement.MaxNewPerRun = 0 // the backlog run is breaker-exempt, privileged included
+	old := e.addUser(true, 400*24*time.Hour, nil)
+	e.addUser(true, 300*24*time.Hour, nil)
+	p := e.addUser(true, 10*24*time.Hour, nil) // youngest password
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, p.GUID)
+	s := e.mustRun(Nightly)
+	if s.Flagged != 2 || s.Queued != 1 {
+		t.Fatalf("summary = %+v", s)
+	}
+	for _, g := range []ad.GUID{old.GUID, p.GUID} {
+		if f := e.flagOf(g); f == nil || f.Status != state.StatusFlagged {
+			t.Fatalf("not flagged: %x %+v", g, f)
+		}
+	}
+}
+
+func TestRunPrivilegedCountsTowardBreaker(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	e.deps.Dom.Enforcement.MaxNewPerRun = 1
+	e.addUser(true, 90*24*time.Hour, nil)
+	p := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, p.GUID)
+	s := e.mustRun(Nightly)
+	if !s.BreakerTripped || s.Flagged != 0 || len(e.dir.Calls) != 0 {
+		t.Fatalf("summary = %+v calls %v", s, e.dir.Calls)
+	}
+}
+
+// (h1) a manifest finished in the future is refused.
+func TestRunFutureStore(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	e.clock.now = runNow.Add(-90*time.Minute - 6*time.Minute) // store finished 6 min "later"
+	e.deps.Window = schedule.Window{Start: "00:00", End: "23:59", Loc: time.UTC}
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "future")
+}
+
+func TestRunNearFutureStoreAccepted(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.clock.now = runNow.Add(-90*time.Minute - 4*time.Minute)
+	if _, err := e.run(Nightly); err != nil {
+		t.Fatalf("4 min skew refused: %v", err)
+	}
+}
+
+// (h2) a deleted ledger account is closed only on a complete run.
+func TestRunPartialDefersDeletedClose(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.mustRun(Nightly); !s.Partial {
+		t.Fatalf("summary = %+v", s)
+	}
+	if f := e.flagOf(gone); f.Status != state.StatusFlagged || callIndex(e.dir.Calls, "remove:") >= 0 {
+		t.Fatalf("partial run closed a deleted account: %+v %v", f, e.dir.Calls)
+	}
+	delete(e.repl.fail, bad.GUID)
+	e.mustRun(Nightly)
+	if f := e.flagOf(gone); f.Status != state.StatusClosed || f.CloseReason != "deleted" {
+		t.Fatalf("complete run: %+v", f)
+	}
+}
+
+// (h3) an unresolvable privileged group makes the run partial.
+func TestRunPrivilegedLookupFailureIsPartial(t *testing.T) {
+	e := newEnv(t)
+	e.dir = ad.NewFake()
+	for _, g := range privilegedGroupDNs(testDomainDN) {
+		if !strings.Contains(g.dn, "Backup Operators") {
+			e.dir.AddGroup(g.dn)
+		}
+	}
+	e.dir.AddGroup(scopeDN)
+	e.dir.AddGroup(rotateDN)
+	e.deps.Dir = e.dir
+	e.setMode(state.ModeEnforced, 1)
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean || s.Cleared != 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if f := e.flagOf(old.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("cleared on a partial run: %+v", f)
 	}
 }

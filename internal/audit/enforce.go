@@ -44,9 +44,13 @@ func (r *runner) apply() error {
 	enforcing := r.mode == state.ModeEnforced
 
 	allowed := map[ad.GUID]string{} // new flags: outcome when not applied
-	if enforcing && r.kind == Nightly {
-		if err := r.selectNewFlags(allowed); err != nil {
-			return err
+	if r.kind == Nightly {
+		if enforcing {
+			if err := r.selectNewFlags(allowed); err != nil {
+				return err
+			}
+		} else {
+			r.hypotheticalBreaker()
 		}
 	}
 
@@ -60,8 +64,8 @@ func (r *runner) apply() error {
 			a.outcome = outApplied
 			r.emitDecision(a, true, nil)
 			continue
-		case d.Action == Clear && r.partial:
-			a.outcome = outDeferred // a partial run never clears
+		case (d.Action == Clear || a.deleted) && r.partial:
+			a.outcome = outDeferred // a partial run never clears or closes deleted accounts
 			continue
 		case !enforcing:
 			a.outcome = outDryRun
@@ -106,11 +110,18 @@ func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
 		inQueue[q.GUID] = q
 	}
 
-	// In enforced mode the clean-run counter counts enforced runs since the
-	// mode was set (see recordRun), so 0 means this is the backlog run.
-	backlogRun := r.cleanRuns == 0
+	// Privileged accounts (FlagNoGrace) skip the waves: they are enforced on
+	// the backlog run and count towards the breaker on later runs.
+	backlogRun := !r.backlogDone
 	var backlog, fresh []*account
 	for _, a := range cands {
+		if a.dec.Action == FlagNoGrace {
+			if backlogRun {
+				continue // enforced below, never queued
+			}
+			fresh = append(fresh, a)
+			continue
+		}
 		if _, q := inQueue[a.user.GUID]; backlogRun || q {
 			backlog = append(backlog, a)
 		} else {
@@ -129,7 +140,8 @@ func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
 	if len(fresh) > maxNew {
 		r.sum.BreakerTripped = true
 		r.emit(events.EvCircuitBreaker, 0, map[string]string{
-			"new_flags": strconv.Itoa(len(fresh)), "limit": strconv.Itoa(maxNew), "run_id": r.runID,
+			"new_flags": strconv.Itoa(len(fresh)), "limit": strconv.Itoa(maxNew),
+			"mode": r.eventMode(true), "run_id": r.runID,
 		})
 		for _, a := range fresh {
 			held[a.user.GUID] = outSuppressed
@@ -171,6 +183,27 @@ func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
 	return errors.Join(errs...)
 }
 
+// hypotheticalBreaker evaluates the breaker outside enforced mode (section
+// 6.5: a clean run must not have tripped it). Every would-be new flag
+// counts. A trip emits 1200 with mode=report-only and makes the run unclean.
+func (r *runner) hypotheticalBreaker() {
+	n := 0
+	for _, a := range r.accounts {
+		if isNewFlag(a) {
+			n++
+		}
+	}
+	maxNew := r.d.Dom.Enforcement.MaxNewPerRun
+	if n <= maxNew {
+		return
+	}
+	r.sum.BreakerTripped = true
+	r.emit(events.EvCircuitBreaker, 0, map[string]string{
+		"new_flags": strconv.Itoa(n), "limit": strconv.Itoa(maxNew),
+		"mode": r.eventMode(false), "run_id": r.runID,
+	})
+}
+
 // enforce performs one decision's writes in enforced mode (ruling 5).
 func (r *runner) enforce(a *account) error {
 	switch a.dec.Action {
@@ -181,13 +214,16 @@ func (r *runner) enforce(a *account) error {
 	case Adopt:
 		return r.adopt(a)
 	case Repeat:
-		f := *a.flag
-		f.Offences++
-		if err := r.d.Ledger.UpdateFlag(f); err != nil {
+		// The user's own change started a new grace period: rebase the flag
+		// on the DC's pwdLastSet so the same change is not counted again.
+		at := fileTimeToTime(a.user.PwdLastSet)
+		exp := at.Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
+		offences := a.flag.Offences + 1
+		if err := r.d.Ledger.RebaseFlag(a.user.GUID, at, exp, offences); err != nil {
 			return err
 		}
 		a.outcome = outApplied
-		r.emitDecision(a, true, map[string]string{"offences": strconv.Itoa(f.Offences)})
+		r.emitDecision(a, true, map[string]string{"offences": strconv.Itoa(offences)})
 	case Clear, Close:
 		if err := r.d.Dir.RemoveMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{a.user.GUID}); err != nil {
 			r.ldapErr = true
@@ -351,20 +387,15 @@ func (r *runner) writeFlag(a *account, f state.Flag) error {
 	return r.d.Ledger.Flag(f)
 }
 
-// recordRun feeds the clean-run counter and switches auto to enforced
-// (section 6.5). In enforced mode the counter instead counts complete
-// enforced runs since the mode was set, so selectNewFlags can tell the
-// backlog run (count 0) from later ones: it is advanced after every complete
-// run, clean or not, and never reset, because a reset would make a later run
-// a second backlog run, exempt from the breaker. A partial run leaves it at
-// 0, so the backlog run repeats until one run has seen every account.
+// recordRun feeds the clean-run counter, marks the backlog run done and
+// switches auto to enforced (section 6.5). The backlog run is done after the
+// first complete enforced run; a partial one is repeated as the backlog run
+// so no account is left out of it.
 func (r *runner) recordRun() error {
-	if r.mode == state.ModeEnforced {
-		if r.partial || r.inGroup == nil {
-			return nil
+	if r.mode == state.ModeEnforced && !r.backlogDone && !r.partial && r.inGroup != nil {
+		if err := r.d.Ledger.SetBacklogDone(true); err != nil {
+			return err
 		}
-		_, err := r.d.Ledger.RecordRun(true)
-		return err
 	}
 	n, err := r.d.Ledger.RecordRun(r.sum.Clean)
 	if err != nil {

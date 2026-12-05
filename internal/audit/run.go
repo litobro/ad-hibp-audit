@@ -67,6 +67,9 @@ type Deps struct {
 	ReportDir     string
 	// MaxStoreAge is hashes.max_age. Zero or less refuses every store.
 	MaxStoreAge time.Duration
+	// AllowTestStore lets a store with fewer than 20 prefix bits skip the
+	// size floor when no previous store is recorded. Tests only.
+	AllowTestStore bool
 }
 
 // ErrStoreInvalid is returned when the hash store failed validation; the run
@@ -79,6 +82,10 @@ const (
 	prodPrefixBits    = 20
 	minBootstrapCount = 500_000_000
 )
+
+// maxFutureSkew is how far a manifest's finish time may lie in the future
+// before the store is refused (a future time would never go stale).
+const maxFutureSkew = 5 * time.Minute
 
 // account is what the scan learned about one account.
 type account struct {
@@ -104,9 +111,10 @@ type runner struct {
 	runID string
 	start time.Time
 
-	mode      state.Mode
-	cleanRuns int
-	storeVer  string
+	mode        state.Mode
+	cleanRuns   int
+	backlogDone bool
+	storeVer    string
 
 	openFlags  map[ad.GUID]*state.Flag
 	excepted   map[ad.GUID]bool
@@ -145,6 +153,9 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	if r.mode, r.cleanRuns, err = d.Ledger.Mode(); err != nil {
 		return r.finish(fmt.Errorf("audit: reading mode: %w", err))
 	}
+	if r.backlogDone, err = d.Ledger.BacklogDone(); err != nil {
+		return r.finish(fmt.Errorf("audit: reading backlog state: %w", err))
+	}
 
 	if detail := r.checkStore(); detail != "" {
 		f := map[string]string{"detail": detail, "run_id": r.runID}
@@ -153,9 +164,7 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 		}
 		r.emit(events.EvStoreInvalid, 0, f)
 		r.partial = true
-		// Not clean. In enforced mode the counter is left alone: it counts
-		// enforced runs, and a reset would make the next run a backlog run.
-		if kind == Nightly && r.mode != state.ModeEnforced {
+		if kind == Nightly {
 			if _, err := d.Ledger.RecordRun(false); err != nil {
 				return r.finish(err)
 			}
@@ -214,7 +223,7 @@ func (r *runner) checkStore() string {
 		return "previous_unreadable"
 	}
 	prev := r.d.PrevManifest
-	if prev == nil && !bootstrapOK(cur) {
+	if prev == nil && !bootstrapOK(cur, r.d.AllowTestStore) {
 		return "no_baseline"
 	}
 	if err := hashstore.Validate(cur, prev); err != nil {
@@ -226,18 +235,22 @@ func (r *runner) checkStore() string {
 	if r.d.MaxStoreAge <= 0 {
 		return "max_age_unset"
 	}
-	if r.now().Sub(cur.Finished) > r.d.MaxStoreAge {
+	now := r.now()
+	if cur.Finished.After(now.Add(maxFutureSkew)) {
+		return "future"
+	}
+	if now.Sub(cur.Finished) > r.d.MaxStoreAge {
 		return "stale"
 	}
 	return ""
 }
 
 // bootstrapOK decides whether a store with no recorded previous version may
-// be used: a production-width store must be plausibly complete. Stores with
-// other prefix widths are test stores.
-func bootstrapOK(m hashstore.Manifest) bool {
+// be used: it must be production width and plausibly complete. allowTest
+// admits narrower test stores of any size.
+func bootstrapOK(m hashstore.Manifest, allowTest bool) bool {
 	if m.PrefixBits != prodPrefixBits {
-		return true
+		return allowTest
 	}
 	return m.Count >= minBootstrapCount
 }
@@ -308,8 +321,10 @@ type privGroup struct {
 // privilegedGroupDNs lists the section 6.4 privileged groups by their
 // default DNs: Domain/Enterprise/Schema Admins under CN=Users, the builtin
 // groups under CN=Builtin. The Directory interface has no SID lookup, so
-// they are found by DN; a renamed group is reported as an LDAP error, and
-// adminCount=1 (set by SDProp on members of protected groups) still applies.
+// they are found by DN. Localized domains (where these CNs are translated)
+// and renamed groups fail the lookup, which makes every run partial; such
+// domains rely on adminCount=1 (set by SDProp on members of protected
+// groups) until a RID/well-known-SID lookup is added.
 func privilegedGroupDNs(domainDN string) []privGroup {
 	return []privGroup{
 		{"CN=Domain Admins,CN=Users," + domainDN, false},
@@ -330,7 +345,9 @@ func (r *runner) loadPrivileged() {
 			if g.optional && errors.Is(err, ad.ErrNotFound) {
 				continue
 			}
-			r.ldapErr = true
+			// Unknown privilege could give a privileged account a grace
+			// period: treat the run as partial.
+			r.ldapErr, r.partial = true, true
 			r.sum.Errors++
 			continue
 		}

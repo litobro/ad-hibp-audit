@@ -46,6 +46,8 @@ func TestAuditReadOnlyRejectsWrite(t *testing.T) {
 		"Enqueue": ro.Enqueue(g(3), 1),
 		"AddExc":  ro.AddException(Exception{GUID: g(4), Owner: "o", Reason: "r", Created: now, Expires: now.Add(time.Hour)}),
 		"SetMode": ro.SetMode(ModeAuto, "a", "b"),
+		"Rebase":  ro.RebaseFlag(g(1), now, now, 1),
+		"Backlog": ro.SetBacklogDone(true),
 	}
 	_, writes["RecordRun"] = ro.RecordRun(true)
 	_, writes["Dequeue"] = ro.Dequeue(1)
@@ -221,5 +223,58 @@ func TestRegistryRoundTrip(t *testing.T) {
 	now := time.Now()
 	if err := s.RecordSyncRun(SyncRun{Started: now, Finished: now, Version: "v1", Added: 3}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBacklogDoneSurvivesModeChanges(t *testing.T) {
+	a, p := newAudit(t)
+	if done, err := a.BacklogDone(); err != nil || done {
+		t.Fatalf("initial: %v %v", done, err)
+	}
+	if err := a.SetBacklogDone(true); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Mode{ModeReportOnly, ModeEnforced, ModeAuto, ModeEnforced} {
+		if err := a.SetMode(m, "a", "b"); err != nil {
+			t.Fatal(err)
+		}
+		if done, _ := a.BacklogDone(); !done {
+			t.Fatalf("SetMode(%s) reset backlog_done", m)
+		}
+	}
+	a.Close()
+	b, err := OpenAudit(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if done, _ := b.BacklogDone(); !done {
+		t.Fatal("backlog_done not persisted")
+	}
+	if err := b.SetBacklogDone(false); err != nil {
+		t.Fatal(err)
+	}
+	if done, _ := b.BacklogDone(); done {
+		t.Fatal("SetBacklogDone(false) ignored")
+	}
+}
+
+func TestRebaseFlag(t *testing.T) {
+	a, _ := newAudit(t)
+	at := time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)
+	if err := a.Flag(Flag{GUID: g(1), SAM: "u", FlaggedAt: at, OrigPwdLastSet: 77, ExpiresAt: at, Status: StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	nt := at.Add(48 * time.Hour)
+	if err := a.RebaseFlag(g(1), nt, nt.Add(14*24*time.Hour), 1); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := a.FlagOf(g(1))
+	if !f.FlaggedAt.Equal(nt) || !f.ExpiresAt.Equal(nt.Add(14*24*time.Hour)) || f.Offences != 1 || f.OrigPwdLastSet != 77 || f.Status != StatusFlagged {
+		t.Fatalf("rebased %+v", f)
+	}
+	a.CloseFlag(g(1), "x")
+	if err := a.RebaseFlag(g(1), nt, nt, 2); err != ErrNotFound {
+		t.Fatalf("rebase closed row: %v", err)
 	}
 }

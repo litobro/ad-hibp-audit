@@ -160,6 +160,15 @@ func (a *AuditDB) UpdateFlag(f Flag) error {
 	return affected(res, err)
 }
 
+// RebaseFlag starts a new grace period on an open row after a repeat
+// offence: flagged_at and expires_at move and offences is set. The original
+// pwdLastSet is kept.
+func (a *AuditDB) RebaseFlag(g ad.GUID, flaggedAt, expiresAt time.Time, offences int) error {
+	res, err := a.db.Exec(`UPDATE flags SET flagged_at=?, expires_at=?, offences=? WHERE guid=? AND status <> 'closed'`,
+		ts(flaggedAt), ts(expiresAt), offences, g[:])
+	return affected(res, err)
+}
+
 // CloseFlag marks the row closed and records the reason.
 func (a *AuditDB) CloseFlag(g ad.GUID, reason string) error {
 	res, err := a.db.Exec(`UPDATE flags SET status='closed', close_reason=?, closed_at=? WHERE guid=?`,
@@ -309,4 +318,23 @@ func (a *AuditDB) RecordRun(clean bool) (int, error) {
 	var n int
 	err := a.db.QueryRow(q).Scan(&n)
 	return n, err
+}
+
+// BacklogDone reports whether the first enforced (backlog) run has been
+// completed. It survives mode changes.
+func (a *AuditDB) BacklogDone() (bool, error) {
+	var n int
+	err := a.db.QueryRow(`SELECT backlog_done FROM mode WHERE id = 1`).Scan(&n)
+	return n != 0, err
+}
+
+// SetBacklogDone records whether the backlog run has been completed. SetMode
+// never changes it.
+func (a *AuditDB) SetBacklogDone(done bool) error {
+	v := 0
+	if done {
+		v = 1
+	}
+	_, err := a.db.Exec(`UPDATE mode SET backlog_done = ? WHERE id = 1`, v)
+	return err
 }

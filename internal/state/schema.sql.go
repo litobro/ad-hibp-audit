@@ -63,4 +63,6 @@ CREATE TABLE mode_history (
 	by      TEXT NOT NULL,
 	reason  TEXT NOT NULL
 );
+`, `
+ALTER TABLE mode ADD COLUMN backlog_done INTEGER NOT NULL DEFAULT 0;
 `}
