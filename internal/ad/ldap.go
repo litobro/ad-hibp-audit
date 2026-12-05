@@ -151,6 +151,17 @@ func checkPage(res *ldap.SearchResult) (cookie []byte, err error) {
 	return pc.Cookie, nil
 }
 
+// domainScopeOID is LDAP_SERVER_DOMAIN_SCOPE_OID. With it AD does not return
+// continuation references to other naming contexts (DomainDnsZones,
+// ForestDnsZones, Configuration) for subtree searches from the domain root.
+const domainScopeOID = "1.2.840.113556.1.4.1339"
+
+// searchRequest builds one page request: paging plus the domain-scope control.
+func searchRequest(base string, scope int, filter string, attrs []string, paging *ldap.ControlPaging) *ldap.SearchRequest {
+	return ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs,
+		[]ldap.Control{paging, &ldap.ControlString{ControlType: domainScopeOID, Criticality: false}})
+}
+
 // search runs a paged search. Any error, referral, or missing paging control
 // yields (nil, err), never a partial result.
 func (d *ldapDir) search(ctx context.Context, base string, scope int, filter string, attrs []string) ([]*ldap.Entry, error) {
@@ -160,7 +171,7 @@ func (d *ldapDir) search(ctx context.Context, base string, scope int, filter str
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		req := ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, []ldap.Control{paging})
+		req := searchRequest(base, scope, filter, attrs, paging)
 		res, err := d.conn.Search(req)
 		if err != nil {
 			return nil, mapErr(err)

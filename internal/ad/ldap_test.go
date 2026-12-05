@@ -150,3 +150,21 @@ func TestCheckPage(t *testing.T) {
 		t.Error("referral must error")
 	}
 }
+
+func TestSearchRequestCarriesDomainScope(t *testing.T) {
+	req := searchRequest("DC=x", ldap.ScopeWholeSubtree, "(a=b)", []string{"a"}, ldap.NewControlPaging(pageSize))
+	var paging, scope bool
+	for _, c := range req.Controls {
+		switch v := c.(type) {
+		case *ldap.ControlPaging:
+			paging = true
+		case *ldap.ControlString:
+			if v.ControlType == "1.2.840.113556.1.4.1339" && !v.Criticality && v.ControlValue == "" {
+				scope = true
+			}
+		}
+	}
+	if !paging || !scope {
+		t.Fatalf("paging=%v domainScope=%v", paging, scope)
+	}
+}
