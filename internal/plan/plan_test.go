@@ -805,3 +805,21 @@ func TestSeedAuditMode(t *testing.T) {
 		t.Fatal("an invalid mode was seeded")
 	}
 }
+
+// TestLayoutHasAdminOnlyCLISpool: the CLI spools undelivered syslog events
+// in spool\cli, readable by SYSTEM and Administrators only.
+func TestLayoutHasAdminOnlyCLISpool(t *testing.T) {
+	var got *PathSpec
+	for _, p := range layout(`C:\ProgramData\adhibp`) {
+		if p.Path == `C:\ProgramData\adhibp\spool\cli` {
+			p := p
+			got = &p
+		}
+	}
+	if got == nil || got.Init != InitDir {
+		t.Fatalf("spool\\cli: %+v", got)
+	}
+	if got.SDDL != "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" {
+		t.Fatalf("spool\\cli SDDL %q", got.SDDL)
+	}
+}

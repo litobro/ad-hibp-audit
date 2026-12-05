@@ -26,9 +26,13 @@ type env struct {
 
 	now    func() time.Time
 	caller func() string
-	// emit delivers an event. The default writes to the Event Log and falls
-	// back to stderr; it never panics.
+	// emit delivers an event. The default (deliverEvent) writes to the
+	// Event Log and the configured syslog targets and JSON lines folder,
+	// falling back to stderr; it never panics.
 	emit func(events.Event)
+	// flags is the running command's flag set; deliverEvent reads its
+	// --root and --config.
+	flags *flag.FlagSet
 
 	pickDC     func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	openAdmin  func(ctx context.Context, server, realm string) (ad.Admin, error)
@@ -71,7 +75,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 		startSync:  startSyncService,
 		sleep:      time.Sleep,
 	}
-	e.emit = defaultEmitter(errOut)
+	e.emit = e.deliverEvent
 	return e
 }
 
@@ -102,6 +106,7 @@ func (c *common) configPath() string {
 func (e *env) newFlags(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(e.errOut)
+	e.flags = fs
 	return fs
 }
 

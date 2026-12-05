@@ -13,9 +13,6 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
-	"github.com/litobro/ad-hibp-audit/internal/config"
-	"github.com/litobro/ad-hibp-audit/internal/events"
-	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 )
 
@@ -163,16 +160,5 @@ func startService(ctx context.Context, name string) error {
 	return ctx.Err()
 }
 
-// defaultEmitter writes to the Application log and falls back to a plain
-// message on stderr if the event source or log cannot be used.
-func defaultEmitter(errOut io.Writer) func(events.Event) {
-	return func(e events.Event) {
-		bus, err := outputs.NewBus(config.Outputs{EventLog: true, AccountNames: "plain"}, "", nil)
-		if err != nil {
-			fmt.Fprintf(errOut, "adhibp: event log unavailable (%v); event %d: %s\n", err, e.ID, e.Name)
-			return
-		}
-		bus.Emit(e)
-		_ = bus.Close()
-	}
-}
+// platformEventLog: CLI events go to the Application log on Windows.
+const platformEventLog = true

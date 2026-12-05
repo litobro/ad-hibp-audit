@@ -57,6 +57,7 @@ func layout(root string) []PathSpec {
 		{Path: j("spool"), Init: InitDir, SDDL: traverseSDDL, Note: "traverse"},
 		{Path: j(`spool\sync`), Init: InitDir, SDDL: spoolSyncSDDL, Note: "sync only"},
 		{Path: j(`spool\audit`), Init: InitDir, SDDL: spoolAudSDDL, Note: "audit only"},
+		{Path: j(`spool\cli`), Init: InitDir, SDDL: adminSDDL, Note: "CLI admin events awaiting syslog: SYSTEM and Administrators only"},
 	}
 }
 

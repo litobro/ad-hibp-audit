@@ -5,11 +5,8 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
-
-	"github.com/litobro/ad-hibp-audit/internal/events"
 )
 
 var errWindowsOnly = errors.New("this operation is only supported on Windows")
@@ -30,7 +27,6 @@ func startAuditService(context.Context) error { return errWindowsOnly }
 
 func startSyncService(context.Context) error { return errWindowsOnly }
 
-// defaultEmitter has no Event Log off Windows: events go to stderr as CEF.
-func defaultEmitter(errOut io.Writer) func(events.Event) {
-	return func(e events.Event) { fmt.Fprintln(errOut, events.CEF(e, "cli")) }
-}
+// platformEventLog: there is no Event Log off Windows; CLI events are
+// printed to stderr as CEF instead.
+const platformEventLog = false
