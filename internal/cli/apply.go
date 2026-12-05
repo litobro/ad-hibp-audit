@@ -1,0 +1,94 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/litobro/ad-hibp-audit/internal/plan"
+)
+
+// hintRegistry adds the next step to the registry errors.
+func hintRegistry(err error) error {
+	switch {
+	case errors.Is(err, plan.ErrUntrustedRegistry):
+		return fmt.Errorf("%w\nhint: apply.db is not owned and writable only by SYSTEM and Administrators; run apply to move it aside and start a new registry", err)
+	case errors.Is(err, plan.ErrRegistryUnusable):
+		return fmt.Errorf("%w\nhint: apply moves an unusable apply.db aside; run adhibp apply", err)
+	}
+	return err
+}
+
+// Apply runs `adhibp apply`.
+func Apply(args []string, out, errOut io.Writer) int { return runApply(args, defaultEnv(out, errOut)) }
+
+func runApply(args []string, e *env) int {
+	var c common
+	var ps1 string
+	var force bool
+	fs := e.newFlags("apply")
+	c.add(fs, true)
+	fs.StringVar(&ps1, "emit-ps1", "", "write an idempotent PowerShell script of the plan instead of applying it")
+	fs.BoolVar(&force, "force-adopt", false, "adopt managed paths whose owner is not SYSTEM or Administrators")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return 2
+	}
+	if len(pos) > 1 {
+		return e.finish("apply", usagef("usage: adhibp apply [planfile] [--emit-ps1 out.ps1] -m <reason>"))
+	}
+	var reason string
+	if ps1 == "" { // emitting a script changes nothing
+		if reason, err = needReason(c.reason); err != nil {
+			return e.finish("apply", err)
+		}
+	}
+	ctx := context.Background()
+	cfg, hash, err := c.loadConfig()
+	if err != nil {
+		return e.finish("apply", err)
+	}
+	adm, err := e.connect(ctx, cfg)
+	if err != nil {
+		return e.finish("apply", err)
+	}
+	defer adm.Close()
+	host, err := e.newHost(c.root)
+	if err != nil {
+		return e.finish("apply", err)
+	}
+	reg, err := registry(host)
+	if err != nil {
+		return e.finish("apply", err)
+	}
+	var p *plan.Plan
+	if len(pos) == 1 {
+		p, err = plan.ReadFile(pos[0])
+	} else {
+		p, err = plan.BuildWith(ctx, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force})
+	}
+	if err != nil {
+		return e.finish("apply", hintRegistry(err))
+	}
+	if ps1 != "" {
+		if err := emitPS1(p, ps1); err != nil {
+			return e.finish("apply", err)
+		}
+		fmt.Fprintf(e.out, "wrote %s (%d changes); it changes nothing until run\n", ps1, len(p.Changes))
+		return 0
+	}
+	if err := plan.ApplyWith(ctx, p, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force}); err != nil {
+		if !errors.Is(err, plan.ErrStalePlan) && !errors.Is(err, plan.ErrUntrustedRegistry) && !errors.Is(err, plan.ErrRegistryUnusable) {
+			// Changes may already have been made before the failure.
+			e.adminAction("apply", reason, "outcome", "partial")
+		}
+		if errors.Is(err, plan.ErrStalePlan) {
+			fmt.Fprintln(e.errOut, "hint: the directory, host or config changed since the plan was made. If the services are already running, the sync service can change group whenChanged between plan and apply; run plan again, then apply.")
+		}
+		return e.finish("apply", hintRegistry(err))
+	}
+	e.adminAction("apply", reason)
+	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
+	return 0
+}

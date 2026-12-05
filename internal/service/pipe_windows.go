@@ -1,0 +1,337 @@
+//go:build windows
+
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+const (
+	// connTimeout bounds a whole client connection, from connect to
+	// disconnect, so a slow client cannot hold an instance.
+	connTimeout = 10 * time.Second
+	// drainTimeout and drainMax bound the wait for the client to close
+	// after the response.
+	drainTimeout = 2 * time.Second
+	drainMax     = 512
+	// pipeInstances is how many clients can be connected at once.
+	pipeInstances = 4
+)
+
+var errPipeTimeout = errors.New("pipe i/o timed out")
+
+var procImpersonateNamedPipeClient = windows.NewLazySystemDLL("advapi32.dll").NewProc("ImpersonateNamedPipeClient")
+
+// statusGroupMask is FILE_GENERIC_READ (0x120089) plus FILE_WRITE_DATA (0x2):
+// enough to send a request and read the answer. It leaves out
+// FILE_APPEND_DATA (0x4), which on a pipe is FILE_CREATE_PIPE_INSTANCE, so
+// the help-desk group cannot create a competing server instance.
+const statusGroupMask = "0x12008b"
+
+// pipeSDDL grants full access to SYSTEM, Administrators and the server's
+// own identity (needed to create further instances), and statusGroupMask to
+// the help-desk group if one is given. What a caller may do is then decided
+// per request: secret-set needs an elevated Administrators token (checked
+// by impersonation).
+func pipeSDDL(selfSID, statusGroupSID string) (string, error) {
+	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + selfSID + ")"
+	if statusGroupSID != "" {
+		sid, err := windows.StringToSid(statusGroupSID)
+		if err != nil {
+			return "", fmt.Errorf("status group SID %q: %w", statusGroupSID, err)
+		}
+		sddl += "(A;;" + statusGroupMask + ";;;" + sid.String() + ")"
+	}
+	return sddl, nil
+}
+
+// servePipe answers requests on PipeName with pipeInstances instances until
+// ctx is done. The first instance is created with FILE_FLAG_FIRST_PIPE_INSTANCE,
+// so the service fails rather than serve on a pipe someone else created.
+// Remote clients are rejected.
+func servePipe(ctx context.Context, statusGroupSID string, h *Handler, logf func(string, ...any)) error {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("own token: %w", err)
+	}
+	sddl, err := pipeSDDL(tu.User.Sid.String(), statusGroupSID)
+	if err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	name, _ := windows.UTF16PtrFromString(PipeName)
+
+	create := func(first bool) (windows.Handle, error) {
+		flags := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
+		if first {
+			flags |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
+		}
+		return windows.CreateNamedPipe(name, flags,
+			windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
+			pipeInstances, MaxMessage, MaxMessage, 0, sa)
+	}
+	// Instance 0 must be ours: if it fails (for example the name is
+	// squatted) the pipe is not served and the caller emits 1304.
+	first, err := create(true)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", PipeName, err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(pipeInstances)
+	go func() {
+		defer wg.Done()
+		defer windows.CloseHandle(first)
+		serveInstance(ctx, first, h, logf)
+	}()
+	for i := 1; i < pipeInstances; i++ {
+		go func() {
+			defer wg.Done()
+			// A further instance that cannot be created is retried with
+			// backoff; the others keep serving meanwhile.
+			backoff := time.Second
+			for {
+				ph, err := create(false)
+				if err == nil {
+					defer windows.CloseHandle(ph)
+					serveInstance(ctx, ph, h, logf)
+					return
+				}
+				logf("status pipe: create instance %d: %v; retrying in %s", i, err, backoff)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff = min(backoff*2, time.Minute)
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+// serveInstance runs one pipe instance: connect, answer one request,
+// disconnect, repeat.
+func serveInstance(ctx context.Context, ph windows.Handle, h *Handler, logf func(string, ...any)) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		logf("status pipe: %v", err)
+		return
+	}
+	defer windows.CloseHandle(ev)
+	for ctx.Err() == nil {
+		ov := windows.Overlapped{HEvent: ev}
+		err := windows.ConnectNamedPipe(ph, &ov)
+		if errors.Is(err, windows.ERROR_IO_PENDING) {
+			_, err = waitIO(ctx, ph, &ov, time.Time{})
+		}
+		if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+			if ctx.Err() != nil {
+				return
+			}
+			logf("status pipe: connect: %v", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		c := &pipeConn{ctx: ctx, h: ph, ev: ev, deadline: time.Now().Add(connTimeout)}
+		caller, err := identify(ph)
+		if err != nil {
+			logf("status pipe: identify client: %v", err)
+		} else if err := h.Serve(ctx, c, caller); err != nil {
+			logf("status pipe: %v", err)
+		}
+		c.drain()
+		_ = windows.DisconnectNamedPipe(ph)
+	}
+}
+
+// identify impersonates the client to read its account name and whether its
+// token is an elevated member of Administrators. A deny-only Administrators
+// SID (an unelevated admin) does not count.
+func identify(ph windows.Handle) (Caller, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if r, _, err := procImpersonateNamedPipeClient.Call(uintptr(ph)); r == 0 {
+		return Caller{}, fmt.Errorf("ImpersonateNamedPipeClient: %w", err)
+	}
+	defer windows.RevertToSelf()
+	var tok windows.Token
+	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok); err != nil {
+		return Caller{}, fmt.Errorf("OpenThreadToken: %w", err)
+	}
+	defer tok.Close()
+	var c Caller
+	if tu, err := tok.GetTokenUser(); err == nil {
+		if acct, dom, _, err := tu.User.Sid.LookupAccount(""); err == nil {
+			c.Name = dom + `\` + acct
+		} else {
+			c.Name = tu.User.Sid.String()
+		}
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return c, err
+	}
+	c.Admin, err = tok.IsMember(admins)
+	return c, err
+}
+
+// pipeConn is one client connection with overlapped I/O. Every read and
+// write is bounded by one connection-wide deadline and by ctx.
+type pipeConn struct {
+	ctx      context.Context
+	h        windows.Handle
+	ev       windows.Handle
+	deadline time.Time
+}
+
+func (c *pipeConn) Read(p []byte) (int, error) {
+	if !time.Now().Before(c.deadline) {
+		return 0, errPipeTimeout
+	}
+	var n uint32
+	ov := windows.Overlapped{HEvent: c.ev}
+	err := windows.ReadFile(c.h, p, &n, &ov)
+	if errors.Is(err, windows.ERROR_IO_PENDING) {
+		n, err = waitIO(c.ctx, c.h, &ov, c.deadline)
+	}
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+		return int(n), io.EOF
+	}
+	return int(n), err
+}
+
+func (c *pipeConn) Write(p []byte) (int, error) {
+	if !time.Now().Before(c.deadline) {
+		return 0, errPipeTimeout
+	}
+	var n uint32
+	ov := windows.Overlapped{HEvent: c.ev}
+	err := windows.WriteFile(c.h, p, &n, &ov)
+	if errors.Is(err, windows.ERROR_IO_PENDING) {
+		n, err = waitIO(c.ctx, c.h, &ov, c.deadline)
+	}
+	return int(n), err
+}
+
+// drain waits briefly for the client to close its end, so disconnecting does
+// not discard a response it has not read yet. It reads at most drainMax
+// bytes and never past the connection deadline.
+func (c *pipeConn) drain() {
+	if d := time.Now().Add(drainTimeout); d.Before(c.deadline) {
+		c.deadline = d
+	}
+	var b [64]byte
+	for total := 0; total < drainMax; {
+		n, err := c.Read(b[:])
+		if err != nil {
+			return
+		}
+		total += n
+	}
+}
+
+// waitIO waits for a pending overlapped operation until deadline (zero: no
+// limit) or ctx is done, cancelling the operation in that case.
+func waitIO(ctx context.Context, h windows.Handle, ov *windows.Overlapped, deadline time.Time) (uint32, error) {
+	for {
+		ev, err := windows.WaitForSingleObject(ov.HEvent, 250)
+		if err != nil {
+			return 0, err
+		}
+		if ev == windows.WAIT_OBJECT_0 {
+			break
+		}
+		if ctx.Err() != nil || (!deadline.IsZero() && time.Now().After(deadline)) {
+			_ = windows.CancelIoEx(h, ov)
+			var n uint32
+			_ = windows.GetOverlappedResult(h, ov, &n, true)
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			return 0, errPipeTimeout
+		}
+	}
+	var n uint32
+	err := windows.GetOverlappedResult(h, ov, &n, false)
+	return n, err
+}
+
+// Call sends one request to the sync service's status pipe and returns the
+// response. It is the client side used by the CLI.
+//
+// The pipe is opened at SECURITY_IDENTIFICATION, so a server can learn who
+// the caller is but cannot act as them. Before anything is sent, the server
+// end must belong to the running adhibp-sync service process: a process that
+// squats on the pipe name gets nothing, not even a secret.
+func Call(req Request) (Response, error) {
+	name, _ := windows.UTF16PtrFromString(PipeName)
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+		windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+	if err != nil {
+		return Response{}, fmt.Errorf("open %s (is %s running?): %w", PipeName, SyncServiceName, err)
+	}
+	f := os.NewFile(uintptr(h), PipeName)
+	defer f.Close()
+	if err := verifyPipeServer(h); err != nil {
+		return Response{}, err
+	}
+	if err := WriteMessage(f, req); err != nil {
+		return Response{}, err
+	}
+	var resp Response
+	if err := ReadMessage(f, &resp); err != nil {
+		return Response{}, err
+	}
+	return resp, nil
+}
+
+// verifyPipeServer checks that the pipe's server process is the one the SCM
+// reports for adhibp-sync.
+func verifyPipeServer(h windows.Handle) error {
+	var serverPID uint32
+	if err := windows.GetNamedPipeServerProcessId(h, &serverPID); err != nil {
+		return fmt.Errorf("pipe server process: %w", err)
+	}
+	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return fmt.Errorf("service manager: %w", err)
+	}
+	defer windows.CloseServiceHandle(m)
+	n, _ := windows.UTF16PtrFromString(SyncServiceName)
+	sh, err := windows.OpenService(m, n, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", SyncServiceName, err)
+	}
+	defer windows.CloseServiceHandle(sh)
+	st, err := (&mgr.Service{Name: SyncServiceName, Handle: sh}).Query()
+	if err != nil {
+		return fmt.Errorf("query %s: %w", SyncServiceName, err)
+	}
+	if st.State != svc.Running || st.ProcessId == 0 || st.ProcessId != serverPID {
+		return fmt.Errorf("refusing %s: its server (pid %d) is not the running %s service (pid %d)",
+			PipeName, serverPID, SyncServiceName, st.ProcessId)
+	}
+	return nil
+}

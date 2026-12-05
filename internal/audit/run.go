@@ -1,0 +1,632 @@
+package audit
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drsr"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/hashstore"
+	"github.com/litobro/ad-hibp-audit/internal/schedule"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/syncer"
+)
+
+// RunKind selects a full nightly audit or an early re-check of changed flags.
+type RunKind int
+
+const (
+	Nightly RunKind = iota
+	Recheck
+)
+
+func (k RunKind) String() string {
+	if k == Recheck {
+		return "recheck"
+	}
+	return "nightly"
+}
+
+// Emitter receives events (outputs.Bus satisfies it).
+type Emitter interface {
+	Emit(events.Event)
+}
+
+// Summary is the outcome of one run.
+type Summary struct {
+	Scanned, Breached, Flagged, Cleared, Queued, Errors int
+	Partial, Clean, BreakerTripped                      bool
+	// PrivilegedLookupFailed means a privileged-group lookup failed, so the
+	// run was partial and all new enforcement was suppressed.
+	PrivilegedLookupFailed bool
+}
+
+// Deps is everything Run needs. The caller opens and closes Repl, Store and
+// Ledger; Run uses exactly one Replicator for the whole run.
+type Deps struct {
+	Dir   ad.Directory
+	Repl  drsr.Replicator
+	Store *hashstore.Store
+	// PrevManifest and PrevErr are the results of hashstore.PreviousManifest
+	// for the store root. Both nil means no previous store is recorded.
+	PrevManifest *hashstore.Manifest
+	PrevErr      error
+	Ledger       *state.AuditDB
+	Bus          Emitter
+	Dom          *config.Domain
+	Window       schedule.Window
+	Now          func() time.Time
+	// RotateGroupDN and ScopeGroupDNs (one per Dom.Audit.Scope entry) are
+	// resolved by the caller from their objectGUIDs.
+	RotateGroupDN string
+	ScopeGroupDNs []string
+	ReportDir     string
+	// MaxStoreAge is hashes.max_age. Zero or less refuses every store.
+	MaxStoreAge time.Duration
+	// AllowTestStore lets a store with fewer than 20 prefix bits skip the
+	// size floor when no previous store is recorded. Tests only.
+	AllowTestStore bool
+}
+
+// ErrStoreInvalid is returned when the hash store failed validation; the run
+// made no changes (event 1300).
+var ErrStoreInvalid = errors.New("audit: hash store invalid or stale")
+
+// Production stores use 20 prefix bits. With no previous store recorded, a
+// production store must hold at least this many hashes (HIBP holds ~1bn).
+const (
+	prodPrefixBits    = 20
+	minBootstrapCount = 500_000_000
+)
+
+// maxFutureSkew is how far a manifest's finish time may lie in the future
+// before the store is refused (a future time would never go stale).
+const maxFutureSkew = 5 * time.Minute
+
+// account is what the scan learned about one account.
+type account struct {
+	user    ad.User
+	known   bool // user read and (if enabled) replicated without error
+	deleted bool // ledger account whose ReadUser returned ErrNotFound
+	// rotateOnly marks a rotate-group member with no ledger row and outside
+	// the scope: if ReadUser cannot find it as a user (a nested group, a
+	// computer, a deleted object) it is skipped, never closed or removed.
+	rotateOnly bool
+	breached   bool
+	noPassword bool
+	privileged bool
+	excepted   bool
+	inGroup    bool
+	flag       *state.Flag // open ledger row, or nil
+	scanned    bool        // reached in the scan loop (not cut off by the window)
+	errCode    string
+	dec        Decision
+	outcome    string
+}
+
+type runner struct {
+	ctx   context.Context
+	d     Deps
+	kind  RunKind
+	runID string
+	start time.Time
+
+	mode        state.Mode
+	cleanRuns   int
+	backlogDone bool
+	privFailed  bool // a privileged-group lookup failed: no new enforcement
+	backlogRan  bool // this run performed backlog selection
+	storeVer    string
+
+	openFlags  map[ad.GUID]*state.Flag
+	excepted   map[ad.GUID]bool
+	inGroup    map[ad.GUID]bool
+	privileged map[ad.GUID]bool
+
+	accounts []*account
+
+	partial   bool // some account was not checked
+	ldapErr   bool
+	replErr   bool
+	pwChecked int // accounts replicated without error
+	noPw      int // of those, accounts with no unicodePwd
+	dropped   int // events that failed to build
+	sum       Summary
+	buf       [16]byte // the one NT hash buffer, zeroed after each account
+	reportErr error
+}
+
+func (r *runner) now() time.Time { return r.d.Now() }
+
+// Run performs one audit run (design section 6.3). It validates the store
+// first and fails closed: with an invalid, stale or rolled-back store it
+// emits 1300, writes nothing and returns ErrStoreInvalid.
+func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Bus == nil {
+		d.Bus = nopEmitter{}
+	}
+	r := &runner{ctx: ctx, d: d, kind: kind}
+	r.start = r.now()
+	r.runID = newRunID(r.start)
+	r.emit(events.EvJobStart, 0, map[string]string{"job": "audit-" + kind.String(), "run_id": r.runID})
+
+	var err error
+	if r.mode, r.cleanRuns, err = d.Ledger.Mode(); err != nil {
+		return r.finish(fmt.Errorf("audit: reading mode: %w", err))
+	}
+	if r.backlogDone, err = d.Ledger.BacklogDone(); err != nil {
+		return r.finish(fmt.Errorf("audit: reading backlog state: %w", err))
+	}
+
+	if detail := r.checkStore(); detail != "" {
+		f := map[string]string{"detail": detail, "run_id": r.runID}
+		if r.storeVer != "" {
+			f["store_version"] = r.storeVer
+		}
+		r.emit(events.EvStoreInvalid, 0, f)
+		r.partial = true
+		if kind == Nightly {
+			if _, err := d.Ledger.RecordRun(false); err != nil {
+				return r.finish(err)
+			}
+		}
+		return r.finish(ErrStoreInvalid)
+	}
+
+	if err := r.load(); err != nil {
+		return r.finish(err)
+	}
+	r.scan()
+	r.checkSecrets()
+	r.decide()
+	if err := r.apply(); err != nil {
+		return r.finish(err)
+	}
+	r.sum.Clean = !r.partial && !r.ldapErr && !r.replErr && !r.sum.BreakerTripped
+	if kind == Nightly {
+		if err := r.recordRun(); err != nil {
+			return r.finish(err)
+		}
+	}
+	return r.finish(nil)
+}
+
+// finish writes the report, emits 1001 and returns the summary.
+func (r *runner) finish(err error) (Summary, error) {
+	r.sum.Partial = r.partial
+	r.sum.PrivilegedLookupFailed = r.privFailed
+	if err != nil {
+		r.sum.Clean = false
+	}
+	r.writeReport(err)
+	if r.reportErr != nil {
+		r.sum.Errors++
+	}
+	r.sum.Errors += r.dropped
+	s := r.sum
+	r.emit(events.EvJobEnd, 0, map[string]string{
+		"job": "audit-" + r.kind.String(), "run_id": r.runID, "mode": r.eventMode(true),
+		"counts": fmt.Sprintf("scanned=%d breached=%d flagged=%d cleared=%d queued=%d errors=%d",
+			s.Scanned, s.Breached, s.Flagged, s.Cleared, s.Queued, s.Errors),
+		"partial":  strconv.FormatBool(s.Partial),
+		"duration": r.now().Sub(r.start).Round(time.Second).String(),
+	})
+	return s, err
+}
+
+// checkStore applies ruling 1 and returns a short 1300 detail code, or "".
+func (r *runner) checkStore() string {
+	st := r.d.Store
+	if st == nil {
+		return "unavailable"
+	}
+	cur := st.Manifest()
+	r.storeVer = cur.Version
+	if r.d.PrevErr != nil {
+		return "previous_unreadable"
+	}
+	prev := r.d.PrevManifest
+	if prev == nil && !bootstrapOK(cur, r.d.AllowTestStore) {
+		return "no_baseline"
+	}
+	if err := hashstore.Validate(cur, prev); err != nil {
+		return "invalid"
+	}
+	if prev != nil && notNewer(cur.Version, prev.Version) {
+		return "rollback"
+	}
+	if r.d.MaxStoreAge <= 0 {
+		return "max_age_unset"
+	}
+	now := r.now()
+	if cur.Finished.After(now.Add(maxFutureSkew)) {
+		return "future"
+	}
+	if now.Sub(cur.Finished) > r.d.MaxStoreAge {
+		return "stale"
+	}
+	return ""
+}
+
+// bootstrapOK decides whether a store with no recorded previous version may
+// be used: it must be production width and plausibly complete. allowTest
+// admits narrower test stores of any size.
+func bootstrapOK(m hashstore.Manifest, allowTest bool) bool {
+	if m.PrefixBits != prodPrefixBits {
+		return allowTest
+	}
+	return m.Count >= minBootstrapCount
+}
+
+// notNewer reports whether store version a is not strictly newer than b.
+// Versions are UTC timestamps (20060102T150405Z) with an optional -N suffix.
+func notNewer(a, b string) bool {
+	ab, an := splitVersion(a)
+	bb, bn := splitVersion(b)
+	if ab != bb {
+		return ab < bb
+	}
+	return an <= bn
+}
+
+func splitVersion(v string) (string, int) {
+	base, suf, ok := strings.Cut(v, "-")
+	if !ok {
+		return v, 1
+	}
+	n, err := strconv.Atoi(suf)
+	if err != nil {
+		return v, 1
+	}
+	return base, n
+}
+
+// load reads the ledger, exceptions, rotate group and privileged groups.
+func (r *runner) load() error {
+	flags, err := r.d.Ledger.Flags()
+	if err != nil {
+		return fmt.Errorf("audit: reading flags: %w", err)
+	}
+	r.openFlags = map[ad.GUID]*state.Flag{}
+	for i := range flags {
+		r.openFlags[flags[i].GUID] = &flags[i]
+	}
+	exc, err := r.d.Ledger.Exceptions(r.now())
+	if err != nil {
+		return fmt.Errorf("audit: reading exceptions: %w", err)
+	}
+	r.excepted = map[ad.GUID]bool{}
+	for _, e := range exc {
+		r.excepted[e.GUID] = true
+	}
+
+	members, err := r.d.Dir.DirectMembers(r.ctx, r.d.RotateGroupDN)
+	if err != nil {
+		// Without the group's membership no decision is safe: stop here.
+		r.ldapErr, r.partial = true, true
+		r.sum.Errors++
+		r.inGroup = nil
+		return nil
+	}
+	r.inGroup = map[ad.GUID]bool{}
+	for _, g := range members {
+		r.inGroup[g] = true
+	}
+	r.loadPrivileged()
+	return nil
+}
+
+type privGroup struct {
+	dn       string
+	optional bool // absent outside the forest root domain
+}
+
+// privilegedGroupDNs lists the section 6.4 privileged groups by their
+// default DNs: Domain/Enterprise/Schema Admins under CN=Users, the builtin
+// groups under CN=Builtin. The Directory interface has no SID lookup, so
+// they are found by DN. Localized domains (where these CNs are translated)
+// and renamed groups fail the lookup, which makes every run partial; such
+// domains rely on adminCount=1 (set by SDProp on members of protected
+// groups) until a RID/well-known-SID lookup is added.
+func privilegedGroupDNs(domainDN string) []privGroup {
+	return []privGroup{
+		{"CN=Domain Admins,CN=Users," + domainDN, false},
+		{"CN=Enterprise Admins,CN=Users," + domainDN, true},
+		{"CN=Schema Admins,CN=Users," + domainDN, true},
+		{"CN=Administrators,CN=Builtin," + domainDN, false},
+		{"CN=Account Operators,CN=Builtin," + domainDN, false},
+		{"CN=Server Operators,CN=Builtin," + domainDN, false},
+		{"CN=Backup Operators,CN=Builtin," + domainDN, false},
+	}
+}
+
+func (r *runner) loadPrivileged() {
+	r.privileged = map[ad.GUID]bool{}
+	for _, g := range privilegedGroupDNs(domainDN(r.d.Dom.Name)) {
+		users, err := r.d.Dir.InChainUsers(r.ctx, g.dn)
+		if err != nil {
+			if g.optional && errors.Is(err, ad.ErrNotFound) {
+				continue
+			}
+			// Unknown privilege could give a privileged account a grace
+			// period: the run is partial (no clears) and apply suppresses
+			// all new enforcement (Flag, FlagNoGrace, EnforceRetry, Adopt).
+			r.ldapErr, r.partial, r.privFailed = true, true, true
+			r.sum.Errors++
+			continue
+		}
+		for _, u := range users {
+			r.privileged[u.GUID] = true
+		}
+	}
+}
+
+// domainDN turns corp.contoso.com into DC=corp,DC=contoso,DC=com.
+func domainDN(name string) string {
+	parts := strings.Split(strings.Trim(name, "."), ".")
+	for i, p := range parts {
+		parts[i] = "DC=" + p
+	}
+	return strings.Join(parts, ",")
+}
+
+// scan builds the account list and replicates each account in turn.
+func (r *runner) scan() {
+	if r.inGroup == nil {
+		return
+	}
+	switch r.kind {
+	case Nightly:
+		r.buildNightlyScope()
+	case Recheck:
+		r.buildRecheckScope()
+	}
+	for _, a := range r.accounts {
+		if err := r.ctx.Err(); err != nil || !r.d.Window.Contains(r.now()) {
+			r.partial = true
+			break
+		}
+		if r.check(a) {
+			a.scanned = true
+			r.sum.Scanned++
+		}
+	}
+}
+
+// buildNightlyScope is the union of the scope groups' in-chain users, every
+// open ledger account (section 6.4: flagged accounts stay audited after they
+// leave scope) and every direct member of the rotate group, so an adopted
+// member outside the scope is adopted or cleared too.
+func (r *runner) buildNightlyScope() {
+	seen := map[ad.GUID]*account{}
+	if len(r.d.ScopeGroupDNs) != len(r.d.Dom.Audit.Scope) || len(r.d.ScopeGroupDNs) == 0 {
+		r.ldapErr, r.partial = true, true
+		r.sum.Errors++
+	}
+	for _, dn := range r.d.ScopeGroupDNs {
+		users, err := r.d.Dir.InChainUsers(r.ctx, dn)
+		if err != nil {
+			r.ldapErr, r.partial = true, true
+			r.sum.Errors++
+			continue
+		}
+		for _, u := range users {
+			if _, ok := seen[u.GUID]; !ok {
+				a := &account{user: u, known: true}
+				seen[u.GUID] = a
+				r.accounts = append(r.accounts, a)
+			}
+		}
+	}
+	if r.mode == state.ModeReportOnly {
+		r.addWouldBeScope(seen)
+	}
+	sort.SliceStable(r.accounts, func(i, j int) bool { return r.accounts[i].user.SAM < r.accounts[j].user.SAM })
+	for _, f := range r.sortedFlags() {
+		if _, ok := seen[f.GUID]; ok {
+			continue
+		}
+		a := &account{user: ad.User{GUID: f.GUID, SAM: f.SAM}}
+		seen[f.GUID] = a
+		r.accounts = append(r.accounts, a)
+	}
+	var rest []ad.GUID
+	for g := range r.inGroup {
+		if _, ok := seen[g]; !ok {
+			rest = append(rest, g)
+		}
+	}
+	sort.Slice(rest, func(i, j int) bool { return bytes.Compare(rest[i][:], rest[j][:]) < 0 })
+	for _, g := range rest {
+		r.accounts = append(r.accounts, &account{user: ad.User{GUID: g}, rotateOnly: true})
+	}
+}
+
+// addWouldBeScope adds, in report-only mode, the users the shadow rules
+// would put in the scope groups. The sync runs dry in report-only, so on a
+// fresh install the scope groups are empty; without this a report-only
+// report and auto's clean-run count would cover nobody. The planner reads
+// the directory with the audit's own connection and takes nothing the sync
+// writes. A failure makes the run partial.
+func (r *runner) addWouldBeScope(seen map[ad.GUID]*account) {
+	users, err := syncer.WouldBeMembers(r.ctx, r.d.Dir, r.d.Dom)
+	if err != nil {
+		r.ldapErr, r.partial = true, true
+		r.sum.Errors++
+		return
+	}
+	for _, u := range users {
+		if _, ok := seen[u.GUID]; !ok {
+			a := &account{user: u, known: true}
+			seen[u.GUID] = a
+			r.accounts = append(r.accounts, a)
+		}
+	}
+}
+
+// buildRecheckScope lists open flags only; check skips those whose password
+// has not changed since the flag.
+func (r *runner) buildRecheckScope() {
+	for _, f := range r.sortedFlags() {
+		r.accounts = append(r.accounts, &account{user: ad.User{GUID: f.GUID, SAM: f.SAM}})
+	}
+}
+
+func (r *runner) sortedFlags() []*state.Flag {
+	out := make([]*state.Flag, 0, len(r.openFlags))
+	for _, f := range r.openFlags {
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].FlaggedAt.Equal(out[j].FlaggedAt) {
+			return out[i].FlaggedAt.Before(out[j].FlaggedAt)
+		}
+		return out[i].SAM < out[j].SAM
+	})
+	return out
+}
+
+// check reads (if needed) and replicates one account and looks its hash up.
+// It returns false for an account this run does not cover (a re-check of a
+// flag whose password has not changed).
+func (r *runner) check(a *account) bool {
+	g := a.user.GUID
+	a.flag = r.openFlags[g]
+	a.inGroup = r.inGroup[g]
+	a.excepted = r.excepted[g]
+	a.privileged = r.privileged[g]
+
+	if !a.known { // ledger account not found through scope: read it
+		u, err := r.d.Dir.ReadUser(r.ctx, g)
+		switch {
+		case errors.Is(err, ad.ErrNotFound) && a.rotateOnly:
+			// Not a user (a nested group or computer) or already gone:
+			// only ledger accounts take the deleted path.
+			return false
+		case errors.Is(err, ad.ErrNotFound):
+			a.deleted = true
+			return true
+		case err != nil:
+			r.ldapErr, r.partial = true, true
+			r.sum.Errors++
+			a.errCode = "read_failed"
+			return true
+		}
+		a.user, a.known = u, true
+	}
+	if r.kind == Recheck && (a.flag == nil || !passwordChanged(a.user, a.flag)) {
+		return false
+	}
+	if !a.user.Enabled {
+		return true // disabled: no hash needed (Decide closes or ignores it)
+	}
+
+	hasPwd, err := r.d.Repl.NTHash(r.ctx, g, &r.buf)
+	if err != nil {
+		clear(r.buf[:])
+		r.replErr, r.partial = true, true
+		r.sum.Errors++
+		a.known = false
+		a.errCode = "replication_failed"
+		return true
+	}
+	r.pwChecked++
+	if !hasPwd {
+		r.noPw++
+		a.noPassword = true
+	} else {
+		a.breached = r.d.Store.Contains(&r.buf)
+	}
+	clear(r.buf[:])
+	if a.breached {
+		r.sum.Breached++
+	}
+	return true
+}
+
+// secretsMissing reports whether too many replicated accounts came back
+// without a unicodePwd: more than 1% of them or more than 10, whichever is
+// smaller (so also all of them). That points at a missing right
+// (Replicating Directory Changes All) or a broken decryption rather than at
+// real accounts with no password.
+func secretsMissing(noPw, checked int) bool {
+	if noPw == 0 {
+		return false
+	}
+	return noPw*100 > checked || noPw > 10
+}
+
+// checkSecrets makes the run partial (no clears, not clean) and raises an
+// alert-severity 1300 when secretsMissing.
+func (r *runner) checkSecrets() {
+	if !secretsMissing(r.noPw, r.pwChecked) {
+		return
+	}
+	r.partial = true
+	r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
+		"detail": "secrets_missing", "run_id": r.runID,
+		"counts": fmt.Sprintf("no_password=%d replicated=%d", r.noPw, r.pwChecked),
+	})
+}
+
+// alertSeverity raises an event to the email alert threshold (7).
+const alertSeverity = 7
+
+// decide runs the decision table once the scan is over, so RunComplete
+// reflects the whole run.
+func (r *runner) decide() {
+	complete := !r.partial
+	for _, a := range r.accounts {
+		switch {
+		case a.deleted:
+			a.dec = Decision{Action: Close, Event: evCleared, Reason: "deleted"}
+		case !a.scanned:
+			a.dec = Decision{Action: None}
+		default:
+			a.dec = Decide(Input{
+				User: a.user, Privileged: a.privileged, Breached: a.breached, Excepted: a.excepted,
+				InRotateGroup: a.inGroup, RunComplete: complete, Flag: a.flag, Known: a.known,
+				NoPassword: a.noPassword,
+			})
+		}
+	}
+}
+
+// eventMode is the mode reported on events: "enforced" only when writes are
+// allowed for this kind of action.
+func (r *runner) eventMode(enforcing bool) string {
+	if enforcing && r.mode == state.ModeEnforced {
+		return string(state.ModeEnforced)
+	}
+	return string(state.ModeReportOnly)
+}
+
+func (r *runner) emit(id, sev int, fields map[string]string) {
+	e, err := events.New(id, fields)
+	if err != nil {
+		r.dropped++
+		return
+	}
+	if sev > 0 {
+		e.Severity = sev
+	}
+	r.d.Bus.Emit(e)
+}
+
+func guidHex(g ad.GUID) string { return hex.EncodeToString(g[:]) }
+
+type nopEmitter struct{}
+
+func (nopEmitter) Emit(events.Event) {}

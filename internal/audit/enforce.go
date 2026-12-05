@@ -1,0 +1,553 @@
+package audit
+
+import (
+	"errors"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+)
+
+// auditCaller is the identity recorded when the audit itself changes mode.
+const auditCaller = "adhibp-audit"
+
+// drainAll is the Dequeue size used to read the whole backlog queue.
+const drainAll = 1 << 30
+
+// Report outcomes (also the "outcome" event field).
+const (
+	outApplied    = "applied"
+	outDryRun     = "dry_run"    // report-only: decided, not written
+	outSuppressed = "suppressed" // breaker tripped
+	outQueued     = "queued"     // backlog wave limit
+	outDeferred   = "deferred"   // clear skipped on a partial run
+	outFailed     = "failed"
+	outNone       = "none"
+)
+
+// isEnforcement reports whether an action would enforce (or record) a flag.
+func isEnforcement(a Action) bool {
+	return a == Flag || a == FlagNoGrace || a == EnforceRetry || a == Adopt
+}
+
+// isNewFlag reports whether a decision would create a new flag: Flag or
+// FlagNoGrace with no open ledger row. Retries and adoptions are not new.
+func isNewFlag(a *account) bool {
+	return a.flag == nil && (a.dec.Action == Flag || a.dec.Action == FlagNoGrace)
+}
+
+// apply carries out the decisions under the enforcement mode (section 6.5).
+// Outside enforced mode it emits the same events with mode=report-only and
+// makes no directory or ledger writes.
+func (r *runner) apply() error {
+	if r.inGroup == nil {
+		return nil // rotate group unreadable: no decisions were made
+	}
+	enforcing := r.mode == state.ModeEnforced
+
+	allowed := map[ad.GUID]string{} // new flags: outcome when not applied
+	if r.kind == Nightly {
+		if enforcing && r.privFailed {
+			// Suppressed below; no backlog selection, so the backlog run
+			// is not used up by a run that enforced nothing.
+		} else if enforcing {
+			if err := r.selectNewFlags(allowed); err != nil {
+				return err
+			}
+		} else if err := r.hypotheticalBreaker(); err != nil {
+			return err
+		}
+	}
+
+	for _, a := range r.accounts {
+		d := a.dec
+		switch {
+		case d.Action == None:
+			a.outcome = outNone
+			continue
+		case d.Action == ReportOnly:
+			a.outcome = outApplied
+			r.emitDecision(a, true, nil)
+			continue
+		case (d.Action == Clear || a.deleted) && r.partial:
+			a.outcome = outDeferred // a partial run never clears or closes deleted accounts
+			continue
+		case !enforcing:
+			a.outcome = outDryRun
+			r.emitDecision(a, false, nil)
+			continue
+		case r.privFailed && isEnforcement(d.Action):
+			a.outcome = outSuppressed
+			r.emitDecision(a, false, map[string]string{"outcome": outSuppressed})
+			continue
+		}
+		if isNewFlag(a) {
+			if out, held := allowed[a.user.GUID]; held {
+				a.outcome = out
+				r.emitDecision(a, false, map[string]string{"outcome": out})
+				continue
+			}
+		}
+		if err := r.enforce(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// selectNewFlags applies the backlog and the circuit breaker to this run's
+// new flags. Every new flag that must not be applied is put in held with its
+// outcome. The first enforced run (the backlog run) is exempt from the
+// breaker; with backlog=waves it flags at most per_day accounts, oldest
+// pwdLastSet first, and queues the rest. Later runs take up to per_day
+// accounts from the queue; any other new flag counts towards the breaker.
+func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
+	r.backlogRan = !r.backlogDone
+	var cands []*account
+	for _, a := range r.accounts {
+		if isNewFlag(a) {
+			cands = append(cands, a)
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].user.PwdLastSet < cands[j].user.PwdLastSet })
+
+	queued, err := r.d.Ledger.Dequeue(drainAll)
+	if err != nil {
+		return err
+	}
+	inQueue := map[ad.GUID]state.Queued{}
+	for _, q := range queued {
+		inQueue[q.GUID] = q
+	}
+
+	// Privileged accounts (FlagNoGrace) skip the waves: they are enforced on
+	// the backlog run and count towards the breaker on later runs.
+	backlogRun := !r.backlogDone
+	var backlog, fresh []*account
+	for _, a := range cands {
+		if a.dec.Action == FlagNoGrace {
+			if backlogRun {
+				continue // enforced below, never queued
+			}
+			fresh = append(fresh, a)
+			continue
+		}
+		if _, q := inQueue[a.user.GUID]; backlogRun || q {
+			backlog = append(backlog, a)
+		} else {
+			fresh = append(fresh, a)
+		}
+	}
+
+	limit := len(backlog)
+	if r.d.Dom.Enforcement.Backlog.Mode == "waves" {
+		limit = min(limit, max(r.d.Dom.Enforcement.Backlog.PerDay, 0))
+	}
+	requeue := backlog[limit:]
+	wave := backlog[:limit]
+
+	maxNew := r.d.Dom.Enforcement.MaxNewPerRun
+	if len(fresh) > maxNew {
+		r.sum.BreakerTripped = true
+		r.emit(events.EvCircuitBreaker, 0, map[string]string{
+			"new_flags": strconv.Itoa(len(fresh)), "limit": strconv.Itoa(maxNew),
+			"mode": r.eventMode(true), "run_id": r.runID,
+		})
+		for _, a := range fresh {
+			held[a.user.GUID] = outSuppressed
+		}
+		// Nothing new is enforced: the wave goes back to the queue.
+		requeue = append(append([]*account(nil), wave...), requeue...)
+		for _, a := range wave {
+			held[a.user.GUID] = outSuppressed
+		}
+	}
+
+	keep := map[ad.GUID]int64{}
+	for _, a := range requeue {
+		if _, ok := held[a.user.GUID]; !ok {
+			held[a.user.GUID] = outQueued
+		}
+		keep[a.user.GUID] = a.user.PwdLastSet
+	}
+	// Queue entries this run did not decide on (not reached, or unread) stay
+	// queued; entries decided as anything but a new flag are dropped.
+	decided := map[ad.GUID]bool{}
+	for _, a := range r.accounts {
+		if a.scanned && a.known {
+			decided[a.user.GUID] = true
+		}
+	}
+	for _, q := range queued {
+		if _, ok := keep[q.GUID]; !ok && !decided[q.GUID] {
+			keep[q.GUID] = q.PwdLastSet
+		}
+	}
+	var errs []error
+	for g, pls := range keep {
+		if err := r.d.Ledger.Enqueue(g, pls); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	r.sum.Queued = len(keep)
+	return errors.Join(errs...)
+}
+
+// hypotheticalBreaker evaluates the breaker outside enforced mode (section
+// 6.5: a clean run must not have tripped it). It compares the change, not
+// the total: the would-be new flags (breached, not flagged) against the
+// count stored by the last complete run, so a large but stable backlog can
+// still switch auto to enforced (waves pace it) while a sudden jump trips.
+// The first run, with no stored count, never trips. A trip emits 1200 with
+// mode=report-only and makes the run unclean. Complete runs store the count.
+func (r *runner) hypotheticalBreaker() error {
+	n := 0
+	for _, a := range r.accounts {
+		if isNewFlag(a) {
+			n++
+		}
+	}
+	last, ok, err := r.d.Ledger.LastBreachedCount()
+	if err != nil {
+		return err
+	}
+	if !r.partial {
+		if err := r.d.Ledger.SetLastBreachedCount(n); err != nil {
+			return err
+		}
+	}
+	maxNew := r.d.Dom.Enforcement.MaxNewPerRun
+	if !ok || n-last <= maxNew {
+		return nil
+	}
+	r.sum.BreakerTripped = true
+	r.emit(events.EvCircuitBreaker, 0, map[string]string{
+		"new_flags": strconv.Itoa(n - last), "limit": strconv.Itoa(maxNew),
+		"mode": r.eventMode(false), "run_id": r.runID,
+	})
+	return nil
+}
+
+// enforce performs one decision's writes in enforced mode (ruling 5).
+func (r *runner) enforce(a *account) error {
+	switch a.dec.Action {
+	case Flag, EnforceRetry:
+		return r.enforceFlag(a)
+	case FlagNoGrace:
+		return r.enforceNoGrace(a)
+	case Adopt:
+		return r.adopt(a)
+	case Repeat:
+		// The user's own change started a new grace period: rebase the flag
+		// on the DC's pwdLastSet so the same change is not counted again.
+		at := fileTimeToTime(a.user.PwdLastSet)
+		exp := at.Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
+		offences := a.flag.Offences + 1
+		if err := r.d.Ledger.RebaseFlag(a.user.GUID, at, exp, offences); err != nil {
+			return err
+		}
+		a.outcome = outApplied
+		r.emitDecision(a, true, map[string]string{"offences": strconv.Itoa(offences)})
+	case Clear, Close:
+		if err := r.d.Dir.RemoveMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{a.user.GUID}); err != nil {
+			r.ldapErr = true
+			r.sum.Errors++
+			a.outcome, a.errCode = outFailed, "group_remove_failed"
+			return nil // the flag stays open and is retried next run
+		}
+		if a.flag != nil {
+			if err := r.d.Ledger.CloseFlag(a.user.GUID, reasonCode(a.dec)); err != nil {
+				return err
+			}
+		}
+		a.outcome = outApplied
+		if a.dec.Action == Clear {
+			r.sum.Cleared++
+		}
+		r.emitDecision(a, true, nil)
+	}
+	return nil
+}
+
+// enforceFlag handles Flag and EnforceRetry: write pwdLastSet=-1 (unless
+// NoReset), read the DC's new pwdLastSet back as the flag time, then add the
+// account to the rotate group. If the reset is denied or fails the account
+// is not added to the group: that would expire an old password with no
+// warning.
+func (r *runner) enforceFlag(a *account) error {
+	g := a.user.GUID
+	orig := a.user.PwdLastSet
+	offences := 0
+	if a.flag != nil { // retry: keep the original from the first attempt
+		orig, offences = a.flag.OrigPwdLastSet, a.flag.Offences
+	}
+	now := r.now()
+	flaggedAt, expires := now, now // NoReset: already must-change
+
+	if !a.dec.NoReset {
+		if err := r.d.Dir.SetPwdLastSetNow(r.ctx, g); err != nil {
+			code := "reset_failed"
+			if errors.Is(err, ad.ErrAccessDenied) {
+				code = "reset_denied"
+			} else {
+				r.ldapErr = true
+				r.sum.Errors++
+			}
+			return r.enforceFailed(a, orig, code)
+		}
+		u, err := r.d.Dir.ReadUser(r.ctx, g)
+		if err != nil || u.PwdLastSet <= 0 {
+			r.ldapErr = true
+			r.sum.Errors++
+			return r.enforceFailed(a, orig, "readback_failed")
+		}
+		flaggedAt = fileTimeToTime(u.PwdLastSet)
+		expires = flaggedAt.Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
+	}
+
+	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
+		r.ldapErr = true
+		r.sum.Errors++
+		return r.enforceFailed(a, orig, "group_add_failed")
+	}
+	f := state.Flag{GUID: g, SAM: a.user.SAM, FlaggedAt: flaggedAt, OrigPwdLastSet: orig,
+		ExpiresAt: expires, Offences: offences, Status: state.StatusFlagged}
+	if err := r.writeFlag(a, f); err != nil {
+		return err
+	}
+	a.outcome = outApplied
+	r.sum.Flagged++
+	r.emitFlagged(a, f, evFlagged, nil)
+	return nil
+}
+
+// enforceNoGrace adds a privileged account to the rotate group only, so its
+// password expires now.
+func (r *runner) enforceNoGrace(a *account) error {
+	g := a.user.GUID
+	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
+		r.ldapErr = true
+		r.sum.Errors++
+		orig := a.user.PwdLastSet
+		if a.flag != nil {
+			orig = a.flag.OrigPwdLastSet
+		}
+		return r.enforceFailed(a, orig, "group_add_failed")
+	}
+	now := r.now()
+	var f state.Flag
+	if a.flag != nil {
+		f = *a.flag
+		f.SAM, f.ExpiresAt, f.Status = a.user.SAM, now, state.StatusFlagged
+		if err := r.d.Ledger.UpdateFlag(f); err != nil {
+			return err
+		}
+	} else {
+		f = state.Flag{GUID: g, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: a.user.PwdLastSet,
+			ExpiresAt: now, Status: state.StatusFlagged}
+		if err := r.d.Ledger.Flag(f); err != nil {
+			return err
+		}
+	}
+	a.outcome = outApplied
+	r.sum.Flagged++
+	r.emitFlagged(a, f, a.dec.Event, nil)
+	return nil
+}
+
+// adopt records an account found in the rotate group with no ledger row. It
+// writes nothing to the directory.
+func (r *runner) adopt(a *account) error {
+	now := r.now()
+	exp := now
+	if a.user.PwdLastSet > 0 {
+		exp = fileTimeToTime(a.user.PwdLastSet).Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
+	}
+	f := state.Flag{GUID: a.user.GUID, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: a.user.PwdLastSet,
+		ExpiresAt: exp, Status: state.StatusFlagged}
+	if err := r.d.Ledger.Flag(f); err != nil {
+		return err
+	}
+	a.outcome = outApplied
+	r.sum.Flagged++
+	r.emitFlagged(a, f, a.dec.Event, map[string]string{"adopted": "true"})
+	return nil
+}
+
+// enforceFailed records the account as enforce_failed (no group add) and
+// emits 1107. A retry that fails again keeps its existing row.
+func (r *runner) enforceFailed(a *account, orig int64, code string) error {
+	a.outcome, a.errCode = outFailed, code
+	if a.flag == nil {
+		now := r.now()
+		f := state.Flag{GUID: a.user.GUID, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: orig,
+			Status: state.StatusEnforceFailed}
+		if err := r.d.Ledger.Flag(f); err != nil {
+			return err
+		}
+	} else if a.flag.Status != state.StatusEnforceFailed {
+		f := *a.flag
+		f.Status = state.StatusEnforceFailed
+		if err := r.d.Ledger.UpdateFlag(f); err != nil {
+			return err
+		}
+	}
+	r.emit(events.EvEnforceFailed, 0, map[string]string{
+		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": code,
+		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
+	})
+	return nil
+}
+
+// writeFlag stores a fresh flagged row. A retried enforce_failed row is
+// closed and replaced so its flag time becomes the DC's reset time: the
+// ledger never rewrites flagged_at in place.
+func (r *runner) writeFlag(a *account, f state.Flag) error {
+	if a.flag != nil {
+		if err := r.d.Ledger.CloseFlag(f.GUID, "enforce_retry"); err != nil {
+			return err
+		}
+	}
+	return r.d.Ledger.Flag(f)
+}
+
+// recordRun feeds the clean-run counter, marks the backlog run done and
+// switches auto to enforced (section 6.5). The backlog is one-shot: it is
+// done after the first enforced nightly run that performed backlog
+// selection, partial or not, so a persistently partial domain cannot get a
+// breaker-exempt run every night. Accounts that run did not decide are
+// ordinary new flags later, counted by the breaker. A run whose enforcement
+// was suppressed (privileged lookup failed) did no selection and leaves it.
+func (r *runner) recordRun() error {
+	if r.backlogRan {
+		if err := r.d.Ledger.SetBacklogDone(true); err != nil {
+			return err
+		}
+	}
+	n, err := r.d.Ledger.RecordRun(r.sum.Clean)
+	if err != nil {
+		return err
+	}
+	if r.mode == state.ModeAuto && r.sum.Clean && n >= r.d.Dom.Enforcement.ReportOnlyRuns {
+		reason := "auto: " + strconv.Itoa(n) + " clean runs"
+		if err := r.d.Ledger.SetMode(state.ModeEnforced, auditCaller, reason); err != nil {
+			return err
+		}
+		r.emit(events.EvEnforceMode, 0, map[string]string{
+			"from": string(state.ModeAuto), "to": string(state.ModeEnforced), "caller": auditCaller, "run_id": r.runID,
+		})
+	}
+	return nil
+}
+
+// emitDecision emits the decision's own event. applied=false marks it
+// mode=report-only (nothing was written).
+func (r *runner) emitDecision(a *account, applied bool, extra map[string]string) {
+	if a.dec.Event == 0 {
+		return
+	}
+	f := map[string]string{
+		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": reasonCode(a.dec),
+		"action": actionCode(a.dec.Action), "mode": r.eventMode(applied), "run_id": r.runID,
+	}
+	if r.storeVer != "" {
+		f["store_version"] = r.storeVer
+	}
+	if a.flag != nil {
+		f["pwdLastSet_original"] = strconv.FormatInt(a.flag.OrigPwdLastSet, 10)
+	} else if a.dec.Action == Flag || a.dec.Action == FlagNoGrace || a.dec.Action == Adopt {
+		f["pwdLastSet_original"] = strconv.FormatInt(a.user.PwdLastSet, 10)
+	}
+	if a.dec.Action == Adopt {
+		f["adopted"] = "true"
+	}
+	for k, v := range extra {
+		f[k] = v
+	}
+	r.emit(a.dec.Event, a.dec.Severity, f)
+}
+
+// emitFlagged emits 1100/1102 for an applied flag with its ledger values.
+func (r *runner) emitFlagged(a *account, fl state.Flag, id int, extra map[string]string) {
+	f := map[string]string{
+		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": reasonCode(a.dec),
+		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
+		"pwdLastSet_original": strconv.FormatInt(fl.OrigPwdLastSet, 10),
+		"expires_at":          fl.ExpiresAt.UTC().Format(time.RFC3339),
+		"store_version":       r.storeVer,
+	}
+	for k, v := range extra {
+		f[k] = v
+	}
+	r.emit(id, a.dec.Severity, f)
+}
+
+// reasonCode maps a decision to a short reason code for events and reports.
+func reasonCode(d Decision) string {
+	switch d.Action {
+	case Close:
+		if d.Reason == "deleted" {
+			return "deleted"
+		}
+		return "disabled"
+	case Clear:
+		if d.Reason == "excepted" {
+			return "excepted"
+		}
+		return "clean"
+	case ReportOnly:
+		switch d.Event {
+		case evNoExpire:
+			return "pwd_never_expires"
+		case evSPN:
+			return "has_spn"
+		case evException:
+			return "exception"
+		}
+		return "report_only"
+	case FlagNoGrace:
+		return "privileged"
+	case Flag:
+		if d.NoReset {
+			return "no_reset"
+		}
+		return "breached"
+	case EnforceRetry:
+		return "enforce_retry"
+	case Adopt:
+		return "adopted"
+	case Repeat:
+		return "repeat"
+	}
+	return "none"
+}
+
+func actionCode(a Action) string {
+	switch a {
+	case Flag:
+		return "flag"
+	case FlagNoGrace:
+		return "flag_no_grace"
+	case ReportOnly:
+		return "report_only"
+	case Repeat:
+		return "repeat"
+	case Clear:
+		return "clear"
+	case Adopt:
+		return "adopt"
+	case Close:
+		return "close"
+	case EnforceRetry:
+		return "enforce_retry"
+	}
+	return "none"
+}
+
+// fileTimeToTime converts a Windows FILETIME to UTC time (inverse of FileTime).
+func fileTimeToTime(ft int64) time.Time {
+	return time.Unix(0, (ft-filetimeEpochOffset)*100).UTC()
+}

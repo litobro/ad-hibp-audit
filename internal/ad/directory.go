@@ -1,0 +1,65 @@
+// Package ad is the directory access layer: an interface over the LDAP
+// operations adhibp needs, an in-memory fake for tests, and the go-ldap
+// implementation with Kerberos binds.
+package ad
+
+import (
+	"context"
+	"errors"
+)
+
+// GUID is an object's objectGUID in AD's on-the-wire byte order, exactly as
+// LDAP returns it.
+type GUID [16]byte
+
+// User is the subset of a user object the tool reads.
+type User struct {
+	GUID            GUID
+	SAM, DN         string
+	Enabled         bool
+	PwdNeverExpires bool
+	PwdLastSet      int64 // FILETIME; 0 = must change at next logon
+	AdminCount      bool
+	HasSPN          bool
+}
+
+var (
+	// ErrNotFound means the object no longer exists (LDAP noSuchObject or no match).
+	ErrNotFound = errors.New("ad: object not found")
+	// ErrAccessDenied means the bound identity lacks rights (LDAP insufficientAccessRights).
+	ErrAccessDenied = errors.New("ad: access denied")
+	// ErrAmbiguous means a lookup that must match one object matched several.
+	ErrAmbiguous = errors.New("ad: more than one object matched")
+)
+
+// GroupFinder finds a group by sAMAccountName. The LDAP directory and the
+// fake implement it; it is kept off Directory so other test doubles need
+// not.
+type GroupFinder interface {
+	FindGroup(ctx context.Context, sam string) (dn string, err error)
+}
+
+// Directory is the set of directory operations used by adhibp.
+type Directory interface {
+	// ResolveGUID returns the DN for a GUID, or ErrNotFound if it is gone.
+	ResolveGUID(ctx context.Context, g GUID) (dn string, err error)
+	GUIDOf(ctx context.Context, dn string) (GUID, error)
+	// SearchUsers is paged; any paging error is returned as an error, never a partial result.
+	SearchUsers(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, error)
+	// InChainUsers returns users in the group transitively (1.2.840.113556.1.4.1941).
+	InChainUsers(ctx context.Context, groupDN string) ([]User, error)
+	DirectMembers(ctx context.Context, groupDN string) ([]GUID, error)
+	// AddMembers and RemoveMembers write in batches of 500.
+	AddMembers(ctx context.Context, groupDN string, users []GUID) error
+	RemoveMembers(ctx context.Context, groupDN string, users []GUID) error
+	// SetPwdLastSetNow writes pwdLastSet = -1.
+	SetPwdLastSetNow(ctx context.Context, user GUID) error
+	// ReadUser reads a user account by GUID. Any other object (a group,
+	// computer or gMSA), or none, gives ErrNotFound.
+	ReadUser(ctx context.Context, user GUID) (User, error)
+	// ReadManagedPassword returns the raw msDS-ManagedPassword blob of a gMSA.
+	ReadManagedPassword(ctx context.Context, gmsaSAM string) ([]byte, error)
+	// PDC returns the DNS host name of the PDC emulator.
+	PDC(ctx context.Context) (string, error)
+	Close() error
+}
