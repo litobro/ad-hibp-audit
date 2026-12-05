@@ -316,7 +316,7 @@ Email: a daily digest (counts, report-only lists, coverage gaps, store age) and 
 - **Crash dumps.** The audit service disables Windows Error Reporting dumps for its process. Go's GC can still copy data, so the README states the limit honestly.
 - **Reports and email** carry account names only. Reports are restricted by ACL.
 - **The host is tier 0.** The README says so, and `init` warns if the host runs other services or has extra local admins. A full check comes in project 3.
-- **Signed releases.** Code-signed binaries, reproducible builds from signed tags, an SBOM, and pinned or vendored dependencies.
+- **Signed releases.** Release binaries are code-signed by the author by hand. Reproducible builds, an SBOM and pinned or vendored dependencies are kept so this stays possible. Release automation is out of scope for this phase.
 
 ## 10. Testing
 
@@ -329,7 +329,7 @@ Email: a daily digest (counts, report-only lists, coverage gaps, store age) and 
   - sync safety rails;
   - config validation;
   - plan diffs.
-- **Integration tests on a Windows lab domain** (a DC VM; Samba is not enough for gMSA plus PSO behaviour):
+- **Integration tests in production, in place of a lab.** There is no lab domain. Integration checks run in the author's production domain, on the audit host, against **disabled test accounts** and a **dedicated test gMSA**, with enforcement in `report-only`. Nothing touches real users' group membership or `pwdLastSet` until cutover. Each check that replicates is announced to the SOC first, because it raises a DCSync alert. *[author]* The checks are:
   - `init` → `plan` → `apply` from scratch;
   - `import-v1` against a v1 install;
   - a full audit compared with DSInternals `Test-PasswordQuality` over the same accounts and store, which must match exactly;
