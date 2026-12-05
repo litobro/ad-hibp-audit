@@ -56,9 +56,27 @@ func TestDecideTable(t *testing.T) {
 		{"enforce_failed breached", Input{User: unchanged, Breached: true, Flag: flag("enforce_failed")}, EnforceRetry, 1107, 0, ""},
 		{"enforce_failed clean complete", Input{User: unchanged, RunComplete: true, Flag: flag("enforce_failed")}, Clear, 1101, 0, ""},
 		{"closed flag treated as none", Input{User: user(nil), Breached: true, Flag: flag("closed")}, Flag, 1100, 0, ""},
+		{"excepted flagged clean partial", Input{User: unchanged, Excepted: true, InRotateGroup: true, Flag: flag("flagged")}, Clear, 1101, 0, "excepted"},
+		{"excepted flagged breached", Input{User: unchanged, Excepted: true, Breached: true, InRotateGroup: true, Flag: flag("flagged")}, Clear, 1101, 0, "excepted"},
+		{"excepted enforce_failed", Input{User: unchanged, Excepted: true, Breached: true, Flag: flag("enforce_failed")}, Clear, 1101, 0, "excepted"},
+		{"excepted adopted", Input{User: user(nil), Excepted: true, Breached: true, InRotateGroup: true}, Clear, 1101, 0, "excepted"},
+		{"adopted spn", Input{User: user(func(u *ad.User) { u.HasSPN = true }), Breached: true, InRotateGroup: true}, ReportOnly, 1104, 0, ""},
+		{"adopted pne", Input{User: user(func(u *ad.User) { u.PwdNeverExpires = true }), Breached: true, InRotateGroup: true}, ReportOnly, 1103, 0, ""},
+		{"flagged later spn keeps flag rules", Input{User: user(func(u *ad.User) { u.HasSPN = true; u.PwdLastSet = FileTime(t0.Add(time.Hour)) }), Breached: true, InRotateGroup: true, Flag: flag("flagged")}, Repeat, 1106, 0, ""},
+		{"disabled privileged flagged", Input{User: user(func(u *ad.User) { u.Enabled = false }), Privileged: true, Breached: true, Flag: flag("flagged")}, Close, 1101, 0, "disabled"},
+		{"disabled in group no ledger", Input{User: user(func(u *ad.User) { u.Enabled = false }), InRotateGroup: true}, Close, 1101, 0, "disabled"},
+		{"adopted privileged breached", Input{User: user(nil), Privileged: true, InRotateGroup: true, Breached: true}, Adopt, 1100, 9, ""},
+		{"adminCount counts as privileged", Input{User: user(func(u *ad.User) { u.AdminCount = true }), Breached: true}, FlagNoGrace, 1102, 9, ""},
+		{"privileged pwdLastSet 0", Input{User: user(func(u *ad.User) { u.PwdLastSet = 0 }), Privileged: true, Breached: true}, FlagNoGrace, 1102, 9, ""},
+		{"enforce_failed clean partial", Input{User: unchanged, Flag: flag("enforce_failed")}, None, 0, 0, ""},
+		{"enforce_failed privileged breached", Input{User: unchanged, Privileged: true, Breached: true, Flag: flag("enforce_failed")}, FlagNoGrace, 1102, 9, ""},
+		{"exact 5s boundary not changed", Input{User: user(func(u *ad.User) { u.PwdLastSet = FileTime(t0) + 5*10_000_000 }), Breached: true, Flag: flag("flagged")}, None, 0, 0, ""},
+		{"5s plus one tick changed", Input{User: user(func(u *ad.User) { u.PwdLastSet = FileTime(t0) + 5*10_000_000 + 1 }), Breached: true, Flag: flag("flagged")}, Repeat, 1106, 0, ""},
+		{"zero FlaggedAt not changed", Input{User: unchanged, Breached: true, Flag: &state.Flag{Status: "flagged"}}, None, 0, 0, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			c.in.Known = true
 			d := Decide(c.in)
 			if d.Action != c.action || d.Event != c.event || d.Severity != c.sev {
 				t.Fatalf("got %+v, want action=%d event=%d sev=%d", d, c.action, c.event, c.sev)
@@ -73,5 +91,28 @@ func TestDecideTable(t *testing.T) {
 func TestFileTime(t *testing.T) {
 	if got := FileTime(time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)); got != 116444736000000000 {
 		t.Fatalf("epoch: %d", got)
+	}
+}
+
+func TestDecideUnknownUserIsNone(t *testing.T) {
+	for _, in := range []Input{
+		{Flag: flag("flagged"), InRotateGroup: true, RunComplete: true},
+		{InRotateGroup: true, RunComplete: true},
+		{Breached: true, Privileged: true},
+		{Excepted: true, InRotateGroup: true},
+	} {
+		if d := Decide(in); d.Action != None {
+			t.Fatalf("%+v: got %+v", in, d)
+		}
+	}
+}
+
+func TestDecideNoReset(t *testing.T) {
+	u := user(func(u *ad.User) { u.PwdLastSet = 0 })
+	if d := Decide(Input{Known: true, User: u, Breached: true}); !d.NoReset || d.Action != Flag {
+		t.Fatalf("flag: %+v", d)
+	}
+	if d := Decide(Input{Known: true, User: u, Breached: true, Flag: flag("enforce_failed")}); !d.NoReset || d.Action != EnforceRetry {
+		t.Fatalf("retry: %+v", d)
 	}
 }

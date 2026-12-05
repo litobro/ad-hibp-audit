@@ -49,6 +49,9 @@ type Input struct {
 	InRotateGroup bool
 	RunComplete   bool // the run was not partial
 	Flag          *state.Flag
+	// Known is true when the user was read successfully. When false, Decide
+	// returns None: an unread (zero-value) user must never Close or Clear.
+	Known bool
 }
 
 // Decision is the engine's verdict. Severity 0 means the event's default.
@@ -57,6 +60,9 @@ type Decision struct {
 	Event    int
 	Reason   string
 	Severity int
+	// NoReset is set on Flag/EnforceRetry when pwdLastSet is already 0, so
+	// the runner must not write -1 (group add only).
+	NoReset bool
 }
 
 // changeTolerance is added to the flag time before comparing. The tool's own
@@ -74,6 +80,9 @@ func FileTime(t time.Time) int64 {
 // passwordChanged reports whether the user changed the password after the flag
 // was raised: pwdLastSet strictly greater than the flag time plus 5s.
 func passwordChanged(u ad.User, f *state.Flag) bool {
+	if f.FlaggedAt.IsZero() {
+		return false // unknown flag time: treat as not changed (also avoids overflow)
+	}
 	return u.PwdLastSet > FileTime(f.FlaggedAt)+int64(changeTolerance/(100*time.Nanosecond))
 }
 
@@ -87,6 +96,10 @@ func passwordChanged(u ad.User, f *state.Flag) bool {
 //
 // Deleted accounts are not visible as ad.User; the runner handles them.
 func Decide(in Input) Decision {
+	if !in.Known {
+		return Decision{Action: None}
+	}
+	priv := in.Privileged || in.User.AdminCount
 	flag := in.Flag
 	if flag != nil && flag.Status == "closed" {
 		flag = nil
@@ -100,15 +113,32 @@ func Decide(in Input) Decision {
 		return Decision{Action: None}
 	}
 
-	// 2. Flagged-state rules.
-	if flag != nil {
-		return decideFlagged(in, flag)
+	// 2. A valid exception beats flag rules (admin intent), hash and run
+	// completeness notwithstanding: flagged or adopted accounts are cleared.
+	if in.Excepted && (flag != nil || in.InRotateGroup) {
+		return Decision{Action: Clear, Event: evCleared, Reason: "excepted"}
 	}
 
-	// 3. In the group with no ledger row.
+	// 3. Flagged-state rules.
+	if flag != nil {
+		return decideFlagged(in, flag, priv)
+	}
+
+	// 4. In the group with no ledger row.
 	if in.InRotateGroup {
 		if in.Breached {
-			return Decision{Action: Adopt, Event: evFlagged, Reason: "adopted"}
+			sev := 0
+			if priv {
+				sev = privilegedSeverity
+			}
+			// Membership is left as it is for accounts that cannot expire.
+			if in.User.PwdNeverExpires {
+				return Decision{Action: ReportOnly, Event: evNoExpire, Reason: "password never expires", Severity: sev}
+			}
+			if in.User.HasSPN {
+				return Decision{Action: ReportOnly, Event: evSPN, Reason: "has SPN", Severity: sev}
+			}
+			return Decision{Action: Adopt, Event: evFlagged, Reason: "adopted", Severity: sev}
 		}
 		if in.RunComplete {
 			return Decision{Action: Clear, Event: evCleared, Reason: "adopted account clean"}
@@ -120,9 +150,9 @@ func Decide(in Input) Decision {
 		return Decision{Action: None}
 	}
 
-	// 4. Report-only rows.
+	// 5. Report-only rows.
 	sev := 0
-	if in.Privileged {
+	if priv {
 		sev = privilegedSeverity
 	}
 	switch {
@@ -134,22 +164,26 @@ func Decide(in Input) Decision {
 		return Decision{Action: ReportOnly, Event: evSPN, Reason: "has SPN", Severity: sev}
 	}
 
-	// 5. New flag.
-	if in.Privileged {
+	// 6. New flag.
+	if priv {
 		return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged", Severity: privilegedSeverity}
 	}
 	d := Decision{Action: Flag, Event: evFlagged}
 	if in.User.PwdLastSet == 0 {
 		d.Reason = "no-reset: pwdLastSet already 0, group add only"
+		d.NoReset = true
 	}
 	return d
 }
 
-func decideFlagged(in Input, f *state.Flag) Decision {
+func decideFlagged(in Input, f *state.Flag, priv bool) Decision {
 	if f.Status == "enforce_failed" {
 		switch {
+		case in.Breached && priv:
+			// Privileged accounts get no grace: group add only, no -1 retry.
+			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged", Severity: privilegedSeverity}
 		case in.Breached:
-			return Decision{Action: EnforceRetry, Event: evEnforceErr, Reason: "enforce failed, retrying"}
+			return Decision{Action: EnforceRetry, Event: evEnforceErr, Reason: "enforce failed, retrying", NoReset: in.User.PwdLastSet == 0}
 		case in.RunComplete:
 			return Decision{Action: Clear, Event: evCleared, Reason: "clean"}
 		}
