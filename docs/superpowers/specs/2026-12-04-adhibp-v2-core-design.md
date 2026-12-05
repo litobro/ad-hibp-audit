@@ -133,19 +133,28 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
 
 ### 5.2 State on the host: `C:\ProgramData\adhibp\`
 
+Each database has one owning identity, and no service opens the other's database.
+
 | Path | Writer | Reader | Notes |
 |---|---|---|---|
 | `adhibp.yaml` | Admins (via CLI) | Both services | ACL: Administrators write, both gMSAs read. |
-| `state/state.db` | Sync | Both, CLI | SQLite, pure-Go driver, WAL mode. Tables: object registry (objectGUIDs of everything `apply` created or adopted), sync runs, coverage. |
-| `state/audit.db` | Audit service, and admins through the CLI | Audit, CLI, sync (read-only) | Everything that decides enforcement: flags ledger (objectGUID, sam, flagged_at, original_pwdLastSet, expires_at, offences, status), backlog queue, exceptions, enforcement mode and its clean-run counter. ACL: audit gMSA and Administrators write, sync gMSA read. The sync identity can't flag, unflag, exempt or switch modes. *[designer]* |
-| `hashes/<version>/` | Sync | Audit | Store plus `manifest.json`. A `current` pointer file. Previous version kept. |
-| `reports/` | Audit | Admin group | JSON lines per run. Account names only. |
-| `spool/` | Sync | Sync | Outbound syslog and SMTP buffer. |
+| `admin\apply.db` | `apply` (Administrators) | CLI (`plan`, `apply`, `uninstall --plan`) | The object registry: objectGUIDs of everything `apply` created or adopted. SYSTEM and Administrators only; neither service reads it. |
+| `state\sync\state.db` | Sync | Sync | SQLite, pure-Go driver. Sync runs and coverage, and the OUs the sync follows by objectGUID. The audit gMSA has no access. `relay.cursor` and the DPAPI-protected `smtp.secret` live in the same folder. |
+| `state\audit\audit.db` | Audit service, and Administrators through the CLI | Audit, CLI | Everything that decides enforcement: flags ledger (objectGUID, sam, flagged_at, original_pwdLastSet, expires_at, offences, status), backlog queue, exceptions, enforcement mode and its clean-run counter. The sync gMSA has **no** access to the database: it can traverse the folder and read `snapshot.json` only. The sync identity can't flag, unflag, exempt or switch modes. *[designer]* |
+| `state\audit\snapshot.json` | Audit service, and the CLI after `enforce` | Sync | What the sync needs from the ledger: mode, open flags, last nightly. Written atomically with an explicit read entry for the sync gMSA. The sync treats it as untrusted input. |
+| `state\audit\override.json` | CLI (`run audit --outside-window`) | Audit | One-shot permission to run outside the window; read and deleted by the next audit start. |
+| `state\names.key` | `apply` | Both services | Reserved for hashed account names (deferred, see 7.2). 32 random bytes; both gMSAs read, nobody else. |
+| `hashes\<version>\` | Sync | Audit | Store plus `manifest.json`. A `current` pointer file. Previous version kept. |
+| `reports\` | Audit | Sync, Administrators | JSON lines per run. Account names only. |
+| `events\audit\` | Audit | Sync, Administrators | The audit's events as JSON lines; the sync relays alert-severity ones by email. |
+| `events\cli\` | CLI | Administrators | CLI admin events as JSON lines. SYSTEM and Administrators only; the CLI checks owner, writers and reparse points before each write. |
+| `spool\sync\`, `spool\audit\`, `spool\cli\` | Each its own process | The same | Outbound syslog buffer. `spool\cli` is SYSTEM and Administrators only. |
 
 **Trust boundary.** The audit service treats everything the sync identity can write as untrusted input: the config, `state.db` and the hash store. It validates before acting:
 
 - **The store** must parse as sorted entries, its count must be at least 90% of the previous store's count, and its manifest must be consistent. If any check fails, the audit aborts with event 1300 and enforces nothing new, but existing flags stay.
 - **The config** must pass schema validation.
+- **The scope** never comes from `state.db`: the audit finds its groups by name with its own LDAP search, and in report-only computes the would-be scope from the shadow rules with its own reads (section 6.3).
 - **Start arguments** to `adhibp-audit` are ignored. The audit decides what to do from its own ledger and the schedule.
 
 ## 6. Behaviour
@@ -160,9 +169,9 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
    - any include or exclude OU that no longer resolves aborts the whole sync, because a vanished exclusion would put accounts in scope.
 4. Apply adds and removes in batches. Emit 1600 with counts.
 5. Emit coverage gaps: enabled users in the domain that no rule covers, excluding built-in and well-known accounts. This is a count, plus names in the report.
-6. Read `audit.db` (read-only) and check whether any flagged account's `pwdLastSet` changed since its flag. If so, start the audit service for an early re-check (section 6.3).
+6. Read `snapshot.json` (the audit's published view of its ledger) and check whether any flagged account's `pwdLastSet` changed since its flag. If so, start the audit service for an early re-check (section 6.3).
 
-**Sync in report-only mode.** While `enforcement.mode` is `report-only`, sync also runs dry. It computes and reports adds and removes (event 1600 with `dry_run: true`) but writes nothing, so a side-by-side with v1 never fights over the same adopted groups. *[designer]*
+**Sync in report-only mode.** The sync follows the audit ledger's mode, which it reads from `snapshot.json` (section 6.5). In `report-only`, and whenever the snapshot is missing or unreadable, the sync runs dry: it computes and reports adds and removes (event 1600 with `dry_run: true`) but writes nothing, so a side-by-side with v1 never fights over the same adopted groups. In `auto` or `enforced` it writes. *[designer]*
 
 ### 6.2 Hash update (nightly, sync service, before the audit)
 
@@ -175,10 +184,10 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
 ### 6.3 Audit (nightly, audit service; plus early re-checks)
 
 1. Validate the config and the store (section 5.2).
-2. **Scope:** transitive members of the `audit.scope` groups, found by an LDAP `member:1.2.840.113556.1.4.1941:` (in-chain) search, users only.
+2. **Scope:** transitive members of the `audit.scope` groups, found by an LDAP `member:1.2.840.113556.1.4.1941:` (in-chain) search, users only; plus every open ledger account; plus every direct member of the rotate group. A rotate-group member outside the scope with no ledger row that is not a user (a nested group, a computer) or no longer exists is skipped, never closed or removed. In `report-only` the sync is dry and the scope groups may be empty, so the audit adds the would-be scope: the users the shadow rules for the `audit.scope` groups would put there, computed with the audit's own LDAP reads and nothing the sync writes. A failure there makes the run partial.
 3. Read the audit gMSA's own blob and derive its keys. Bind DRSR to the configured DC.
 4. For each account, replicate it alone (`EXOP_REPL_OBJ`), requesting the minimal attribute set if the library supports it. Decrypt `unicodePwd` into a reused buffer, look it up in the store, and zero the buffer.
-   - Accounts with no `unicodePwd` are recorded as "no password".
+   - Accounts with no `unicodePwd` are recorded as "no password" and fail closed: such an account is never cleared or closed as clean (it stays as it is and is reported). If more than 1% of the replicated accounts, or more than 10, whichever is smaller, have no password, the run is partial and not clean, and 1300 `detail=secrets_missing` fires at severity 7. That pattern means a missing *Replicating Directory Changes All* right, not real accounts.
    - Replication errors are counted.
    - If any account fails, the run is **partial**. A partial run can add new flags, but never clears flags.
 5. Apply the decision table (section 6.4) under the enforcement mode (section 6.5).
@@ -209,11 +218,14 @@ Further rules *[designer]*:
 
 ### 6.5 Enforcement mode and the first run
 
-- `enforcement.mode`:
-  - `report-only` (the default after `init`);
+- **The audit ledger's mode is the only authority.** `domains[].enforcement.mode` in the config is only a seed: `apply` writes it into a newly created `audit.db`, and never again. After that only `adhibp enforce on|off|auto` (or the `auto` switch) changes the mode; `plan` warns when the config and the ledger disagree. The audit reads the mode from the ledger; the sync learns it from `snapshot.json`, which the audit and `enforce` publish. *[designer]*
+- Modes:
+  - `report-only` (the default after `init`): the audit decides and reports but writes nothing, and the sync runs dry;
   - `auto`: switches to enforced after `report_only_runs` consecutive clean runs, then emits 1910. A **clean run** is complete (not partial), used a store that passed validation, had no replication or LDAP errors, and wouldn't have tripped the circuit breaker. It does not need zero breached accounts. Any run that isn't clean resets the counter. *[designer]*
   - `enforced`: set by `adhibp enforce on`, which emits 1910 with the admin's identity.
+  - `auto` is set by `adhibp enforce auto`; `enforce off` returns to `report-only`. Each emits 1910 and 1900. In `auto` and `enforced` the sync writes group membership; in `auto` the audit still writes nothing until the switch.
 - **The first enforced run** (backlog): `enforcement.backlog` is either `all`, or `waves` with `per_day: N`. Waves flag the oldest-password accounts first. The rest stay in a ledger queue and are reported.
+- **The backlog is one-shot.** It is used up by the first enforced nightly that performs backlog selection, partial or not. After `enforce off` then `on`, or after a thin backlog run, every accumulated flag counts as new, so the breaker holds them all until `max_new_per_run` is raised.
 - **Circuit breaker** after the backlog: if new flags in one run exceed `max_new_per_run` (default 200), nothing new is enforced and event 1200 (critical) fires. Clears still apply on a complete run.
 
 ### 6.6 Scheduling and time
@@ -233,20 +245,23 @@ Further rules *[designer]*:
 
 | Command | What it does |
 |---|---|
-| `init` | Terminal wizard, with flags for unattended runs. It checks prerequisites:<ul><li>functional level;</li><li>KDS root key presence and age (warns about the 10-hour wait);</li><li>domain join;</li><li>Entra Connect presence (warns that on-prem expiry may not reach cloud sign-in).</li></ul>It shows the OU tree with enabled-user counts and live coverage, offers presets (NIST SP 800-63B-4: 15+ characters, no expiry, no composition rules; `grace_days` 14), and writes the config in `report-only` mode. |
-| `plan [-out file]` | Lists every change: AD objects, ACEs, services, rights, folders. Changes nothing. Objects needing Domain Admin are marked. |
-| `apply [file] [--emit-ps1 out.ps1]` | Applies a plan (it re-plans if no file is given). It refuses to run if AD or the config changed since the plan file was made. Objects are recorded by objectGUID in `state.db`. Nothing is tagged in AD. |
+| `init` | Terminal wizard, or the same answers as flags when stdin is not a terminal (there is no `--unattended` flag). It checks prerequisites:<ul><li>functional level;</li><li>KDS root key presence and age (warns about the 10-hour wait);</li><li>domain join;</li><li>Entra Connect presence (warns that on-prem expiry may not reach cloud sign-in).</li></ul>It shows the OU tree with enabled-user counts and live coverage, offers presets (NIST SP 800-63B-4: 15+ characters, no expiry, no composition rules; `grace_days` 14), and writes the config in `report-only` mode. |
+| `plan [-out file] [--force-adopt]` | Lists every change: AD objects, ACEs, services, rights, folders. Changes nothing. Objects needing Domain Admin are marked. Warns when the config's enforcement mode differs from the ledger's. |
+| `apply [file] [--emit-ps1 out.ps1] [--force-adopt]` | Applies a plan (it re-plans if no file is given). It refuses to run if AD or the config changed since the plan file was made. Objects are recorded by objectGUID in the registry, `admin\apply.db`. Nothing is tagged in AD. `--force-adopt` (on `plan` and `apply`) adopts managed paths whose owner is not SYSTEM or Administrators. A new `audit.db` is seeded with the config's enforcement mode. |
 | `import-v1` | Reads v1 scheduled tasks (`ShadowUsers.ps1` actions, `Audit-Passwords.ps1` arguments, task principals). It writes an equivalent config that **adopts** the existing groups, PSOs and gMSAs by objectGUID rather than creating new ones. `plan` then shows only the differences, for example the rotate PSO max age changing to `grace_days`. It also lists the tasks to disable once v2 runs. |
-| `status [user]` | Live state from the sync service's named pipe (ACL: Administrators plus a configured help-desk group): next runs, last result per job, store age and count, coverage gaps, flagged and queued counts. With a user: flagged or not, deadline, offences, and whether a later password passed. |
-| `enforce on` / `enforce off` | Switches enforcement mode (section 6.5). |
+| `status [user]` | Live state from the sync service's named pipe (ACL: Administrators plus the help-desk group named by `status_group`): next runs, last result per job, store age and count, coverage gaps, flagged and queued counts. With a user: flagged or not, deadline, offences, and whether a later password passed. |
+| `enforce on\|off\|auto -m <reason>` | Switches the ledger's enforcement mode (section 6.5), emits 1910 and 1900, and republishes `snapshot.json` so the sync follows at its next run. |
 | `exception add\|list\|remove` (writes `audit.db`) | Exceptions need `--owner`, `--reason` and `--expires`, with at most 365 days. Expired exceptions lapse automatically and emit an event. |
 | `unflag <user> -m <reason>` | Removes the account from the rotate group and records it in the ledger and event 1101. |
-| `run sync\|hashes\|audit` | Runs a job now. Audit runs respect the window unless `--outside-window -m <reason>` is given, which emits 1900. |
+| `run sync\|hashes\|audit` | Runs a job now. Audit runs respect the window unless `--outside-window -m <reason>` is given, which emits 1900. `--allow-unreadable-current` lets a hash update proceed when the current store cannot be read (the 90% shrink check then has no baseline). |
+| `hashes update -m <reason>` | The same job as `run hashes`. |
+| `sync reregister-ou <DN> -m <reason>` | Accepts a recreated include or exclude OU (same DN, new objectGUID); until then the sync stops on it as vanished. |
+| `doctor gmsa-self` / `doctor ldaps` | Checks that a gMSA can read its own managed password (section 4.2), and that LDAPS to a DC works with a trusted certificate. |
 | `secrets set smtp` | Prompts for the password and sends it over the admin-only pipe. The sync service stores it with DPAPI under its own identity. |
 | `test email\|syslog` | Sends a sample to each output. |
 | `uninstall --plan` | Lists everything the tool created (from the registry), in removal order. |
 
-Every CLI action that changes state emits 1900 with the caller's identity and a reason, where one is given.
+Every CLI action that changes state emits 1900 with the caller's identity and a reason, where one is given. CLI events go to the Event Log, the configured syslog targets and `events\cli` (section 8).
 
 ### 7.2 Config shape (core keys)
 
@@ -273,8 +288,9 @@ domains:
     audit:
       scope: [PSO-Baseline]
       grace_days: 14
-      window: "01:00-05:00"
-    enforcement: { mode: report-only, report_only_runs: 7, backlog: { mode: waves, per_day: 100 },
+      window: "01:00-05:00"               # required, as is schedule.audit
+    enforcement: { mode: report-only,     # seed for a new audit.db only (6.5)
+                   report_only_runs: 7, backlog: { mode: waves, per_day: 100 },
                    max_new_per_run: 200 }
 schedule: { timezone: America/Vancouver, sync: hourly, hashes: "00:15", audit: "01:30" }
 hashes: { mode: full, max_age: 7d }
@@ -287,11 +303,15 @@ outputs:
   account_names: plain
 ```
 
-OU and group references are stored as objectGUIDs in `state.db` once resolved. A rename or move doesn't break anything, and `plan` shows the new name.
+Include and exclude OUs are followed by objectGUID in `state.db` once resolved, so a rename or move doesn't break the sync, and `plan` shows the new name. Groups are found by their configured sAMAccountName on every run. **A renamed group stops the audit** with 1300 `group_not_found` (severity 7) until the config names it again.
+
+`outputs.account_names` accepts only `plain` in core. `hashed` and `none` are deferred to a later project; `state\names.key` is reserved for them.
+
+`audit.window` and `schedule.audit` are required; `init` and `import-v1` write `01:00-05:00` and `01:30`.
 
 ## 8. Events (core)
 
-Event Log uses the **Application** log, source `adhibp`. A dedicated channel needs a registered manifest, which is deferred to project 2. The same records go to syslog (RFC 5424 over UDP, TCP or TLS with octet-counting) as CEF or JSON, and to a JSON lines file.
+Event Log uses the **Application** log, source `adhibp`. A dedicated channel needs a registered manifest, which is deferred to project 2. The same records go to syslog (RFC 5424 over UDP, TCP or TLS with octet-counting) as CEF or JSON, and to a JSON lines file. This includes CLI events: the CLI sends to the Event Log (primary), the configured syslog targets (undelivered frames wait in `spool\cli`) and its own `events\cli` folder, best effort with a bounded close that never blocks the admin action. It never writes into `outputs.jsonl.dir` or a service's events folder.
 
 | ID | Event | Sev (CEF) | Key fields |
 |---|---|---|---|
@@ -301,19 +321,25 @@ Event Log uses the **Application** log, source `adhibp`. A dedicated channel nee
 | 1102 | Privileged account flagged | 9 | as 1100 |
 | 1103 / 1104 / 1105 | Breached but report-only (password never expires / SPN / exception) | 5 | user, reason |
 | 1106 | Repeat offence | 6 | user, offences |
+| 1107 | Enforcement write failed (`enforce_failed`) | 7 | user, reason |
 | 1200 | Circuit breaker tripped | 8 | new_flags, limit |
 | 1300 / 1301 / 1302 | Store invalid or stale / download failed / run missed its window | 6 | detail |
+| 1300 (alert) | Audit could not run or ran blind: `setup_<stage>`, `group_not_found`, `traceback_unsafe`, `secrets_missing` | 7 | detail, job |
+| 1302 (alert) | Last nightly audit older than 24 h plus the window length (`nightly_stale`, `nightly_unknown`); at most once a day per condition | 7 | detail, duration |
+| 1303 | Privileged-group lookup failed, enforcement suppressed | 7 | job, errors |
+| 1304 | Status pipe unavailable | 6 | detail |
+| 1305 | Audit alert relay behind; remaining alerts follow | 7 | |
 | 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 | added, removed, gaps, limit |
 | 1700 | Heartbeat (hourly) | 0 | versions, next runs |
 | 1900 | Admin action (CLI) | 3 | caller, action, reason |
 | 1910 | Enforcement mode changed | 5 | from, to, caller |
 
-Email: a daily digest (counts, report-only lists, coverage gaps, store age) and immediate alerts at severity 7 and above. SMTP auth in core is none, PLAIN or LOGIN, with STARTTLS, implicit TLS or plain on an internal relay.
+Email: a daily digest (counts, report-only lists, coverage gaps, store age, age of the last nightly audit) and immediate alerts at severity 7 and above. SMTP auth in core is none, PLAIN or LOGIN, with STARTTLS, implicit TLS or plain on an internal relay.
 
 ## 9. Security notes
 
 - **NT hashes exist only in process memory.** Use one reused buffer, zeroed after each lookup.
-- **Crash dumps.** The audit service disables Windows Error Reporting dumps for its process. Go's GC can still copy data, so the README states the limit honestly.
+- **Crash dumps.** The Go runtime does not hand a panic or fatal error to Windows Error Reporting unless `GOTRACEBACK` is `crash` or `wer`; otherwise it prints a traceback and exits. The audit service refuses to run under either setting (1300 `traceback_unsafe`) and calls `SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX)` at start. Limits: a fault outside the Go runtime's control, a debugger or a dump taken by another administrator-level process (Task Manager, ProcDump, EDR) can still capture memory, and Go's GC can copy data, so hashes may briefly exist in more than the one buffer. The README states this.
 - **Reports and email** carry account names only. Reports are restricted by ACL.
 - **The host is tier 0.** The README says so, and `init` warns if the host runs other services or has extra local admins. A full check comes in project 3.
 - **Signed releases.** Release binaries are code-signed by the author by hand. Reproducible builds, an SBOM and pinned or vendored dependencies are kept so this stays possible. Release automation is out of scope for this phase.
