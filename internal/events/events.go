@@ -106,21 +106,24 @@ func New(id int, fields map[string]string) (Event, error) {
 // ApplyNames returns a copy of e with the account name treated per mode:
 // "plain" leaves it, "hashed" replaces Account (and any "user" field) with
 // the first 16 hex chars of HMAC-SHA256(key, lowercase name), "none" removes
-// it. Unknown modes and a hashed request with an empty key fail closed to
-// "none".
+// it. In both non-plain modes objectGUID and caller get the same treatment,
+// and only the safeFields allowlist survives (dn, upn, sam, msg, detail and
+// unknown fields are dropped). Unknown modes and a hashed request with an
+// empty key fail closed to "none".
 func ApplyNames(e Event, mode string, key []byte) Event {
-	out := e
-	out.Fields = make(map[string]string, len(e.Fields))
-	for k, v := range e.Fields {
-		out.Fields[k] = v
+	if mode == "plain" {
+		out := e
+		out.Fields = make(map[string]string, len(e.Fields))
+		for k, v := range e.Fields {
+			out.Fields[k] = v
+		}
+		return out
 	}
 	if mode == "hashed" && len(key) == 0 {
 		mode = "none"
 	}
-	conv := func(s string) string { return s }
-	switch mode {
-	case "plain":
-	case "hashed":
+	conv := func(string) string { return "" }
+	if mode == "hashed" {
 		conv = func(s string) string {
 			if s == "" {
 				return ""
@@ -129,16 +132,30 @@ func ApplyNames(e Event, mode string, key []byte) Event {
 			m.Write([]byte(strings.ToLower(s)))
 			return hex.EncodeToString(m.Sum(nil))[:16]
 		}
-	default:
-		conv = func(string) string { return "" }
 	}
+	out := e
 	out.Account = conv(e.Account)
-	if v, ok := out.Fields["user"]; ok {
-		if c := conv(v); c == "" {
-			delete(out.Fields, "user")
-		} else {
-			out.Fields["user"] = c
+	out.Fields = map[string]string{}
+	for k, v := range e.Fields {
+		switch {
+		case k == "user" || k == "objectGUID" || k == "caller":
+			if c := conv(v); c != "" {
+				out.Fields[k] = c
+			}
+		case safeFields[k]:
+			out.Fields[k] = v
 		}
+		// everything else (dn, upn, sam, msg, detail, unknown) is dropped
 	}
 	return out
+}
+
+// safeFields are kept verbatim when names are hashed or removed. Any field
+// not listed here, nor hashed above, is dropped in those modes.
+var safeFields = map[string]bool{
+	"run_id": true, "expires_at": true, "store_version": true, "pwdLastSet_original": true,
+	"reason": true, "counts": true, "job": true, "mode": true, "adopted": true, "offences": true,
+	"limit": true, "new_flags": true, "added": true, "removed": true, "gaps": true, "dry_run": true,
+	"partial": true, "duration": true, "from": true, "to": true, "versions": true, "next_runs": true,
+	"action": true, "domain": true, "outcome": true,
 }

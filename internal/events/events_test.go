@@ -45,8 +45,8 @@ func TestCEF1100(t *testing.T) {
 func TestFrame5424OctetCount(t *testing.T) {
 	e := mk(t, EvPrivilegedFlag, nil) // sev 9 -> crit(2); auth(4) -> PRI 34
 	got := string(Frame5424(e, "dc 1", "adhibp", []byte("hi")))
-	msg := `<34>1 2026-12-04T01:02:03.004Z dc1 adhibp - 1102 - hi`
-	if want := "53 " + msg; len(msg) != 53 || got != want {
+	msg := `<34>1 2026-12-04T01:02:03.004000Z dc1 adhibp - 1102 - hi`
+	if want := "56 " + msg; len(msg) != 56 || got != want {
 		t.Errorf("got %q want %q (len %d)", got, want, len(msg))
 	}
 	if !bytes.Equal(Message5424(e, "dc1", "adhibp", []byte("hi")), []byte(msg)) {
@@ -119,6 +119,42 @@ func TestNewRejectsHashMaterial(t *testing.T) {
 	}
 	if _, err := New(EvFlagged, map[string]string{"detail": "8846F7EA-EE8F-B117-AD06-BDD830B7586C"}); err != nil {
 		t.Errorf("dashed GUID rejected: %v", err)
+	}
+}
+
+func TestMessage5424MicrosecondTimestamp(t *testing.T) {
+	e := mk(t, EvHeartbeat, nil)
+	e.Time = time.Date(2026, 12, 4, 1, 2, 3, 123456789, time.UTC)
+	if m := string(Message5424(e, "h", "a", nil)); !strings.Contains(m, " 2026-12-04T01:02:03.123456Z ") {
+		t.Errorf("timestamp: %s", m)
+	}
+}
+
+func TestApplyNamesLeavesNoIdentifiers(t *testing.T) {
+	const guid, dn = "5f3a9c1e-1111-2222-3333-444455556666", "CN=Alice Smith,OU=Staff,DC=corp,DC=contoso,DC=com"
+	for _, mode := range []string{"hashed", "none"} {
+		e := mk(t, EvFlagged, map[string]string{"user": "alice.smith", "objectGUID": guid, "dn": dn,
+			"upn": "alice.smith@corp.contoso.com", "sam": "asmith", "sAMAccountName": "asmith",
+			"msg": "alice.smith flagged", "detail": "Alice Smith", "caller": "CORP\\admin.bob",
+			"run_id": "r1", "pwdLastSet_original": "133", "extra": "alice"})
+		o := ApplyNames(e, mode, []byte("k"))
+		out := CEF(o, "1") + string(JSON(o))
+		for _, bad := range []string{"alice", "Alice", "smith", "asmith", guid, "5f3a9c1e", "CN=", "contoso", "bob", "admin"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("%s: %q survives in %s", mode, bad, out)
+			}
+		}
+		for _, keep := range []string{"r1", "133"} {
+			if !strings.Contains(out, keep) {
+				t.Errorf("%s: lost %q", mode, keep)
+			}
+		}
+		if mode == "hashed" && (len(o.Fields["objectGUID"]) != 16 || len(o.Fields["caller"]) != 16) {
+			t.Errorf("guid/caller not hashed: %v", o.Fields)
+		}
+		if mode == "none" && (o.Fields["objectGUID"] != "" || o.Fields["caller"] != "") {
+			t.Errorf("guid/caller kept: %v", o.Fields)
+		}
 	}
 }
 

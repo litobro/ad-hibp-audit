@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 )
+
+// ts5424 is RFC3339 with exactly 6 fractional digits (RFC 5424 TIME-SECFRAC allows 1-6).
+const ts5424 = "2006-01-02T15:04:05.000000Z07:00"
 
 // Facility is syslog facility auth (4), used for all adhibp messages.
 const Facility = 4
@@ -48,7 +50,7 @@ func token(s string, max int) string {
 // event ID, structured data is "-".
 func Message5424(e Event, host, app string, payload []byte) []byte {
 	pri := Facility*8 + SyslogSeverity(e.Severity)
-	hdr := fmt.Sprintf("<%d>1 %s %s %s - %d - ", pri, e.Time.UTC().Format(time.RFC3339Nano), token(host, 255), token(app, 48), e.ID)
+	hdr := fmt.Sprintf("<%d>1 %s %s %s - %d - ", pri, e.Time.UTC().Format(ts5424), token(host, 255), token(app, 48), e.ID)
 	return append([]byte(hdr), payload...)
 }
 
