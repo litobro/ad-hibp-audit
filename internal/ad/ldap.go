@@ -1,0 +1,371 @@
+package ad
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-ldap/ldap/v3"
+)
+
+const (
+	pageSize         = 500
+	batchSize        = 500
+	uacDisabled      = 0x2
+	uacPwdNeverExp   = 0x10000
+	inChainOID       = "1.2.840.113556.1.4.1941"
+	uacBitAndOID     = "1.2.840.113556.1.4.803"
+	userAttrList     = "objectGUID,sAMAccountName,distinguishedName,userAccountControl,pwdLastSet,adminCount,servicePrincipalName"
+	dialTimeout      = 15 * time.Second
+	requestTimeout   = 5 * time.Minute
+	defaultLDAPSPort = "636"
+)
+
+var userAttrs = strings.Split(userAttrList, ",")
+
+type ldapDir struct {
+	conn    *ldap.Conn
+	baseDN  string // defaultNamingContext
+	closeFn func()
+}
+
+var _ Directory = (*ldapDir)(nil)
+
+// hostPort returns server with the LDAPS port added when none is given.
+func hostPort(server string) (host, addr string) {
+	if h, _, err := net.SplitHostPort(server); err == nil {
+		return h, server
+	}
+	return server, net.JoinHostPort(server, defaultLDAPSPort)
+}
+
+// Open connects to server over LDAPS and binds with Kerberos as the current
+// identity (SSPI on Windows, the KRB5CCNAME credential cache elsewhere).
+// LDAPS is required because AD only returns msDS-ManagedPassword over an
+// encrypted channel and the SASL GSSAPI binds used here set up no security layer.
+func Open(ctx context.Context, server, realm string) (Directory, error) {
+	host, addr := hostPort(server)
+	d := &net.Dialer{Timeout: dialTimeout}
+	if dl, ok := ctx.Deadline(); ok {
+		d.Deadline = dl
+	}
+	conn, err := ldap.DialURL("ldaps://"+addr, ldap.DialWithDialer(d), ldap.DialWithTLSConfig(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}))
+	if err != nil {
+		return nil, fmt.Errorf("ad: connect %s: %w", addr, err)
+	}
+	conn.SetTimeout(requestTimeout)
+	closeFn, err := bind(conn, host, realm)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("ad: kerberos bind to %s: %w", host, err)
+	}
+	dir := &ldapDir{conn: conn, closeFn: closeFn}
+	root, err := dir.rootDSE()
+	if err != nil {
+		dir.Close()
+		return nil, err
+	}
+	dir.baseDN = root.GetAttributeValue("defaultNamingContext")
+	if dir.baseDN == "" {
+		dir.baseDN = realmToDN(realm)
+	}
+	return dir, nil
+}
+
+func realmToDN(realm string) string {
+	parts := strings.Split(strings.ToLower(realm), ".")
+	for i, p := range parts {
+		parts[i] = "DC=" + p
+	}
+	return strings.Join(parts, ",")
+}
+
+func (d *ldapDir) rootDSE() (*ldap.Entry, error) {
+	res, err := d.conn.Search(ldap.NewSearchRequest("", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
+		"(objectClass=*)", []string{"defaultNamingContext", "dnsHostName"}, nil))
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if len(res.Entries) != 1 {
+		return nil, errors.New("ad: rootDSE returned no entry")
+	}
+	return res.Entries[0], nil
+}
+
+func (d *ldapDir) Close() error {
+	if d.closeFn != nil {
+		d.closeFn()
+	}
+	return d.conn.Close()
+}
+
+// mapErr translates LDAP result codes to the package sentinels.
+func mapErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
+		return fmt.Errorf("%w: %v", ErrAccessDenied, err)
+	case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject):
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return err
+}
+
+// guidFilter renders g as an escaped binary LDAP filter value.
+func guidFilter(g GUID) string {
+	var b strings.Builder
+	for _, c := range g {
+		fmt.Fprintf(&b, "\\%02x", c)
+	}
+	return b.String()
+}
+
+func guidFromBytes(b []byte) (GUID, error) {
+	var g GUID
+	if len(b) != len(g) {
+		return g, fmt.Errorf("ad: objectGUID has %d bytes", len(b))
+	}
+	copy(g[:], b)
+	return g, nil
+}
+
+// search runs a paged search. Any error or referral yields (nil, err).
+func (d *ldapDir) search(ctx context.Context, base string, scope int, filter string, attrs []string) ([]*ldap.Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	req := ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, nil)
+	res, err := d.conn.SearchWithPaging(req, pageSize)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if len(res.Referrals) > 0 {
+		return nil, fmt.Errorf("ad: search returned %d referral(s); refusing partial result", len(res.Referrals))
+	}
+	return res.Entries, nil
+}
+
+func (d *ldapDir) one(ctx context.Context, base string, scope int, filter string, attrs []string) (*ldap.Entry, error) {
+	es, err := d.search(ctx, base, scope, filter, attrs)
+	if err != nil {
+		return nil, err
+	}
+	if len(es) == 0 {
+		return nil, ErrNotFound
+	}
+	if len(es) > 1 {
+		return nil, fmt.Errorf("ad: %d objects matched %s", len(es), filter)
+	}
+	return es[0], nil
+}
+
+func (d *ldapDir) ResolveGUID(ctx context.Context, g GUID) (string, error) {
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(objectGUID="+guidFilter(g)+")", []string{"distinguishedName"})
+	if err != nil {
+		return "", err
+	}
+	return e.DN, nil
+}
+
+func (d *ldapDir) GUIDOf(ctx context.Context, dn string) (GUID, error) {
+	e, err := d.one(ctx, dn, ldap.ScopeBaseObject, "(objectClass=*)", []string{"objectGUID"})
+	if err != nil {
+		return GUID{}, err
+	}
+	return guidFromBytes(e.GetRawAttributeValue("objectGUID"))
+}
+
+func entryToUser(e *ldap.Entry) (User, error) {
+	g, err := guidFromBytes(e.GetRawAttributeValue("objectGUID"))
+	if err != nil {
+		return User{}, err
+	}
+	uac, _ := strconv.ParseInt(e.GetAttributeValue("userAccountControl"), 10, 64)
+	pls, _ := strconv.ParseInt(e.GetAttributeValue("pwdLastSet"), 10, 64)
+	return User{
+		GUID: g, SAM: e.GetAttributeValue("sAMAccountName"), DN: e.DN,
+		Enabled: uac&uacDisabled == 0, PwdNeverExpires: uac&uacPwdNeverExp != 0,
+		PwdLastSet: pls, AdminCount: e.GetAttributeValue("adminCount") == "1",
+		HasSPN: len(e.GetAttributeValues("servicePrincipalName")) > 0,
+	}, nil
+}
+
+func entriesToUsers(es []*ldap.Entry) ([]User, error) {
+	out := make([]User, 0, len(es))
+	for _, e := range es {
+		u, err := entryToUser(e)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func (d *ldapDir) SearchUsers(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, error) {
+	if enabledOnly {
+		filter = fmt.Sprintf("(&%s(!(userAccountControl:%s:=%d)))", filter, uacBitAndOID, uacDisabled)
+	}
+	es, err := d.search(ctx, baseDN, ldap.ScopeWholeSubtree, filter, userAttrs)
+	if err != nil {
+		return nil, err
+	}
+	return entriesToUsers(es)
+}
+
+func (d *ldapDir) InChainUsers(ctx context.Context, groupDN string) ([]User, error) {
+	f := fmt.Sprintf("(&(objectCategory=person)(objectClass=user)(memberOf:%s:=%s))", inChainOID, ldap.EscapeFilter(groupDN))
+	es, err := d.search(ctx, d.baseDN, ldap.ScopeWholeSubtree, f, userAttrs)
+	if err != nil {
+		return nil, err
+	}
+	return entriesToUsers(es)
+}
+
+// DirectMembers uses memberOf (direct only) rather than reading the member
+// attribute, which AD range-limits to 1500 values and which holds DNs not GUIDs.
+func (d *ldapDir) DirectMembers(ctx context.Context, groupDN string) ([]GUID, error) {
+	if _, err := d.GUIDOf(ctx, groupDN); err != nil {
+		return nil, err
+	}
+	es, err := d.search(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(memberOf="+ldap.EscapeFilter(groupDN)+")", []string{"objectGUID"})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]GUID, 0, len(es))
+	for _, e := range es {
+		g, err := guidFromBytes(e.GetRawAttributeValue("objectGUID"))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+// memberDNs resolves GUIDs to DNs. Missing objects are skipped when skipGone.
+func (d *ldapDir) memberDNs(ctx context.Context, users []GUID, skipGone bool) ([]string, error) {
+	dns := make([]string, 0, len(users))
+	for _, g := range users {
+		dn, err := d.ResolveGUID(ctx, g)
+		if errors.Is(err, ErrNotFound) && skipGone {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		dns = append(dns, dn)
+	}
+	return dns, nil
+}
+
+func (d *ldapDir) AddMembers(ctx context.Context, groupDN string, users []GUID) error {
+	return d.modifyMembers(ctx, groupDN, users, false)
+}
+
+func (d *ldapDir) RemoveMembers(ctx context.Context, groupDN string, users []GUID) error {
+	return d.modifyMembers(ctx, groupDN, users, true)
+}
+
+// modifyMembers writes in batches of 500. It first drops entries that would
+// make AD reject the whole batch (adding an existing member, removing a
+// non-member), and on removal skips users that no longer exist.
+func (d *ldapDir) modifyMembers(ctx context.Context, groupDN string, users []GUID, remove bool) error {
+	cur, err := d.DirectMembers(ctx, groupDN)
+	if err != nil {
+		return err
+	}
+	have := make(map[GUID]bool, len(cur))
+	for _, g := range cur {
+		have[g] = true
+	}
+	var todo []GUID
+	for _, g := range users {
+		if have[g] == remove {
+			todo = append(todo, g)
+		}
+	}
+	for start := 0; start < len(todo); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+batchSize, len(todo))
+		dns, err := d.memberDNs(ctx, todo[start:end], remove)
+		if err != nil {
+			return err
+		}
+		if len(dns) == 0 {
+			continue
+		}
+		req := ldap.NewModifyRequest(groupDN, nil)
+		if remove {
+			req.Delete("member", dns)
+		} else {
+			req.Add("member", dns)
+		}
+		if err := d.conn.Modify(req); err != nil {
+			return mapErr(err)
+		}
+	}
+	return nil
+}
+
+func (d *ldapDir) SetPwdLastSetNow(ctx context.Context, user GUID) error {
+	dn, err := d.ResolveGUID(ctx, user)
+	if err != nil {
+		return err
+	}
+	req := ldap.NewModifyRequest(dn, nil)
+	req.Replace("pwdLastSet", []string{"-1"})
+	return mapErr(d.conn.Modify(req))
+}
+
+func (d *ldapDir) ReadUser(ctx context.Context, user GUID) (User, error) {
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(objectGUID="+guidFilter(user)+")", userAttrs)
+	if err != nil {
+		return User{}, err
+	}
+	return entryToUser(e)
+}
+
+func (d *ldapDir) ReadManagedPassword(ctx context.Context, gmsaSAM string) ([]byte, error) {
+	f := "(&(objectClass=msDS-GroupManagedServiceAccount)(sAMAccountName=" + ldap.EscapeFilter(gmsaSAM) + "))"
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, f, []string{"msDS-ManagedPassword"})
+	if err != nil {
+		return nil, err
+	}
+	b := e.GetRawAttributeValue("msDS-ManagedPassword")
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%w: msDS-ManagedPassword not readable for %s", ErrAccessDenied, gmsaSAM)
+	}
+	return append([]byte(nil), b...), nil
+}
+
+// PDC returns the DNS host name of the PDC emulator: the server object that
+// parents the NTDS Settings object named by the domain's fSMORoleOwner.
+func (d *ldapDir) PDC(ctx context.Context) (string, error) {
+	dom, err := d.one(ctx, d.baseDN, ldap.ScopeBaseObject, "(objectClass=*)", []string{"fSMORoleOwner"})
+	if err != nil {
+		return "", err
+	}
+	ntds := dom.GetAttributeValue("fSMORoleOwner")
+	_, serverDN, ok := strings.Cut(ntds, ",")
+	if !ok {
+		return "", fmt.Errorf("ad: unexpected fSMORoleOwner %q", ntds)
+	}
+	srv, err := d.one(ctx, serverDN, ldap.ScopeBaseObject, "(objectClass=*)", []string{"dNSHostName"})
+	if err != nil {
+		return "", err
+	}
+	h := srv.GetAttributeValue("dNSHostName")
+	if h == "" {
+		return "", errors.New("ad: PDC server object has no dNSHostName")
+	}
+	return h, nil
+}
