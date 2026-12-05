@@ -236,35 +236,89 @@ func (r *runner) resolveOUs(ctx context.Context, reg Registry, objs []state.Obje
 	return out, "", nil
 }
 
-// syncRule applies one rule. desired is the rule's computed membership, or
-// nil when it could not be computed.
-func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous map[string]string) (GroupResult, map[ad.GUID]bool) {
-	desired := map[ad.GUID]bool{}
-	includeEmpty := false
+// ruleMembers computes a rule's membership: users under its include OUs
+// (enabled only when the rule says so), minus every user under its exclude
+// OUs. ous maps each configured OU to its current DN. includeEmpty reports
+// an include OU whose search returned no users. It only reads.
+func ruleMembers(ctx context.Context, d ad.Directory, rule config.Shadow, ous map[string]string) (desired map[ad.GUID]ad.User, includeEmpty bool, err error) {
+	desired = map[ad.GUID]ad.User{}
 	for _, ref := range rule.Include {
-		users, err := r.d.SearchUsers(ctx, ous[ref.OU], userFilter, rule.OnlyEnabled())
+		users, err := d.SearchUsers(ctx, ous[ref.OU], userFilter, rule.OnlyEnabled())
 		if err != nil {
-			return GroupResult{Aborted: ReasonLDAPError}, nil
+			return nil, false, err
 		}
-		// A search that succeeds with no users (an ACL change, an emptied
-		// OU) would otherwise drain the group over successive runs.
 		if len(users) == 0 {
 			includeEmpty = true
 		}
 		for _, u := range users {
-			desired[u.GUID] = true
+			desired[u.GUID] = u
 		}
 	}
 	for _, ref := range rule.Exclude {
-		users, err := r.d.SearchUsers(ctx, ous[ref.OU], userFilter, false)
+		users, err := d.SearchUsers(ctx, ous[ref.OU], userFilter, false)
 		if err != nil {
-			return GroupResult{Aborted: ReasonLDAPError}, nil
+			return nil, false, err
 		}
 		for _, u := range users {
 			delete(desired, u.GUID)
 		}
 	}
+	return desired, includeEmpty, nil
+}
 
+// WouldBeMembers is the read-only planner the audit uses in report-only
+// mode, when the sync runs dry and the scope groups stay empty: the users
+// the shadow rules for the audit.scope groups would put in them. It reads
+// the directory with the caller's own connection and uses nothing the sync
+// writes (no state.db registry: each OU is looked up by its configured DN).
+// Any OU that does not resolve, or any search error, is an error: the
+// caller fails closed.
+func WouldBeMembers(ctx context.Context, d ad.Directory, dom *config.Domain) ([]ad.User, error) {
+	inScope := map[string]bool{}
+	for _, g := range dom.Audit.Scope {
+		inScope[strings.ToLower(g)] = true
+	}
+	seen := map[ad.GUID]bool{}
+	var out []ad.User
+	for _, rule := range dom.Shadow {
+		if !inScope[strings.ToLower(rule.Group)] {
+			continue
+		}
+		ous := map[string]string{}
+		for _, ref := range append(append([]config.OURef(nil), rule.Include...), rule.Exclude...) {
+			if _, err := d.GUIDOf(ctx, ref.OU); err != nil {
+				return nil, fmt.Errorf("syncer: OU %s: %w", ref.OU, err)
+			}
+			ous[ref.OU] = ref.OU
+		}
+		desired, _, err := ruleMembers(ctx, d, rule, ous)
+		if err != nil {
+			return nil, fmt.Errorf("syncer: rule for %s: %w", rule.Group, err)
+		}
+		for g, u := range desired {
+			if !seen[g] {
+				seen[g] = true
+				out = append(out, u)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].GUID[:], out[j].GUID[:]) < 0 })
+	return out, nil
+}
+
+// syncRule applies one rule. desired is the rule's computed membership, or
+// nil when it could not be computed.
+func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous map[string]string) (GroupResult, map[ad.GUID]bool) {
+	planned, includeEmpty, err := ruleMembers(ctx, r.d, rule, ous)
+	if err != nil {
+		return GroupResult{Aborted: ReasonLDAPError}, nil
+	}
+	desired := make(map[ad.GUID]bool, len(planned))
+	for g := range planned {
+		desired[g] = true
+	}
+	// A search that succeeds with no users (an ACL change, an emptied OU)
+	// would otherwise drain the group over successive runs.
 	if includeEmpty {
 		return GroupResult{Aborted: ReasonIncludeEmpty}, desired
 	}

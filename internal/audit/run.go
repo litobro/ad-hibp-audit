@@ -18,6 +18,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 	"github.com/litobro/ad-hibp-audit/internal/schedule"
 	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
 
 // RunKind selects a full nightly audit or an early re-check of changed flags.
@@ -429,6 +430,9 @@ func (r *runner) buildNightlyScope() {
 			}
 		}
 	}
+	if r.mode == state.ModeReportOnly {
+		r.addWouldBeScope(seen)
+	}
 	sort.SliceStable(r.accounts, func(i, j int) bool { return r.accounts[i].user.SAM < r.accounts[j].user.SAM })
 	for _, f := range r.sortedFlags() {
 		if _, ok := seen[f.GUID]; ok {
@@ -447,6 +451,28 @@ func (r *runner) buildNightlyScope() {
 	sort.Slice(rest, func(i, j int) bool { return bytes.Compare(rest[i][:], rest[j][:]) < 0 })
 	for _, g := range rest {
 		r.accounts = append(r.accounts, &account{user: ad.User{GUID: g}, rotateOnly: true})
+	}
+}
+
+// addWouldBeScope adds, in report-only mode, the users the shadow rules
+// would put in the scope groups. The sync runs dry in report-only, so on a
+// fresh install the scope groups are empty; without this a report-only
+// report and auto's clean-run count would cover nobody. The planner reads
+// the directory with the audit's own connection and takes nothing the sync
+// writes. A failure makes the run partial.
+func (r *runner) addWouldBeScope(seen map[ad.GUID]*account) {
+	users, err := syncer.WouldBeMembers(r.ctx, r.d.Dir, r.d.Dom)
+	if err != nil {
+		r.ldapErr, r.partial = true, true
+		r.sum.Errors++
+		return
+	}
+	for _, u := range users {
+		if _, ok := seen[u.GUID]; !ok {
+			a := &account{user: u, known: true}
+			seen[u.GUID] = a
+			r.accounts = append(r.accounts, a)
+		}
 	}
 }
 

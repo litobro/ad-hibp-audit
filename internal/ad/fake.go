@@ -16,6 +16,7 @@ type Fake struct {
 	mu          sync.Mutex
 	users       map[GUID]*User
 	groups      map[string]*fakeGroup // key: lowercased DN
+	ous         map[string]GUID       // key: lowercased DN
 	failAfter   int                   // entries a search may stream before failing; -1 = never fail
 	denyPwd     map[GUID]bool
 	managedPw   map[string][]byte
@@ -35,7 +36,7 @@ var _ Directory = (*Fake)(nil)
 
 func NewFake() *Fake {
 	return &Fake{
-		users: map[GUID]*User{}, groups: map[string]*fakeGroup{},
+		users: map[GUID]*User{}, groups: map[string]*fakeGroup{}, ous: map[string]GUID{},
 		failAfter: -1, denyPwd: map[GUID]bool{}, managedPw: map[string][]byte{},
 		pdc: "dc1.corp.contoso.com",
 	}
@@ -51,6 +52,18 @@ func (f *Fake) AddGroup(dn string) GUID {
 	var g GUID
 	g[0], g[1] = 0xF0, f.nextGroupID
 	f.groups[strings.ToLower(dn)] = &fakeGroup{guid: g, dn: dn}
+	return g
+}
+
+// AddOU creates an organizational unit and returns its generated GUID
+// (first byte 0xE0+n). It resolves by DN and GUID; SearchUsers already
+// matches users by DN suffix.
+func (f *Fake) AddOU(dn string) GUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var g GUID
+	g[0], g[1] = 0xE0, byte(len(f.ous)+1)
+	f.ous[strings.ToLower(dn)] = g
 	return g
 }
 
@@ -96,6 +109,11 @@ func (f *Fake) ResolveGUID(_ context.Context, g GUID) (string, error) {
 			return gr.dn, nil
 		}
 	}
+	for dn, og := range f.ous {
+		if og == g {
+			return dn, nil
+		}
+	}
 	return "", ErrNotFound
 }
 
@@ -131,6 +149,9 @@ func (f *Fake) GUIDOf(_ context.Context, dn string) (GUID, error) {
 	}
 	if gr, ok := f.groups[strings.ToLower(dn)]; ok {
 		return gr.guid, nil
+	}
+	if g, ok := f.ous[strings.ToLower(dn)]; ok {
+		return g, nil
 	}
 	return GUID{}, ErrNotFound
 }

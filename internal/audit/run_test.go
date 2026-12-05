@@ -1429,3 +1429,61 @@ func TestRunNestedGroupInRotateGroupIsLeftAlone(t *testing.T) {
 		t.Fatalf("1101 for a group: %+v", ev)
 	}
 }
+
+// --- report-only scope on fresh installs (item 8) ---
+
+const staffOU = "OU=Staff," + testDomainDN
+
+// shadowStaff configures a shadow rule for the scope group over OU=Staff,
+// adds the OU, and returns an enabled breached user in it that is not a
+// member of the (empty) scope group.
+func (e *env) shadowStaff() ad.User {
+	e.dir.AddOU(staffOU)
+	e.deps.Dom.Shadow = []config.Shadow{{Group: "PSO-Baseline", Include: []config.OURef{{OU: staffOU}}}}
+	i := e.nUsers
+	e.nUsers++
+	u := ad.User{GUID: guidN(i), SAM: fmt.Sprintf("new%03d", i), DN: fmt.Sprintf("CN=new%03d,%s", i, staffOU),
+		Enabled: true, PwdLastSet: FileTime(runNow.Add(-90 * 24 * time.Hour))}
+	e.dir.AddUser(u)
+	e.repl.hashes[u.GUID] = breachedHash(i)
+	return u
+}
+
+func TestRunReportOnlyAuditsWouldBeScope(t *testing.T) {
+	e := newEnv(t)
+	u := e.shadowStaff() // the sync is dry in report-only: the scope group is empty
+	s := e.mustRun(Nightly)
+	if s.Scanned != 1 || s.Breached != 1 || s.Partial || !s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+	ev := e.bus.byID(events.EvFlagged)
+	if len(ev) != 1 || ev[0].Account != u.SAM || ev[0].Fields["mode"] != "report-only" {
+		t.Fatalf("1100 = %+v", ev)
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("report-only run wrote: %v", e.dir.Calls)
+	}
+}
+
+func TestRunEnforcedUsesOnlyActualScope(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.shadowStaff()
+	s := e.mustRun(Nightly)
+	if s.Scanned != 0 || s.Flagged != 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if f := e.flagOf(u.GUID); f != nil {
+		t.Fatalf("enforced run flagged a non-member: %+v", f)
+	}
+}
+
+func TestRunReportOnlyWouldBeScopeFailsClosed(t *testing.T) {
+	e := newEnv(t)
+	e.deps.Dom.Shadow = []config.Shadow{{Group: "PSO-Baseline", Include: []config.OURef{{OU: "OU=Gone," + testDomainDN}}}}
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean || s.Errors == 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+}

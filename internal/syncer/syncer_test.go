@@ -703,3 +703,31 @@ func TestSyncIgnoresRegistryForGroups(t *testing.T) {
 		t.Fatalf("decoy group written: %v", m)
 	}
 }
+
+// TestWouldBeMembersIsReadOnly: the audit's report-only planner computes
+// the rule membership with its own reads, uses no registry, writes nothing,
+// and covers only rules whose group is in audit.scope.
+func TestWouldBeMembersIsReadOnly(t *testing.T) {
+	e := newEnv(t)
+	e.dom.Audit.Scope = []string{"pso-baseline"}
+	alice := e.user("alice", staffOU, true)
+	e.user("off", staffOU, false)
+	e.user("svc", svcOU, true)
+	e.user("elsewhere", otherOU, true)
+	e.dom.Shadow = append(e.dom.Shadow, config.Shadow{Group: "PSO-Other", Include: []config.OURef{{OU: otherOU}}})
+
+	users, err := WouldBeMembers(context.Background(), e.d, e.dom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || users[0].GUID != alice {
+		t.Fatalf("would-be members %+v, want alice only", users)
+	}
+	noWrites(t, e.f)
+
+	// An OU that does not resolve fails closed.
+	e.dom.Shadow[0].Exclude = []config.OURef{{OU: "OU=Gone," + root}}
+	if _, err := WouldBeMembers(context.Background(), e.d, e.dom); err == nil {
+		t.Fatal("a vanished exclude OU was ignored")
+	}
+}
