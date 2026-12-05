@@ -277,7 +277,8 @@ func (df *differ) run() error {
 	if len(df.refused) > 0 {
 		return fmt.Errorf("%w: these files exist but fail the trust checks, so they cannot be kept; "+
 			"replacing them would discard what they hold:\n  - %s\n"+
-			"Fix them by hand and plan again (if a -wal or -shm file is the problem, stop the adhibp services first: SQLite removes them on close), "+
+			"Fix them by hand and plan again (if a -wal or -shm file is the problem, a clean start and stop of the adhibp service that owns the database checkpoints the -wal into it and removes both; "+
+			"a crashed service leaves them behind, and the -wal may hold committed ledger rows, so never delete a -wal by hand), "+
 			"or plan and apply with --reset-ledger -m <reason> to move them aside and start new ones",
 			ErrLedgerReset, strings.Join(df.refused, "\n  - "))
 	}
