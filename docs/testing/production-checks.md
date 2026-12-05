@@ -46,7 +46,7 @@ computer account.
 3. Grant the gMSA "Log on as a service" (Local Security Policy > Local
    Policies > User Rights Assignment, or the equivalent GPO) on the host.
 
-4. Copy `adhibp.exe` to `C:\Program Files\adhibp\` and create the output
+4. Copy `adhibp.exe` to `C:\adhibp\` (a path without spaces, so the service command line needs no inner quotes) and create the output
    folder (readable by the gMSA, writable by it):
 
    ```powershell
@@ -59,7 +59,7 @@ computer account.
    `binPath=`:
 
    ```powershell
-   sc.exe create adhibp-doctor binPath= "\"C:\Program Files\adhibp\adhibp.exe\" doctor gmsa-self --as-service --gmsa gmsa-hibp-tst --realm corp.contoso.com --out C:\ProgramData\adhibp-doctor\result.txt" obj= 'CORP\gmsa-hibp-tst$' type= own
+   sc.exe create adhibp-doctor binPath= "C:\adhibp\adhibp.exe doctor gmsa-self --as-service --gmsa gmsa-hibp-tst --realm corp.contoso.com --out C:\ProgramData\adhibp-doctor\result.txt" obj= 'CORP\gmsa-hibp-tst$' type= own
    ```
 
 6. Start it and read the result:
