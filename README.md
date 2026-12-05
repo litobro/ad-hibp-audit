@@ -190,8 +190,11 @@ Notes on specific commands:
   (`-wal`, `-shm`, `-journal`) must be owned by SYSTEM or Administrators.
   `plan` then re-adopts them into `apply.db` and the ledger keeps its flags,
   exceptions and mode. A file that fails the checks makes `plan` and `apply`
-  refuse, naming each file and what it holds. Fix it by hand (stop the
-  services first if a `-wal` or `-shm` they left is the problem) or run `plan
+  refuse, naming each file and what it holds. Fix it by hand (if a `-wal` or
+  `-shm` is the problem, start and then cleanly stop the service that owns the
+  database: a clean close checkpoints the `-wal` into the database and removes
+  both. A crashed service leaves them behind, and the `-wal` may hold
+  committed ledger rows, so never delete a `-wal` by hand) or run `plan
   --reset-ledger` and `apply --reset-ledger -m "<reason>"`, which move those
   files aside (renamed `*.preexisting-<time>`, not deleted), create new ones,
   and emit 1900 with action `reset_ledger`. A plan that moves `audit.db` aside
@@ -289,7 +292,10 @@ Other rules worth knowing:
   and event 1102 at severity 9 carries `outcome=group_only` and
   `detail=expire_denied` with that true `expires_at`. Each enforced nightly
   tries the write again while the password is unchanged, so granting the right
-  later takes effect without other action. Any other write error, or a failed
+  later takes effect without other action. A denied retry sends 1102 at
+  severity 9 again (`outcome=group_only`; outside `enforced` as a dry run with
+  the same fields), but keeps the first denial's `expires_at` and does not
+  count as a new flag. Any other write error, or a failed
   group add, is recorded as an enforcement failure (event 1107 at severity 9,
   reason `expire_failed` or `group_add_failed`) and retried the next run. A
   later password change clears the flag as for any account.
@@ -306,11 +312,15 @@ Other rules worth knowing:
   password never expires without warning. It is recorded as an enforcement
   failure (event 1107) and retried the next run.
 - A user who changes the password to another breached one stays in the rotate
-  group and the offence count goes up (event 1106).
+  group and the offence count goes up (event 1106). A privileged account gets
+  no grace this time either: its password is expired again at once as above
+  (event 1102 at severity 9 with the offence count), and the original
+  `pwdLastSet` is kept.
 - A flagged account that leaves scope stays flagged until a clean hash clears
   it. Disabled or deleted accounts are closed.
 - A **partial** run (any account failed to replicate, or the window ran out)
-  can add flags but never clears them.
+  can add flags but never clears them. Outside `enforced` it closes nothing
+  either: disabled and deleted accounts keep their flags until a complete run.
 - **Removals run in every mode.** In `report-only` and `auto`, a complete run
   still releases flagged users: an open flag whose user now has a clean
   password (or is disabled, deleted or excepted) is closed and the user is
@@ -321,7 +331,9 @@ Other rules worth knowing:
   their passwords instead of keeping them in the rotate group.
 - **Fresh connection for writes.** The audit opens a new LDAP connection to
   the same DC after the scan and before its first write, because a long scan
-  can outlast the DC's idle timeout (15 minutes by default).
+  can outlast the DC's idle timeout (15 minutes by default). Accounts found
+  outside the scope (flagged accounts that left it, rotate-group members) are
+  read before the scan starts, for the same reason.
 - **No password, no clear.** An account whose replication returns no
   password hash is never cleared or closed as clean: a flagged or adopted
   account stays as it is and is reported. If more than 1% of the replicated
@@ -422,7 +434,9 @@ acts, the audit validates the config and the store (sorted entries, a count at
 least 90% of the previous store, a consistent manifest). The audit also keeps
 its own record of the last store it accepted in `audit.db` and checks each
 store against that too (at least 90% of its count, not an older version), so
-rewriting `hashes\previous` cannot lower the baseline. If the store fails,
+rewriting `hashes\previous` cannot lower the baseline. A store whose version
+name lies in the future (more than 5 minutes ahead of the clock) is refused
+(1300 `future`) before it can become that record. If the store fails,
 it aborts with event 1300 and enforces nothing new; existing flags stay.
 
 ## Security notes and limits
