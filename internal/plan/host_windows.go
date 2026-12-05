@@ -265,10 +265,27 @@ func (h *winHost) EnsurePath(op PathOp, sddl string) error {
 	return windows.SetSecurityInfo(hd, windows.SE_FILE_OBJECT, info2, owner, nil, dacl, nil)
 }
 
+// InitDatabase creates a new database. The folder is writable by a gMSA,
+// so it refuses if any SQLite side file is already there (it would be
+// replayed into the new database), and creates the main file itself with
+// CREATE_NEW so an existing file is never adopted.
 func (h *winHost) InitDatabase(path string, kind DBKind) error {
-	if _, err := os.Lstat(path); err == nil {
-		return fmt.Errorf("%s already exists", path)
+	for _, sfx := range sideFiles {
+		if _, err := os.Lstat(path + sfx); err == nil {
+			return fmt.Errorf("%s exists: refusing to create %s next to it (plan again to move it aside)", path+sfx, path)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	hd, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	windows.CloseHandle(hd)
 	switch kind {
 	case DBState:
 		db, err := state.OpenState(path)

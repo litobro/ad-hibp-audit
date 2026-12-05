@@ -60,6 +60,8 @@ var (
 	// ErrPrecedenceTie means two PSOs would share a precedence, or the
 	// rotate PSO would not beat the baseline.
 	ErrPrecedenceTie = errors.New("plan: PSO precedence conflict")
+	// ErrUntrustedRegistry means apply.db failed the trust check.
+	ErrUntrustedRegistry = errors.New("plan: apply.db is not trusted")
 	// ErrKDSMissing stops apply until a KDS root key exists.
 	ErrKDSMissing = errors.New("plan: no KDS root key: run Add-KdsRootKey -EffectiveImmediately on a domain controller and wait 10 hours before apply")
 )

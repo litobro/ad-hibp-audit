@@ -142,7 +142,7 @@ func ReadSnapshot(path string, now time.Time) (*Snapshot, error) {
 	if err := dec.Decode(&s); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBadSnapshot, err)
 	}
-	if dec.More() {
+	if rest := bytes.TrimLeft(b[dec.InputOffset():], " \t\r\n"); len(rest) > 0 {
 		return nil, fmt.Errorf("%w: trailing data", ErrBadSnapshot)
 	}
 	if err := s.validate(now); err != nil {
@@ -188,6 +188,9 @@ func (s *Snapshot) validate(now time.Time) error {
 			return fmt.Errorf("flag %d: duplicate guid", i)
 		}
 		seen[f.GUID] = true
+		if hasControl(f.SAM) || hasControl(f.Status) {
+			return fmt.Errorf("flag %d: control character in sam or status", i)
+		}
 		if f.Status != StatusFlagged && f.Status != StatusEnforceFailed {
 			return fmt.Errorf("flag %d: status %q", i, f.Status)
 		}
@@ -223,4 +226,13 @@ func (s *Snapshot) FlagOf(g ad.GUID) *Flag {
 		}
 	}
 	return nil
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029 {
+			return true
+		}
+	}
+	return false
 }

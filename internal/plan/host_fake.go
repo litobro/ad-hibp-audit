@@ -123,6 +123,11 @@ func (h *FakeHost) InitDatabase(path string, kind DBKind) error {
 	if _, ok := h.Paths[path]; ok {
 		return errors.New("fake host: database exists")
 	}
+	for _, sfx := range sideFiles {
+		if _, ok := h.Paths[path+sfx]; ok {
+			return errors.New("fake host: " + path + sfx + " exists; refusing to create the database next to it")
+		}
+	}
 	h.Paths[path] = FakePath{}
 	h.Calls = append(h.Calls, "init-db:"+path)
 	return nil

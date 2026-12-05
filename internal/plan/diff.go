@@ -221,11 +221,17 @@ func (df *differ) sid(sam string) (string, error) {
 }
 
 func (df *differ) run() error {
-	var err error
-	if df.objs, err = df.reg.Registry(); err != nil {
-		return fmt.Errorf("plan: read registry: %w", err)
+	// Trust is decided from file metadata alone; apply.db is opened only
+	// when it is trusted.
+	trust, err := checkRegistry(df.host)
+	if err != nil {
+		return err
 	}
-	if err := df.trustRegistry(); err != nil {
+	if trust.trusted {
+		if df.objs, err = df.reg.Registry(); err != nil {
+			return fmt.Errorf("plan: read registry: %w", err)
+		}
+	} else if err := df.distrust(trust); err != nil {
 		return err
 	}
 	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.eventSource, df.logonRights, df.services}
@@ -237,51 +243,97 @@ func (df *differ) run() error {
 	return nil
 }
 
-// trustRegistry decides whether apply.db can be believed. It must sit in
-// admin\ with that folder owned by SYSTEM, Administrators or
-// TrustedInstaller, not a reparse point, and carrying exactly the
-// admin-only ACL; apply.db itself must have a trusted owner. Otherwise its
-// contents are ignored and the first changes fix the folder's ACL and move
-// apply.db aside.
-func (df *differ) trustRegistry() error {
+// registryTrust is the verdict on admin\apply.db.
+type registryTrust struct {
+	trusted   bool
+	reason    string
+	dir       PathInfo
+	dbPresent bool // apply.db or any of its side files exists
+}
+
+// checkRegistry decides, from metadata only (nothing is opened or parsed),
+// whether apply.db can be believed: admin\ must exist (or neither it nor
+// apply.db), not be a reparse point, have a trusted owner and exactly the
+// admin-only ACL; apply.db must have a trusted owner, not be a reparse
+// point, and carry no explicit ACL entries (only what it inherits from
+// admin\). A reparse point is an error.
+func checkRegistry(host Host) (registryTrust, error) {
+	root := host.Root()
+	dir, db := adminDir(root), applyDBPath(root)
+	var t registryTrust
+	var err error
+	if t.dir, err = host.PathInfo(dir); err != nil {
+		return t, fmt.Errorf("plan: %s: %w", dir, err)
+	}
+	file, err := host.PathInfo(db)
+	if err != nil {
+		return t, fmt.Errorf("plan: %s: %w", db, err)
+	}
+	t.dbPresent = file.Exists
+	for _, sfx := range sideFiles {
+		fi, err := host.PathInfo(db + sfx)
+		if err != nil {
+			return t, fmt.Errorf("plan: %s: %w", db+sfx, err)
+		}
+		if fi.Reparse {
+			return t, fmt.Errorf("%w: %s is a reparse point; remove it", ErrUntrustedPath, db+sfx)
+		}
+		t.dbPresent = t.dbPresent || fi.Exists
+	}
+	if t.dir.Reparse || file.Reparse {
+		return t, fmt.Errorf("%w: %s or %s is a reparse point; remove it", ErrUntrustedPath, dir, db)
+	}
+	if !t.dir.Exists && !t.dbPresent {
+		t.trusted = true
+		return t, nil
+	}
+	wantDir, err := host.NormalizeSDDL(adminSDDL)
+	if err != nil {
+		return t, err
+	}
+	switch {
+	case !t.dir.Exists:
+		t.reason = "admin folder missing"
+	case !trustedOwner(t.dir.Owner):
+		t.reason = "admin folder owned by " + t.dir.Owner
+	case t.dir.SDDL != wantDir:
+		t.reason = "admin folder ACL is not administrators-only"
+	case file.Exists && !trustedOwner(file.Owner):
+		t.reason = "apply.db owned by " + file.Owner
+	default:
+		if file.Exists {
+			wantFile, err := host.NormalizeSDDL("O:" + file.Owner + "D:")
+			if err != nil {
+				return t, err
+			}
+			if file.SDDL != wantFile {
+				t.reason = "apply.db has explicit ACL entries"
+				return t, nil
+			}
+		}
+		t.trusted = true
+	}
+	return t, nil
+}
+
+// distrust ignores apply.db without reading it: the first changes fix
+// admin\'s ACL and move apply.db and its side files aside, unparsed.
+func (df *differ) distrust(t registryTrust) error {
 	root := df.host.Root()
 	dir, db := adminDir(root), applyDBPath(root)
-	dinfo, err := df.host.PathInfo(dir)
-	if err != nil {
-		return fmt.Errorf("plan: %s: %w", dir, err)
-	}
-	finfo, err := df.host.PathInfo(db)
-	if err != nil {
-		return fmt.Errorf("plan: %s: %w", db, err)
-	}
-	if !dinfo.Exists && !finfo.Exists {
-		return nil
-	}
-	want, err := df.host.NormalizeSDDL(adminSDDL)
-	if err != nil {
-		return err
-	}
-	if dinfo.Exists && !dinfo.Reparse && trustedOwner(dinfo.Owner) && dinfo.SDDL == want &&
-		(!finfo.Exists || (!finfo.Reparse && trustedOwner(finfo.Owner))) {
-		return nil
-	}
-	if dinfo.Reparse || finfo.Reparse {
-		return fmt.Errorf("%w: %s or %s is a reparse point; remove it", ErrUntrustedPath, dir, db)
-	}
-	if len(df.objs) > 0 || finfo.Exists {
-		df.warn("%s is not in an administrators-only folder with a trusted owner: its registry is ignored and it is moved aside", db)
-	}
-	df.objs = nil
-	if dinfo.Exists {
-		if err := checkExisting(dir, dinfo, df.opts.ForceAdopt); err != nil {
+	df.warn("%s is not trusted (%s): it is not read, and it is moved aside", db, t.reason)
+	if t.dir.Exists {
+		if err := checkExisting(dir, t.dir, df.opts.ForceAdopt); err != nil {
 			return err
 		}
 		spec := PathSpec{Path: dir, Init: InitDir, SDDL: adminSDDL, Note: "apply.db: SYSTEM and Administrators only"}
 		df.add(Change{Kind: "path", Action: "set-acl", Target: dir, Detail: adminSDDL + " (before apply.db is moved aside)",
-			Op: &Op{Type: opPath, Path: &spec, ForceAdopt: !trustedOwner(dinfo.Owner), Adopt: true}})
+			Op: &Op{Type: opPath, Path: &spec, ForceAdopt: !trustedOwner(t.dir.Owner), Adopt: true}})
 		df.adminFixed = true
 	}
-	df.moveAside(db, "not trusted as apply's registry")
+	if t.dbPresent {
+		df.moveAside(db, "not trusted as apply's registry, not read")
+	}
 	return nil
 }
 
@@ -503,7 +555,12 @@ func (df *differ) checkGrantable(name, dn string) error {
 		return fmt.Errorf("plan: group %s (%s) is privileged (adminCount=1 or a built-in admin group): refusing to grant member write on it", name, info.SID)
 	}
 	// DnsAdmins has no well-known RID; it is found by name.
-	if dns, err := df.d.FindGroup(df.ctx, "DnsAdmins"); err == nil && strings.EqualFold(strings.Join(splitDN(dns), ","), strings.Join(splitDN(dn), ",")) {
+	dns, err := df.d.FindGroup(df.ctx, "DnsAdmins")
+	switch {
+	case errors.Is(err, ad.ErrNotFound):
+	case err != nil:
+		return fmt.Errorf("plan: cannot rule out DnsAdmins for group %s: %w", name, err)
+	case strings.EqualFold(strings.Join(splitDN(dns), ","), strings.Join(splitDN(dn), ",")):
 		return fmt.Errorf("plan: group %s is DnsAdmins: refusing to grant member write on it", name)
 	}
 	return nil

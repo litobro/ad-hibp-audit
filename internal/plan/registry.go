@@ -22,6 +22,27 @@ import (
 type ApplyRegistry struct {
 	Path    string
 	pending []state.Object
+	held    bool
+}
+
+// Holder is implemented by registries that can defer every write. apply
+// holds the registry while a distrusted apply.db is still in place, so it
+// is never opened, migrated or written, and releases it once that file has
+// been moved aside.
+type Holder interface {
+	Hold()
+	Release() error
+}
+
+var _ Holder = (*ApplyRegistry)(nil)
+
+// Hold queues every registration in memory until Release.
+func (r *ApplyRegistry) Hold() { r.held = true }
+
+// Release ends Hold and writes the queue if the folder exists.
+func (r *ApplyRegistry) Release() error {
+	r.held = false
+	return r.flush()
 }
 
 var _ Registry = (*ApplyRegistry)(nil)
@@ -51,8 +72,29 @@ func (r *ApplyRegistry) Registry() ([]state.Object, error) {
 // Register stores the object, or queues it while the folder is missing.
 func (r *ApplyRegistry) Register(kind, name string, g ad.GUID, adopted bool) error {
 	r.pending = append(r.pending, state.Object{Kind: kind, Name: name, GUID: g, Adopted: adopted})
+	if r.held {
+		return nil
+	}
+	return r.flush()
+}
+
+// flush writes the queue. A missing apply.db is created with O_EXCL
+// (CREATE_NEW): an existing file is only ever one plan found trusted.
+func (r *ApplyRegistry) flush() error {
+	if len(r.pending) == 0 {
+		return nil
+	}
 	if _, err := os.Stat(filepath.Dir(r.Path)); errors.Is(err, fs.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(r.Path); errors.Is(err, fs.ErrNotExist) {
+		f, err := os.OpenFile(r.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return fmt.Errorf("create %s: %w", r.Path, err)
+		}
+		f.Close()
 	} else if err != nil {
 		return err
 	}

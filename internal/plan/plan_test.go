@@ -84,7 +84,7 @@ func newEnv(t *testing.T) *env {
 func (e *env) trustRegistry() {
 	root := e.host.Root()
 	e.host.Paths[adminDir(root)] = FakePath{Dir: true, SDDL: adminSDDL}
-	e.host.Paths[applyDBPath(root)] = FakePath{}
+	e.host.Paths[applyDBPath(root)] = FakePath{SDDL: "O:S-1-5-32-544D:"}
 	e.reg.Register(KindPath, adminDir(root), ad.GUID{}, false)
 }
 
@@ -697,7 +697,7 @@ func TestUninstallReverseOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	objs, _ := st.Registry()
-	cs, err := Uninstall(st)
+	cs, err := Uninstall(st, e.host)
 	if err != nil {
 		t.Fatal(err)
 	}

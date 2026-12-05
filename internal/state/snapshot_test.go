@@ -56,16 +56,20 @@ func TestReadSnapshotRejectsBadInput(t *testing.T) {
 		"bad guid":      strings.Replace(good, `"flags":[]`, `"flags":[{"guid":"zz","sam":"a","flagged_at":"2026-01-01T00:00:00Z","orig_pwd_last_set":0,"expires_at":"2026-01-01T00:00:00Z","offences":0,"status":"flagged"}]`, 1),
 		"closed status": strings.Replace(good, `"flags":[]`, `"flags":[{"guid":"00000000000000000000000000000001","sam":"a","flagged_at":"2026-01-01T00:00:00Z","orig_pwd_last_set":0,"expires_at":"2026-01-01T00:00:00Z","offences":0,"status":"closed"}]`, 1),
 		"trailing":      good + `{}`,
+		"trailing junk": good + ` x`,
+		"trailing ws":   good + " \n",
+		"control sam":   strings.Replace(good, `"flags":[]`, `"flags":[{"guid":"00000000000000000000000000000001","sam":"a\u000ab","flagged_at":"2026-01-01T00:00:00Z","orig_pwd_last_set":0,"expires_at":"2026-01-01T00:00:00Z","offences":0,"status":"flagged"}]`, 1),
 	}
 	dir := t.TempDir()
 	for name, body := range cases {
 		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "_"))
 		os.WriteFile(p, []byte(body), 0o600)
 		_, err := ReadSnapshot(p, now)
-		if (name == "good") != (err == nil) {
+		ok := name == "good" || name == "trailing ws"
+		if ok != (err == nil) {
 			t.Errorf("%s: err = %v", name, err)
 		}
-		if name != "good" && !errors.Is(err, ErrBadSnapshot) {
+		if !ok && !errors.Is(err, ErrBadSnapshot) {
 			t.Errorf("%s: not ErrBadSnapshot: %v", name, err)
 		}
 	}

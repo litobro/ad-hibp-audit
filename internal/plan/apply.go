@@ -64,6 +64,17 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 		}
 	}
 	x := &executor{ctx: ctx, d: d, reg: reg, host: host, syncSAM: m.Identities[0].SAM, auditSAM: m.Identities[1].SAM, now: time.Now}
+	// A distrusted apply.db is moved aside unread: until then nothing may
+	// open it, so every registration is held in memory.
+	if h, ok := reg.(Holder); ok {
+		for _, c := range fresh.Changes {
+			if c.Op != nil && c.Op.Type == opMoveAside && c.Op.Name == applyDBPath(host.Root()) {
+				h.Hold()
+				x.holder = h
+				break
+			}
+		}
+	}
 	for i, c := range fresh.Changes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -101,6 +112,7 @@ type executor struct {
 	host              Host
 	syncSAM, auditSAM string
 	now               func() time.Time
+	holder            Holder // released after apply.db is moved aside
 }
 
 func (x *executor) sids(sams []string) ([]string, error) {
@@ -268,7 +280,15 @@ func (x *executor) run(c Change) error {
 		return x.register(KindPath, op.Name, ad.GUID{}, false)
 
 	case opMoveAside:
-		return x.host.MoveAside(op.Name, ".preexisting-"+x.now().UTC().Format("20060102T150405Z"))
+		if err := x.host.MoveAside(op.Name, ".preexisting-"+x.now().UTC().Format("20060102T150405Z")); err != nil {
+			return err
+		}
+		if x.holder != nil && op.Name == applyDBPath(x.host.Root()) {
+			h := x.holder
+			x.holder = nil
+			return h.Release()
+		}
+		return nil
 
 	case opLogonRight:
 		sid, err := d.SIDOf(ctx, op.Account)
@@ -319,7 +339,14 @@ func (x *executor) setRetrievers(sam string, retrievers []string) error {
 
 // Uninstall lists, newest first, everything the registry says apply created
 // or adopted, and what removing it means. Adopted objects and OUs are kept.
-func Uninstall(reg Registry) ([]Change, error) {
+func Uninstall(reg Registry, host Host) ([]Change, error) {
+	t, err := checkRegistry(host)
+	if err != nil {
+		return nil, err
+	}
+	if !t.trusted {
+		return nil, fmt.Errorf("%w: %s (%s); refusing to list or remove anything from it", ErrUntrustedRegistry, applyDBPath(host.Root()), t.reason)
+	}
 	objs, err := reg.Registry()
 	if err != nil {
 		return nil, fmt.Errorf("plan: read registry: %w", err)

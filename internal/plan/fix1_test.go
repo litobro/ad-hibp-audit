@@ -82,7 +82,7 @@ func TestExecutorRegistersPresentACEAsAdopted(t *testing.T) {
 	if len(objs) != 1 || objs[0].Kind != KindACE || !objs[0].Adopted || len(e.ad.AdminCalls) != 0 {
 		t.Fatalf("registry %+v, writes %v", objs, e.ad.AdminCalls)
 	}
-	cs, _ := Uninstall(e.reg)
+	cs, _ := Uninstall(e.reg, e.host)
 	if cs[0].Action != "keep" {
 		t.Fatalf("uninstall would remove a pre-existing ACE: %+v", cs[0])
 	}
