@@ -7,7 +7,8 @@ import (
 	"sync"
 )
 
-// FakeHost is an in-memory Host for tests.
+// FakeHost is an in-memory Host for tests. Its EnsurePath applies the same
+// checkExisting rule as the Windows host.
 type FakeHost struct {
 	mu         sync.Mutex
 	RootDir    string
@@ -26,10 +27,14 @@ type FakeHost struct {
 	Calls []string
 }
 
-// FakePath is a path on the fake host.
+// FakePath is a path on the fake host. A zero Owner means Administrators.
 type FakePath struct {
-	Init Init
-	SDDL string
+	Dir     bool
+	Reparse bool
+	Owner   string
+	SDDL    string
+	// Generation counts writes of random contents.
+	Generation int
 }
 
 var _ Host = (*FakeHost)(nil)
@@ -49,14 +54,24 @@ func (h *FakeHost) DomainNetBIOS() (string, error) { return h.NetBIOS, nil }
 
 func (h *FakeHost) NormalizeSDDL(s string) (string, error) { return s, nil }
 
-func (h *FakeHost) PathSDDL(path string) (string, bool, error) {
+func (p FakePath) owner() string {
+	if p.Owner == "" {
+		return "S-1-5-32-544"
+	}
+	return p.Owner
+}
+
+func (h *FakeHost) PathInfo(path string) (PathInfo, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	p, ok := h.Paths[path]
-	return p.SDDL, ok, nil
+	if !ok {
+		return PathInfo{}, nil
+	}
+	return PathInfo{Exists: true, Dir: p.Dir, Reparse: p.Reparse, Owner: p.owner(), SDDL: p.SDDL}, nil
 }
 
-func (h *FakeHost) EnsurePath(p PathSpec, sddl string) error {
+func (h *FakeHost) EnsurePath(op PathOp, sddl string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.FailOn["EnsurePath"]; err != nil {
@@ -65,16 +80,40 @@ func (h *FakeHost) EnsurePath(p PathSpec, sddl string) error {
 	if strings.Contains(sddl, "{") {
 		return errors.New("fake host: unresolved SDDL token")
 	}
-	cur, ok := h.Paths[p.Path]
-	if !ok && p.Init == InitNone {
+	path := op.Spec.Path
+	cur, ok := h.Paths[path]
+	switch {
+	case !ok && op.Spec.Init == InitNone:
 		return nil
+	case !ok:
+		cur = FakePath{Dir: op.Spec.Init == InitDir}
+		if op.Spec.Init == InitRandom32 {
+			cur.Generation = 1
+		}
+	default:
+		if err := checkExisting(path, PathInfo{Exists: true, Reparse: cur.Reparse, Owner: cur.owner()}, op.ForceAdopt); err != nil {
+			return err
+		}
+		if op.Regenerate {
+			cur.Generation++
+		}
 	}
-	if !ok {
-		cur.Init = p.Init
+	cur.SDDL, cur.Owner = sddl, "S-1-5-32-544"
+	h.Paths[path] = cur
+	h.Calls = append(h.Calls, "path:"+path)
+	return nil
+}
+
+func (h *FakeHost) MoveAside(path, suffix string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range []string{path, path + "-journal", path + "-wal", path + "-shm"} {
+		if cur, ok := h.Paths[p]; ok {
+			delete(h.Paths, p)
+			h.Paths[p+suffix] = cur
+			h.Calls = append(h.Calls, "move-aside:"+p)
+		}
 	}
-	cur.SDDL = sddl
-	h.Paths[p.Path] = cur
-	h.Calls = append(h.Calls, "path:"+p.Path)
 	return nil
 }
 

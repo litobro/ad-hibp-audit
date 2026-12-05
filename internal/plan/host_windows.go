@@ -52,13 +52,13 @@ func (h *winHost) BinaryWarning() string {
 	if pf == "" || !strings.HasPrefix(strings.ToLower(exe), strings.ToLower(pf)+`\`) {
 		warn = append(warn, fmt.Sprintf("adhibp.exe runs from %s, outside %s", exe, pf))
 	}
-	for _, p := range []string{exe, filepath.Dir(exe)} {
-		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	for i, p := range []string{exe, filepath.Dir(exe)} {
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 		if err != nil {
 			warn = append(warn, fmt.Sprintf("cannot read the ACL of %s: %v", p, err))
 			continue
 		}
-		who, err := untrustedWriters(sdBytes(sd))
+		who, err := untrustedWriters(sdBytes(sd), i == 1)
 		if err != nil {
 			warn = append(warn, fmt.Sprintf("cannot parse the ACL of %s: %v", p, err))
 		} else if len(who) > 0 {
@@ -109,62 +109,135 @@ func (h *winHost) NormalizeSDDL(s string) (string, error) {
 	return sddlOf(n), nil
 }
 
-func (h *winHost) PathSDDL(path string) (string, bool, error) {
-	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
-	} else if err != nil {
-		return "", false, err
-	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+// openNoFollow opens path without following a reparse point (a symlink or
+// junction is opened itself). BACKUP_SEMANTICS allows directories.
+func openNoFollow(path string, access uint32) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return "", true, err
+		return 0, err
+	}
+	return windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+}
+
+// infoOf describes an open handle.
+func infoOf(hd windows.Handle) (PathInfo, error) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(hd, &fi); err != nil {
+		return PathInfo{}, err
+	}
+	info := PathInfo{Exists: true, Dir: fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
+		Reparse: fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0}
+	sd, err := windows.GetSecurityInfo(hd, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return info, err
+	}
+	if o, _, err := sd.Owner(); err == nil && o != nil {
+		info.Owner = o.String()
 	}
 	n, err := normalizeSD(sdBytes(sd), true)
 	if err != nil {
-		return "", true, err
+		return info, err
 	}
-	return sddlOf(n), true, nil
+	info.SDDL = sddlOf(n)
+	return info, nil
 }
 
-func (h *winHost) EnsurePath(p PathSpec, sddl string) error {
-	_, err := os.Lstat(p.Path)
-	switch {
-	case err == nil:
-	case !errors.Is(err, fs.ErrNotExist):
-		return err
-	case p.Init == InitNone:
-		return nil
-	case p.Init == InitDir:
-		if err := os.Mkdir(p.Path, 0o700); err != nil {
-			return err
-		}
-	default:
-		var content []byte
-		switch p.Init {
-		case InitEmptyDB:
-			content = emptyWALDatabase()
-		case InitRandom32:
-			content = make([]byte, 32)
-			if _, err := rand.Read(content); err != nil {
-				return err
-			}
-			defer clear(content)
-		}
-		f, err := os.OpenFile(p.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return err
-		}
-		_, werr := f.Write(content)
-		if cerr := f.Close(); werr == nil {
-			werr = cerr
-		}
-		if werr != nil {
-			return werr
-		}
+func notExist(err error) bool {
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+}
+
+func (h *winHost) PathInfo(path string) (PathInfo, error) {
+	hd, err := openNoFollow(path, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+	if notExist(err) {
+		return PathInfo{}, nil
 	}
+	if err != nil {
+		return PathInfo{}, err
+	}
+	defer windows.CloseHandle(hd)
+	return infoOf(hd)
+}
+
+func securityAttributes(sd *windows.SECURITY_DESCRIPTOR) *windows.SecurityAttributes {
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	return sa
+}
+
+// createRandomFile creates path (it must not exist) with sd applied at
+// creation and 32 random bytes as contents.
+func createRandomFile(path string, sd *windows.SECURITY_DESCRIPTOR) error {
+	b := make([]byte, 32)
+	defer clear(b)
+	if _, err := rand.Read(b); err != nil {
+		return err
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	hd, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, securityAttributes(sd), windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err
+	}
+	var n uint32
+	werr := windows.WriteFile(hd, b, &n, nil)
+	if cerr := windows.CloseHandle(hd); werr == nil {
+		werr = cerr
+	}
+	if werr == nil && n != uint32(len(b)) {
+		werr = errors.New("short write")
+	}
+	return werr
+}
+
+func (h *winHost) EnsurePath(op PathOp, sddl string) error {
+	path := op.Spec.Path
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("SDDL %q: %w", sddl, err)
+	}
+	hd, err := openNoFollow(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES)
+	if notExist(err) {
+		// Create with the descriptor in the same call: there is no moment
+		// at which the path exists with an inherited ACL.
+		switch op.Spec.Init {
+		case InitNone:
+			return nil
+		case InitDir:
+			p, err := windows.UTF16PtrFromString(path)
+			if err != nil {
+				return err
+			}
+			return windows.CreateDirectory(p, securityAttributes(sd))
+		case InitRandom32:
+			return createRandomFile(path, sd)
+		}
+		return fmt.Errorf("unknown init %q", op.Spec.Init)
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(hd)
+	info, err := infoOf(hd)
+	if err != nil {
+		return err
+	}
+	// Re-check on the handle: what plan saw may have been swapped since.
+	if err := checkExisting(path, info, op.ForceAdopt); err != nil {
+		return err
+	}
+	if op.Regenerate && !info.Dir {
+		tmp := fmt.Sprintf("%s.new-%d", path, time.Now().UnixNano())
+		if err := createRandomFile(tmp, sd); err != nil {
+			return err
+		}
+		if err := windows.MoveFileEx(windows.StringToUTF16Ptr(tmp), windows.StringToUTF16Ptr(path), windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("replace %s: %w", path, err)
+		}
+		return nil // the new file carries sd from its creation
 	}
 	owner, _, err := sd.Owner()
 	if err != nil {
@@ -178,16 +251,30 @@ func (h *winHost) EnsurePath(p PathSpec, sddl string) error {
 	if err != nil {
 		return err
 	}
-	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
+	info2 := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
 	if owner != nil {
-		info |= windows.OWNER_SECURITY_INFORMATION
+		info2 |= windows.OWNER_SECURITY_INFORMATION
 	}
 	if ctl&windows.SE_DACL_PROTECTED != 0 {
-		info |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+		info2 |= windows.PROTECTED_DACL_SECURITY_INFORMATION
 	} else {
-		info |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
+		info2 |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
 	}
-	return windows.SetNamedSecurityInfo(p.Path, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil)
+	return windows.SetSecurityInfo(hd, windows.SE_FILE_OBJECT, info2, owner, nil, dacl, nil)
+}
+
+func (h *winHost) MoveAside(path, suffix string) error {
+	for _, p := range []string{path, path + "-journal", path + "-wal", path + "-shm"} {
+		if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := windows.MoveFileEx(windows.StringToUTF16Ptr(p), windows.StringToUTF16Ptr(p+suffix), 0); err != nil {
+			return fmt.Errorf("move %s aside: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func startTypeOf(c mgr.Config) StartType {

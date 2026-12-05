@@ -3,6 +3,7 @@ package plan
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"os"
@@ -76,6 +77,14 @@ func newEnv(t *testing.T) *env {
 	f.SetKDSKeys(ad.KDSKey{Created: time.Now().Add(-30 * 24 * time.Hour), UseStart: time.Now().Add(-30 * 24 * time.Hour)})
 	e.ad = f
 	return e
+}
+
+// trustRegistry makes the registry count: state\sync exists and apply
+// created it (as after a first apply).
+func (e *env) trustRegistry() {
+	dir := syncDir(e.host.Root())
+	e.host.Paths[dir] = FakePath{Dir: true}
+	e.reg.Register(KindPath, dir, ad.GUID{}, false)
 }
 
 func (e *env) load(t *testing.T) {
@@ -249,12 +258,17 @@ func TestApplyFromScratchThenPlanIsEmpty(t *testing.T) {
 	if !strings.Contains(svc.SDDL, "(A;;LCRP;;;"+syn.SID+")") || strings.Contains(svc.SDDL, "{") {
 		t.Fatalf("audit service SDDL %q", svc.SDDL)
 	}
-	auditDB := e.host.Paths[`C:\ProgramData\adhibp\state\audit.db-wal`]
-	if auditDB.Init != InitEmpty || !strings.Contains(auditDB.SDDL, "(A;;0x12019f;;;"+aud.SID+")") || !strings.Contains(auditDB.SDDL, "(A;;FR;;;"+syn.SID+")") ||
-		!strings.Contains(auditDB.SDDL, "(D;;SD;;;WD)") {
-		t.Fatalf("audit.db-wal ACL %q", auditDB.SDDL)
+	syncDirACL := e.host.Paths[`C:\ProgramData\adhibp\state\sync`].SDDL
+	auditDirACL := e.host.Paths[`C:\ProgramData\adhibp\state\audit`].SDDL
+	if !strings.Contains(syncDirACL, "(A;OICI;0x1301bf;;;"+syn.SID+")") || !strings.Contains(syncDirACL, "(A;OICI;0x1200a9;;;"+aud.SID+")") ||
+		strings.Contains(syncDirACL, "0x1301bf;;;"+aud.SID) {
+		t.Fatalf("state\\sync ACL %q", syncDirACL)
 	}
-	if k := e.host.Paths[`C:\ProgramData\adhibp\state\names.key`]; k.Init != InitRandom32 || strings.Contains(k.SDDL, ";BA)") {
+	if !strings.Contains(auditDirACL, "(A;OICI;0x1301bf;;;"+aud.SID+")") || !strings.Contains(auditDirACL, "(A;OICI;0x1200a9;;;"+syn.SID+")") ||
+		strings.Contains(auditDirACL, "0x1301bf;;;"+syn.SID) || strings.Contains(auditDirACL, "FA;;;"+syn.SID) {
+		t.Fatalf("state\\audit ACL %q: sync must only read", auditDirACL)
+	}
+	if k := e.host.Paths[`C:\ProgramData\adhibp\state\names.key`]; k.Generation != 1 || strings.Contains(k.SDDL, ";BA)") {
 		t.Fatalf("names.key %+v", k)
 	}
 	if !e.host.Rights[syn.SID] || !e.host.Rights[aud.SID] || !e.host.Sources[EventSourceName] {
@@ -286,6 +300,7 @@ func TestPlanAdoptsExisting(t *testing.T) {
 	}{{KindGroup, "PSO-Baseline", bg}, {KindGroup, "PSO-Rotate", rg}, {KindPSO, "PSO-Baseline", bp}, {KindPSO, "PSO-Rotate", rp}} {
 		e.reg.Register(r.kind, r.name, r.g, true)
 	}
+	e.trustRegistry()
 	p := e.build(t)
 	var psoChanges []Change
 	for _, c := range p.Changes {
@@ -371,16 +386,19 @@ func TestPlanWarnsUnreachablePwdLastSet(t *testing.T) {
 	e.ad.SetProtected(locked)
 	e.ad.AddUser(ad.User{GUID: userGUID(4), SAM: "carol", DN: "CN=carol," + locked, Enabled: true})
 	e.ad.AddUser(ad.User{GUID: userGUID(5), SAM: "dave", DN: "CN=dave," + staffOU, Enabled: true, AdminCount: true})
-	// A scope-group member outside every include OU anchors at its parent.
+	// A scope-group member outside every include OU gets no ACE: it is listed.
 	g := e.ad.AddGroupNamed("PSO-Baseline", usersCN)
 	e.reg.Register(KindGroup, "PSO-Baseline", g, true)
 	e.ad.AddUser(ad.User{GUID: userGUID(6), SAM: "erin", DN: "CN=erin,OU=Contractors," + domainDN, Enabled: true})
 	e.ad.AddMember("CN=PSO-Baseline,"+usersCN, userGUID(6))
 	p := e.build(t)
-	var w string
+	var w, out string
 	for _, x := range p.Warnings {
 		if strings.Contains(x, "pwdLastSet ACE cannot reach") {
 			w = x
+		}
+		if strings.Contains(x, "outside every include OU") {
+			out = x
 		}
 	}
 	if !strings.Contains(w, "carol (inheritance blocked at "+strings.ToLower(locked)+")") || !strings.Contains(w, "dave (adminCount=1") ||
@@ -390,8 +408,25 @@ func TestPlanWarnsUnreachablePwdLastSet(t *testing.T) {
 	if strings.Contains(w, "svc-app") || strings.Contains(w, "alice") {
 		t.Fatalf("reachable or excluded users listed: %q", w)
 	}
-	if find(p, "ace", "grant", "OU=Contractors,"+domainDN) == nil {
-		t.Fatal("no pwdLastSet ACE on the parent OU of an out-of-include scope member")
+	if !strings.Contains(out, "1 scope member(s)") || !strings.Contains(out, "erin (CN=erin,OU=Contractors,") {
+		t.Fatalf("outside warning %q", out)
+	}
+	for _, c := range p.Changes {
+		if c.Kind == "ace" && c.Op.ACE.InheritUsers && c.Target != staffOU {
+			t.Fatalf("pwdLastSet ACE outside the include OUs: %+v", c)
+		}
+	}
+}
+
+func TestPlanRefusesPwdLastSetOnDefaultContainers(t *testing.T) {
+	for _, ou := range []string{domainDN, usersCN, "CN=Computers," + domainDN, "OU=Domain Controllers," + domainDN} {
+		e := newEnv(t)
+		e.ad.AddOU(ou)
+		e.cfg.Domains[0].Shadow[0].Include = []config.OURef{{OU: ou}}
+		_, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host)
+		if err == nil || !strings.Contains(err.Error(), "default container") {
+			t.Errorf("%s: err = %v", ou, err)
+		}
 	}
 }
 
@@ -414,7 +449,8 @@ func TestApplyRefusesStalePlan(t *testing.T) {
 		p := e.build(t)
 		ctx := context.Background()
 		sd, _ := e.ad.ReadSD(ctx, domainDN)
-		e.ad.WriteDACL(ctx, domainDN, sd.WithAddedACE(ad.ACE{Type: ad.AceAccessAllowed, Mask: 1, SID: "S-1-5-11"}))
+		nsd, _ := sd.WithAddedACE(ad.ACE{Type: ad.AceAccessAllowed, Mask: 1, SID: "S-1-5-11"})
+		e.ad.WriteDACL(ctx, domainDN, nsd)
 		e.ad.AdminCalls = nil
 		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
 			t.Fatalf("err = %v", err)
@@ -427,6 +463,7 @@ func TestApplyRefusesStalePlan(t *testing.T) {
 		e := newEnv(t)
 		g := e.ad.AddGroupNamed("PSO-Rotate", usersCN)
 		e.reg.Register(KindGroup, "PSO-Rotate", g, true)
+		e.trustRegistry()
 		p := e.build(t)
 		e.ad.Touch(g)
 		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
@@ -459,6 +496,35 @@ func TestApplyRefusesStalePlan(t *testing.T) {
 		}
 		if len(e.ad.AdminCalls) != 0 {
 			t.Fatal("changes made")
+		}
+	})
+	t.Run("other DC", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		if p.DC != "dc1.corp.contoso.com" {
+			t.Fatalf("plan DC %q", p.DC)
+		}
+		e.ad.ServerName = "dc2.corp.contoso.com"
+		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("new warning", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		e.host.Others = []string{"SomeAgent"}
+		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) || !strings.Contains(err.Error(), "new warning") {
+			t.Fatalf("err = %v", err)
+		}
+		if len(e.ad.AdminCalls) != 0 || len(e.host.Calls) != 0 {
+			t.Fatal("changes made")
+		}
+	})
+	t.Run("force-adopt mismatch", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		if err := ApplyWith(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host, Options{ForceAdopt: true}); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("fresh plan file applies", func(t *testing.T) {
@@ -499,7 +565,7 @@ func TestPlanWarnsYoungKDSKeyAndGPORight(t *testing.T) {
 	e.host.Others = []string{"SomeAgent"}
 	p := e.build(t)
 	all := strings.Join(p.Warnings, "\n")
-	for _, want := range []string{"KDS root key is only 2h0m0s old", "a GPO defines Log on as a service", "also runs other services: SomeAgent"} {
+	for _, want := range []string{"less than 10 hours ago", "a GPO defines Log on as a service", "also runs other services: SomeAgent"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("warnings lack %q:\n%s", want, all)
 		}
@@ -522,7 +588,7 @@ func TestEmitPS1Idempotent(t *testing.T) {
 		"New-ADObject ":         "if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {",
 		"New-EventLog ":         "if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {",
 		"Add-KdsRootKey ":       "if (-not (Get-KdsRootKey)) {",
-		"New-Item ":             "if (-not (Test-Path -LiteralPath $Path)) {",
+		"CreateDirectory(":      "if (-not (Test-Path -LiteralPath $Path)) {",
 	}
 	for create, guard := range guards {
 		n := 0
@@ -546,17 +612,64 @@ func TestEmitPS1Idempotent(t *testing.T) {
 	if c := strings.Count(s, "if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n'))"); c != 2 {
 		t.Errorf("want 2 Get-ADGroup guards (baseline, rotate), got %d", c)
 	}
+	b64 := func(v string) string { return "(D '" + base64.StdEncoding.EncodeToString([]byte(v)) + "')" }
 	for _, want := range []string{
-		"Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @('PWAUDIT01$', 'gmsa-hibp-aud$')",
-		"Add-AdhibpAce -Path 'DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-aud$' -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'",
+		"Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @(" + b64("PWAUDIT01$") + ", " + b64("gmsa-hibp-aud$") + ")",
+		"Add-AdhibpAce -Path " + b64(domainDN) + " -Sam " + b64("gmsa-hibp-aud$") + " -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'",
 		"'msDS-MaximumPasswordAge' = [long]-12096000000000",
-		"[AdhibpLsa]::Grant((Get-AdhibpSid 'gmsa-hibp-sync$'), 'SeServiceLogonRight')",
-		"-Sddl 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)",
-		"$e.InheritanceType -eq $rule.InheritanceType", // ACE helper checks before adding
+		"[AdhibpLsa]::Grant((Get-AdhibpSid " + b64("gmsa-hibp-sync$") + "), 'SeServiceLogonRight')",
+		"-Sddl " + b64(auditServiceSDDL),
+		"$e.InheritanceType -eq $rule.InheritanceType",                                 // ACE helper checks before adding
+		"if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw", // existing paths: reparse refused
+		"($TrustedOwners -notcontains $owner) -and -not $ForceAdopt",                   // and owner checked
+		"[System.IO.FileMode]::CreateNew",                                              // files created with their ACL
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script lacks %q", want)
 		}
+	}
+	// No directory-derived value appears unencoded outside comments.
+	for _, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+			continue
+		}
+		if strings.Contains(l, "DC=corp") || strings.Contains(l, "gmsa-hibp") {
+			t.Errorf("raw directory value in script line %q", l)
+		}
+	}
+}
+
+// TestEmitPS1HostileValues: quotes (including U+2019), $() and newlines in
+// names or DNs can never change the script.
+func TestEmitPS1HostileValues(t *testing.T) {
+	evil := "Evil\u2019 $(Remove-Item C:\\ -Recurse)'; x"
+	p := &Plan{Format: planFormat, CfgHash: "ab", SyncGMSA: "s$", AuditGMSA: "a$", Changes: []Change{
+		{Kind: "group", Action: "create", Target: "Evil", Op: &Op{Type: opGroupCreate, Name: evil, ParentDN: "OU=" + evil + "," + domainDN}},
+	}}
+	var b bytes.Buffer
+	if err := EmitPS1(p, &b); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), "Remove-Item") || strings.Contains(b.String(), "\u2019") {
+		t.Fatalf("hostile value emitted raw:\n%s", b.String())
+	}
+	for _, bad := range []string{"line\nbreak", "cr\rhere", "nul\x00", "nel\u0085", "ls\u2028"} {
+		for _, place := range []string{"name", "target"} {
+			q := *p
+			c := Change{Kind: "group", Action: "create", Target: "ok", Op: &Op{Type: opGroupCreate, Name: "ok", ParentDN: domainDN}}
+			if place == "name" {
+				c.Op.ParentDN = "OU=" + bad + "," + domainDN
+			} else {
+				c.Target = bad
+			}
+			q.Changes = []Change{c}
+			if err := EmitPS1(&q, &bytes.Buffer{}); err == nil {
+				t.Errorf("%s %q accepted", place, bad)
+			}
+		}
+	}
+	if got := psq("a'b\u2018c\u2019d\u201ae\u201bf"); got != "'a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf'" {
+		t.Fatalf("psq = %q", got)
 	}
 }
 

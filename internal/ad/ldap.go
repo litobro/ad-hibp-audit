@@ -32,6 +32,7 @@ type ldapDir struct {
 	conn     *ldap.Conn
 	baseDN   string // defaultNamingContext
 	configNC string // configurationNamingContext
+	server   string // DC host name as dialled
 	closeFn  func()
 }
 
@@ -84,7 +85,7 @@ func open(ctx context.Context, server, realm string) (*ldapDir, error) {
 		conn.Close()
 		return nil, fmt.Errorf("ad: kerberos bind to %s: %w", host, err)
 	}
-	dir := &ldapDir{conn: conn, closeFn: closeFn}
+	dir := &ldapDir{conn: conn, closeFn: closeFn, server: host}
 	root, err := dir.rootDSE()
 	if err != nil {
 		dir.Close()

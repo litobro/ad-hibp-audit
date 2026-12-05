@@ -33,6 +33,20 @@ func sdFlagsControl(flags byte) ldap.Control {
 
 func (d *ldapDir) DomainDN() string { return d.baseDN }
 
+func (d *ldapDir) Server() string { return d.server }
+
+func (d *ldapDir) ReadGroup(ctx context.Context, dn string) (GroupInfo, error) {
+	e, err := d.one(ctx, dn, ldap.ScopeBaseObject, "(objectClass=group)", []string{"objectSid", "adminCount"})
+	if err != nil {
+		return GroupInfo{}, err
+	}
+	sid, err := sidOf(e)
+	if err != nil {
+		return GroupInfo{}, err
+	}
+	return GroupInfo{SID: sid, AdminCount: e.GetAttributeValue("adminCount") == "1"}, nil
+}
+
 func sidOf(e *ldap.Entry) (string, error) {
 	b := e.GetRawAttributeValue("objectSid")
 	if len(b) == 0 {
@@ -93,12 +107,12 @@ func (d *ldapDir) FindGMSA(ctx context.Context, sam string) (GMSAInfo, error) {
 	if err != nil {
 		return GMSAInfo{}, err
 	}
-	r, err := GMSARetrievers(e.GetRawAttributeValue("msDS-GroupMSAMembership"))
+	r, exact, err := GMSARetrievers(e.GetRawAttributeValue("msDS-GroupMSAMembership"))
 	if err != nil {
 		return GMSAInfo{}, fmt.Errorf("ad: %s msDS-GroupMSAMembership: %w", e.DN, err)
 	}
 	return GMSAInfo{GUID: g, DN: e.DN, SAM: e.GetAttributeValue("sAMAccountName"), SID: sid,
-		DNSHostName: e.GetAttributeValue("dNSHostName"), Retrievers: r}, nil
+		DNSHostName: e.GetAttributeValue("dNSHostName"), Retrievers: r, RetrieversExact: exact}, nil
 }
 
 func (d *ldapDir) add(ctx context.Context, req *ldap.AddRequest) (GUID, error) {

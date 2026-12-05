@@ -1,6 +1,8 @@
 // Package state implements the two SQLite databases under state\: state.db
 // (written by the sync service) and audit.db (everything that decides
-// enforcement). Both use the pure-Go modernc.org/sqlite driver in WAL mode.
+// enforcement). Both use the pure-Go modernc.org/sqlite driver in rollback
+// journal mode (journal_mode=DELETE): each database lives in its writer's own
+// folder, and readers open it read-only without needing a -shm file.
 // Timestamps are stored as UTC Unix nanoseconds. File ACLs are applied by
 // "apply", not here.
 package state
@@ -42,7 +44,8 @@ func dsn(path string, readOnly bool) string {
 	return "file:" + esc + "?" + q
 }
 
-// open opens path and, unless readOnly, enables WAL and applies migrations.
+// open opens path and, unless readOnly, selects the rollback journal and
+// applies migrations.
 func open(path string, readOnly bool, migrations []string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dsn(path, readOnly))
 	if err != nil {
@@ -59,7 +62,7 @@ func open(path string, readOnly bool, migrations []string) (*sql.DB, error) {
 		}
 		return db, nil
 	}
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+	if _, err := db.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
 		return fail(err)
 	}
 	if err := migrate(db, migrations); err != nil {

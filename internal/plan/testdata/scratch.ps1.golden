@@ -9,9 +9,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 # Config sha256 043a5a605c730a2e34a898dd4a13d066cbd07d6be3c34aa246bff8368103863c
 
-$SyncGmsa = 'gmsa-hibp-sync$'
-$AuditGmsa = 'gmsa-hibp-aud$'
-$EmptyDb = 'U1FMaXRlIGZvcm1hdCAzABAAAgIAQCAgAAAAAQAAAAEAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAC56cA0AAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=='
+$SyncGmsa = (D 'Z21zYS1oaWJwLXN5bmMk')
+$AuditGmsa = (D 'Z21zYS1oaWJwLWF1ZCQ=')
+
+# Every value taken from the config or the directory is passed base64
+# encoded, so no quote, newline or $() in a name can change the script.
+function D([string]$B64) { [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($B64)) }
 
 function Get-AdhibpSid([string]$Sam) {
     $o = Get-ADObject -Filter 'sAMAccountName -eq $Sam' -Properties objectSid
@@ -57,21 +60,53 @@ function Set-AdhibpPso([string]$DN, [string]$Name, [string]$Container, [hashtabl
     }
 }
 
-function Set-AdhibpPath([string]$Path, [string]$Init, [string]$Sddl) {
-    if (-not (Test-Path -LiteralPath $Path)) {
-        switch ($Init) {
-            'none'     { return }
-            'dir'      { New-Item -ItemType Directory -Path $Path | Out-Null }
-            'random32' { $b = New-Object byte[] 32; [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [System.IO.File]::WriteAllBytes($Path, $b) }
-            'empty-db' { [System.IO.File]::WriteAllBytes($Path, [Convert]::FromBase64String($EmptyDb)) }
-            default    { [System.IO.File]::WriteAllBytes($Path, [byte[]]@()) }
-        }
-    }
-    $item = Get-Item -LiteralPath $Path -Force
-    if ($item.PSIsContainer) { $acl = New-Object System.Security.AccessControl.DirectorySecurity }
+$TrustedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$Aside = '.preexisting-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+
+function New-AdhibpSecurity([bool]$Directory, [string]$Sddl) {
+    if ($Directory) { $acl = New-Object System.Security.AccessControl.DirectorySecurity }
     else { $acl = New-Object System.Security.AccessControl.FileSecurity }
     $acl.SetSecurityDescriptorSddlForm((Resolve-AdhibpSddl $Sddl))
-    $item.SetAccessControl($acl)
+    $acl
+}
+
+# Creates a new file holding 32 random bytes, with its ACL set at creation.
+function Write-AdhibpRandomFile([string]$Path, [string]$Sddl) {
+    $b = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::CreateNew, [System.Security.AccessControl.FileSystemRights]::Write,
+        [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, (New-AdhibpSecurity $false $Sddl))
+    try { $fs.Write($b, 0, 32) } finally { $fs.Dispose(); [Array]::Clear($b, 0, 32) }
+}
+
+# A missing path is created with its ACL in one step. An existing one must
+# not be a reparse point and must be owned by SYSTEM, Administrators or
+# TrustedInstaller unless the plan was made with force-adopt.
+function Set-AdhibpPath([string]$Path, [string]$Init, [string]$Sddl, [bool]$Regenerate, [bool]$ForceAdopt) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        switch ($Init) {
+            'dir'      { [void][System.IO.Directory]::CreateDirectory($Path, (New-AdhibpSecurity $true $Sddl)) }
+            'random32' { Write-AdhibpRandomFile $Path $Sddl }
+        }
+        return
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "$Path is a reparse point (symlink or junction); remove it" }
+    $owner = $item.GetAccessControl('Owner').GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if (($TrustedOwners -notcontains $owner) -and -not $ForceAdopt) { throw "$Path is owned by $owner; check it, then plan with force-adopt" }
+    if ($Regenerate) {
+        $tmp = $Path + '.new-' + [guid]::NewGuid().ToString('N')
+        Write-AdhibpRandomFile $tmp $Sddl
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        $item = Get-Item -LiteralPath $Path -Force
+    }
+    $item.SetAccessControl((New-AdhibpSecurity $item.PSIsContainer $Sddl))
+}
+
+function Move-AdhibpAside([string]$Path) {
+    foreach ($p in @($Path, "$Path-journal", "$Path-wal", "$Path-shm")) {
+        if (Test-Path -LiteralPath $p) { Move-Item -LiteralPath $p -Destination ($p + $Aside) }
+    }
 }
 
 if (-not ('AdhibpLsa' -as [type])) {
@@ -127,38 +162,74 @@ function Set-AdhibpService([string]$Name, [string]$DisplayName, [string]$Descrip
 }
 
 # --- 1. create gmsa gmsa-hibp-sync$ [DA]
-$n = 'gmsa-hibp-sync'
-$sam = 'gmsa-hibp-sync$'
+$n = (D 'Z21zYS1oaWJwLXN5bmM=')
+$sam = (D 'Z21zYS1oaWJwLXN5bmMk')
 if (-not (Get-ADServiceAccount -Filter 'sAMAccountName -eq $sam')) {
-    New-ADServiceAccount -Name $n -Path 'CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com' -DNSHostName 'gmsa-hibp-sync.corp.contoso.com' -KerberosEncryptionType AES128,AES256 -ManagedPasswordIntervalInDays 30 -PrincipalsAllowedToRetrieveManagedPassword @('PWAUDIT01$')
+    New-ADServiceAccount -Name $n -Path (D 'Q049TWFuYWdlZCBTZXJ2aWNlIEFjY291bnRzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -DNSHostName (D 'Z21zYS1oaWJwLXN5bmMuY29ycC5jb250b3NvLmNvbQ==') -KerberosEncryptionType AES128,AES256 -ManagedPasswordIntervalInDays 30 -PrincipalsAllowedToRetrieveManagedPassword @((D 'UFdBVURJVDAxJA=='))
 }
-Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @('PWAUDIT01$')
+Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @((D 'UFdBVURJVDAxJA=='))
 
 # --- 2. create gmsa gmsa-hibp-aud$ [DA]
-$n = 'gmsa-hibp-aud'
-$sam = 'gmsa-hibp-aud$'
+$n = (D 'Z21zYS1oaWJwLWF1ZA==')
+$sam = (D 'Z21zYS1oaWJwLWF1ZCQ=')
 if (-not (Get-ADServiceAccount -Filter 'sAMAccountName -eq $sam')) {
-    New-ADServiceAccount -Name $n -Path 'CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com' -DNSHostName 'gmsa-hibp-aud.corp.contoso.com' -KerberosEncryptionType AES128,AES256 -ManagedPasswordIntervalInDays 30 -PrincipalsAllowedToRetrieveManagedPassword @('PWAUDIT01$')
+    New-ADServiceAccount -Name $n -Path (D 'Q049TWFuYWdlZCBTZXJ2aWNlIEFjY291bnRzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -DNSHostName (D 'Z21zYS1oaWJwLWF1ZC5jb3JwLmNvbnRvc28uY29t') -KerberosEncryptionType AES128,AES256 -ManagedPasswordIntervalInDays 30 -PrincipalsAllowedToRetrieveManagedPassword @((D 'UFdBVURJVDAxJA=='))
 }
-Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @('PWAUDIT01$', 'gmsa-hibp-aud$')
+Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @((D 'UFdBVURJVDAxJA=='), (D 'Z21zYS1oaWJwLWF1ZCQ='))
 
-# --- 3. create group PSO-Baseline [DA]
-$n = 'PSO-Baseline'
+# --- 3. create path C:\ProgramData\adhibp
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJw') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTs7MHgxMjAwYTk7Ozt7c3luY30pKEE7OzB4MTIwMGE5Ozs7e2F1ZGl0fSkoQTtPSUlPO0ZSOzs7e3N5bmN9KShBO09JSU87RlI7Ozt7YXVkaXR9KQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 4. create path C:\ProgramData\adhibp\state
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRl') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTs7MHgxMjAwYTk7Ozt7c3luY30pKEE7OzB4MTIwMGE5Ozs7e2F1ZGl0fSk=') -Regenerate $false -ForceAdopt $false
+
+# --- 5. create path C:\ProgramData\adhibp\state\sync
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXHN5bmM=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTtPSUNJOzB4MTMwMWJmOzs7e3N5bmN9KShBO09JQ0k7MHgxMjAwYTk7Ozt7YXVkaXR9KQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 6. create path C:\ProgramData\adhibp\state\audit
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXGF1ZGl0') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTtPSUNJOzB4MTMwMWJmOzs7e2F1ZGl0fSkoQTtPSUNJOzB4MTIwMGE5Ozs7e3N5bmN9KQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 7. create path C:\ProgramData\adhibp\state\names.key
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXG5hbWVzLmtleQ==') -Init 'random32' -Sddl (D 'TzpCQUQ6UEFJKEE7O0ZSOzs7e3N5bmN9KShBOztGUjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false
+
+# --- 8. create path C:\ProgramData\adhibp\hashes
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGhhc2hlcw==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTtPSUNJOzB4MTMwMWJmOzs7e3N5bmN9KShBO09JQ0k7MHgxMjAwYTk7Ozt7YXVkaXR9KQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 9. create path C:\ProgramData\adhibp\reports
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHJlcG9ydHM=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7MHgxMzAxYmY7Ozt7YXVkaXR9KShBO09JQ0k7MHgxMjAwYTk7Ozt7c3luY30pKEE7T0lDSTsweDEyMDBhOTs7O0JBKQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 10. create path C:\ProgramData\adhibp\events
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGV2ZW50cw==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTs7MHgxMjAwYTk7Ozt7c3luY30pKEE7OzB4MTIwMGE5Ozs7e2F1ZGl0fSk=') -Regenerate $false -ForceAdopt $false
+
+# --- 11. create path C:\ProgramData\adhibp\events\audit
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGV2ZW50c1xhdWRpdA==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7MHgxMzAxYmY7Ozt7YXVkaXR9KShBO09JQ0k7MHgxMjAwYTk7Ozt7c3luY30pKEE7T0lDSTsweDEyMDBhOTs7O0JBKQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 12. create path C:\ProgramData\adhibp\spool
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29s') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTs7MHgxMjAwYTk7Ozt7c3luY30pKEE7OzB4MTIwMGE5Ozs7e2F1ZGl0fSk=') -Regenerate $false -ForceAdopt $false
+
+# --- 13. create path C:\ProgramData\adhibp\spool\sync
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXHN5bmM=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTsweDEzMDFiZjs7O3tzeW5jfSk=') -Regenerate $false -ForceAdopt $false
+
+# --- 14. create path C:\ProgramData\adhibp\spool\audit
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXGF1ZGl0') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTsweDEzMDFiZjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false
+
+# --- 15. create group PSO-Baseline [DA]
+$n = (D 'UFNPLUJhc2VsaW5l')
 if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {
-    New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path 'CN=Users,DC=corp,DC=contoso,DC=com'
+    New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path (D 'Q049VXNlcnMsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==')
 }
 
-# --- 4. create group PSO-Rotate [DA]
-$n = 'PSO-Rotate'
+# --- 16. create group PSO-Rotate [DA]
+$n = (D 'UFNPLVJvdGF0ZQ==')
 if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {
-    New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path 'CN=Users,DC=corp,DC=contoso,DC=com'
+    New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path (D 'Q049VXNlcnMsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==')
 }
 
-# --- 5. register ou OU=Staff,DC=corp,DC=contoso,DC=com
+# --- 17. register ou OU=Staff,DC=corp,DC=contoso,DC=com
 # Registry only (no change here): adhibp apply records ou OU=Staff,DC=corp,DC=contoso,DC=com, objectGUID 000002a0-0000-0000-0000-000000000000.
 
-# --- 6. create pso PSO-Baseline [DA]
-Set-AdhibpPso -DN 'CN=PSO-Baseline,CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com' -Name 'PSO-Baseline' -Container 'CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com' -GroupDN 'CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com' -Attrs @{
+# --- 18. create pso PSO-Baseline [DA]
+Set-AdhibpPso -DN (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRhaW5lcixDTj1TeXN0ZW0sREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Name (D 'UFNPLUJhc2VsaW5l') -Container (D 'Q049UGFzc3dvcmQgU2V0dGluZ3MgQ29udGFpbmVyLENOPVN5c3RlbSxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -GroupDN (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Attrs @{
     'msDS-LockoutDuration' = [long]-9000000000
     'msDS-LockoutObservationWindow' = [long]-9000000000
     'msDS-LockoutThreshold' = [int]10
@@ -171,8 +242,8 @@ Set-AdhibpPso -DN 'CN=PSO-Baseline,CN=Password Settings Container,CN=System,DC=c
     'msDS-PasswordSettingsPrecedence' = [int]20
 }
 
-# --- 7. create pso PSO-Rotate [DA]
-Set-AdhibpPso -DN 'CN=PSO-Rotate,CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com' -Name 'PSO-Rotate' -Container 'CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com' -GroupDN 'CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com' -Attrs @{
+# --- 19. create pso PSO-Rotate [DA]
+Set-AdhibpPso -DN (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZXIsQ049U3lzdGVtLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Name (D 'UFNPLVJvdGF0ZQ==') -Container (D 'Q049UGFzc3dvcmQgU2V0dGluZ3MgQ29udGFpbmVyLENOPVN5c3RlbSxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -GroupDN (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Attrs @{
     'msDS-LockoutDuration' = [long]-9000000000
     'msDS-LockoutObservationWindow' = [long]-9000000000
     'msDS-LockoutThreshold' = [int]10
@@ -185,90 +256,36 @@ Set-AdhibpPso -DN 'CN=PSO-Rotate,CN=Password Settings Container,CN=System,DC=cor
     'msDS-PasswordSettingsPrecedence' = [int]10
 }
 
-# --- 8. grant ace domain head [DA]
-Add-AdhibpAce -Path 'DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-aud$' -Rights 'ExtendedRight' -ObjectType '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
+# --- 20. grant ace domain head [DA]
+Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
-# --- 9. grant ace domain head [DA]
-Add-AdhibpAce -Path 'DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-aud$' -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
+# --- 21. grant ace domain head [DA]
+Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
-# --- 10. grant ace group PSO-Baseline
-Add-AdhibpAce -Path 'CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-sync$' -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
+# --- 22. grant ace group PSO-Baseline
+Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
-# --- 11. grant ace group PSO-Rotate
-Add-AdhibpAce -Path 'CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-aud$' -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
+# --- 23. grant ace group PSO-Rotate
+Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
-# --- 12. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
-Add-AdhibpAce -Path 'OU=Staff,DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-aud$' -Rights 'WriteProperty' -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
+# --- 24. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
 
-# --- 13. create eventlog Application/adhibp
+# --- 25. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {
     New-EventLog -LogName Application -Source 'adhibp'
 }
 
-# --- 14. create path C:\ProgramData\adhibp
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;{sync})(A;;0x1200a9;;;{audit})(A;OIIO;FR;;;{sync})(A;OIIO;FR;;;{audit})'
+# --- 26. grant logon-right gmsa-hibp-sync$
+[AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLXN5bmMk')), 'SeServiceLogonRight')
 
-# --- 15. create path C:\ProgramData\adhibp\state
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state' -Init 'dir' -Sddl 'O:BAD:PAI(A;;0x1f01bf;;;SY)(A;;0x1f01bf;;;BA)(A;;0x1200ab;;;{sync})(A;;0x1200a9;;;{audit})(A;OIIO;FA;;;CO)'
+# --- 27. grant logon-right gmsa-hibp-aud$
+[AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLWF1ZCQ=')), 'SeServiceLogonRight')
 
-# --- 16. create path C:\ProgramData\adhibp\state\state.db
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\state.db' -Init 'empty-db' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{sync})(A;;FR;;;{audit})'
+# --- 28. create service adhibp-sync
+Set-AdhibpService -Name 'adhibp-sync' -DisplayName (D 'YWRoaWJwIHN5bmM=') -Description (D 'YWRoaWJwOiBzaGFkb3cgZ3JvdXAgc3luYywgaGFzaCBzdG9yZSB1cGRhdGVzLCBvdXRwdXRzIGFuZCBzdGF0dXM=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2Ugc3luYyAtLXN0YXR1cy1ncm91cCBTLTEtNS0yMS0xMDAwLTIwMDAtMzAwMC0xMTAy') -Account (D 'Q09SUFxnbXNhLWhpYnAtc3luYyQ=') -Start 'auto-delayed' -Sddl (D '') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
-# --- 17. create path C:\ProgramData\adhibp\state\state.db-wal
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\state.db-wal' -Init 'empty' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{sync})(A;;FR;;;{audit})'
-
-# --- 18. create path C:\ProgramData\adhibp\state\state.db-shm
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\state.db-shm' -Init 'empty' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{sync})(A;;0x12019f;;;{audit})'
-
-# --- 19. create path C:\ProgramData\adhibp\state\state.db-journal
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\state.db-journal' -Init 'empty' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sync})(A;;FR;;;{audit})'
-
-# --- 20. create path C:\ProgramData\adhibp\state\audit.db
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\audit.db' -Init 'empty-db' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{audit})(A;;FR;;;{sync})'
-
-# --- 21. create path C:\ProgramData\adhibp\state\audit.db-wal
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\audit.db-wal' -Init 'empty' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{audit})(A;;FR;;;{sync})'
-
-# --- 22. create path C:\ProgramData\adhibp\state\audit.db-shm
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\audit.db-shm' -Init 'empty' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x12019f;;;{audit})(A;;0x12019f;;;{sync})'
-
-# --- 23. create path C:\ProgramData\adhibp\state\audit.db-journal
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\audit.db-journal' -Init 'empty' -Sddl 'O:BAD:PAI(D;;SD;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{audit})(A;;FR;;;{sync})'
-
-# --- 24. create path C:\ProgramData\adhibp\state\names.key
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\state\names.key' -Init 'random32' -Sddl 'O:BAD:PAI(A;;FR;;;{sync})(A;;FR;;;{audit})'
-
-# --- 25. create path C:\ProgramData\adhibp\hashes
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\hashes' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{sync})(A;OICI;0x1200a9;;;{audit})'
-
-# --- 26. create path C:\ProgramData\adhibp\reports
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\reports' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{audit})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)'
-
-# --- 27. create path C:\ProgramData\adhibp\events
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\events' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;{sync})(A;;0x1200a9;;;{audit})'
-
-# --- 28. create path C:\ProgramData\adhibp\events\audit
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\events\audit' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{audit})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)'
-
-# --- 29. create path C:\ProgramData\adhibp\spool
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\spool' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;{sync})(A;;0x1200a9;;;{audit})'
-
-# --- 30. create path C:\ProgramData\adhibp\spool\sync
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\spool\sync' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;0x1301bf;;;{sync})'
-
-# --- 31. create path C:\ProgramData\adhibp\spool\audit
-Set-AdhibpPath -Path 'C:\ProgramData\adhibp\spool\audit' -Init 'dir' -Sddl 'O:BAD:PAI(A;OICI;0x1301bf;;;{audit})'
-
-# --- 32. grant logon-right gmsa-hibp-sync$
-[AdhibpLsa]::Grant((Get-AdhibpSid 'gmsa-hibp-sync$'), 'SeServiceLogonRight')
-
-# --- 33. grant logon-right gmsa-hibp-aud$
-[AdhibpLsa]::Grant((Get-AdhibpSid 'gmsa-hibp-aud$'), 'SeServiceLogonRight')
-
-# --- 34. create service adhibp-sync
-Set-AdhibpService -Name 'adhibp-sync' -DisplayName 'adhibp sync' -Description 'adhibp: shadow group sync, hash store updates, outputs and status' -Command '"C:\Program Files\adhibp\adhibp.exe" service sync --status-group S-1-5-21-1000-2000-3000-1102' -Account 'CORP\gmsa-hibp-sync$' -Start 'auto-delayed' -Sddl '' -RestartMs @(60000, 300000, 900000) -ResetSec 86400
-
-# --- 35. create service adhibp-audit
-Set-AdhibpService -Name 'adhibp-audit' -DisplayName 'adhibp audit' -Description 'adhibp: breached-password audit (started by adhibp-sync)' -Command '"C:\Program Files\adhibp\adhibp.exe" service audit' -Account 'CORP\gmsa-hibp-aud$' -Start 'demand' -Sddl 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;{sync})' -RestartMs @(60000, 300000, 900000) -ResetSec 86400
+# --- 29. create service adhibp-audit
+Set-AdhibpService -Name 'adhibp-audit' -DisplayName (D 'YWRoaWJwIGF1ZGl0') -Description (D 'YWRoaWJwOiBicmVhY2hlZC1wYXNzd29yZCBhdWRpdCAoc3RhcnRlZCBieSBhZGhpYnAtc3luYyk=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2UgYXVkaXQ=') -Account (D 'Q09SUFxnbXNhLWhpYnAtYXVkJA==') -Start 'demand' -Sddl (D 'RDooQTs7Q0NMQ1NXUlBXUERUTE9DUlJDOzs7U1kpKEE7O0NDRENMQ1NXUlBXUERUTE9DUlNEUkNXRFdPOzs7QkEpKEE7O0NDTENTV0xPUkM7OztJVSkoQTs7Q0NMQ1NXTE9SQzs7O1NVKShBOztMQ1JQOzs7e3N5bmN9KQ==') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
 Write-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'

@@ -22,18 +22,25 @@ const DefaultRoot = `C:\ProgramData\adhibp`
 // Paths locates the files under the state directory.
 type Paths struct{ Root string }
 
-func (p Paths) Config() string  { return filepath.Join(p.Root, "adhibp.yaml") }
-func (p Paths) StateDB() string { return filepath.Join(p.Root, "state", "state.db") }
-func (p Paths) AuditDB() string { return filepath.Join(p.Root, "state", "audit.db") }
-func (p Paths) Secret() string  { return filepath.Join(p.Root, "state", "smtp.secret") }
-func (p Paths) Reports() string { return filepath.Join(p.Root, "reports") }
+func (p Paths) Config() string { return filepath.Join(p.Root, "adhibp.yaml") }
+
+// SyncDir holds everything only the sync service writes; the audit
+// service and Administrators read it. AuditDir is the reverse. Neither
+// identity can create or delete files in the other's folder (design 5.2,
+// apply sets the ACLs).
+func (p Paths) SyncDir() string  { return filepath.Join(p.Root, "state", "sync") }
+func (p Paths) AuditDir() string { return filepath.Join(p.Root, "state", "audit") }
+func (p Paths) StateDB() string  { return filepath.Join(p.SyncDir(), "state.db") }
+func (p Paths) AuditDB() string  { return filepath.Join(p.AuditDir(), "audit.db") }
+func (p Paths) Secret() string   { return filepath.Join(p.SyncDir(), "smtp.secret") }
+func (p Paths) Reports() string  { return filepath.Join(p.Root, "reports") }
 
 // AuditEvents holds the audit service's event JSON lines, which the sync
 // service reads to relay alerts by email.
 func (p Paths) AuditEvents() string { return filepath.Join(p.Root, "events", "audit") }
 
 // RelayCursor is the sync service's position in AuditEvents.
-func (p Paths) RelayCursor() string { return filepath.Join(p.Root, "state", "relay.cursor") }
+func (p Paths) RelayCursor() string { return filepath.Join(p.SyncDir(), "relay.cursor") }
 
 // Spool is the syslog spool of one service. Each service gets its own
 // directory so the two processes never share a spool file.

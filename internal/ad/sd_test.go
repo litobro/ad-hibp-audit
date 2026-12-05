@@ -3,6 +3,7 @@ package ad
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -98,7 +99,10 @@ func TestWithAddedACECanonical(t *testing.T) {
 	if sd.HasACE(want) {
 		t.Fatal("HasACE true before add")
 	}
-	out := sd.WithAddedACE(want)
+	out, err := sd.WithAddedACE(want)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if out.Owner != "" || out.Group != "" || out.SACL != nil {
 		t.Fatal("write-back descriptor must carry the DACL only")
 	}
@@ -199,5 +203,25 @@ func TestSIDAndGUIDStrings(t *testing.T) {
 	if !strings.Contains((ACE{Type: AceAccessAllowedObject, Mask: RightDSControlAccess, ObjectFlags: AceObjectTypePresent, ObjectType: g, SID: "S-1-5-18"}).SDDL(),
 		"(OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;S-1-5-18)") {
 		t.Fatal("SDDL render")
+	}
+}
+
+func TestWithAddedACERefusesNullDACL(t *testing.T) {
+	if _, err := (&SecurityDescriptor{}).WithAddedACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-18"}); !errors.Is(err, ErrNilDACL) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestWithAddedACECallbackDenyCountsAsDeny(t *testing.T) {
+	for _, typ := range []byte{0x0A, 0x0C, 0x10} {
+		cb := ACE{Type: typ, Raw: []byte{typ, 0, 8, 0, 1, 0, 0, 0}}
+		sd := &SecurityDescriptor{DACL: &ACL{ACEs: []ACE{cb, {Type: AceAccessAllowed, Mask: 2, SID: "S-1-5-18"}}}}
+		out, err := sd.WithAddedACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-11"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.DACL.ACEs[0].Type != typ || out.DACL.ACEs[1].SID != "S-1-5-11" {
+			t.Errorf("type %#x: new ACE not placed after the callback deny: %+v", typ, out.DACL.ACEs)
+		}
 	}
 }

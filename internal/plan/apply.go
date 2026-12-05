@@ -10,42 +10,60 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 )
 
-// Apply carries out a plan. It refuses with ErrStalePlan when the config
-// hash differs, when the directory fingerprint differs, or when planning
-// again from cfg against the live directory and host does not give exactly
-// the same changes. The changes it runs come from that fresh plan, never
-// from the file, so an edited plan file can only make apply refuse.
+// Apply carries out a plan made without options. See ApplyWith.
+func Apply(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host) error {
+	return ApplyWith(ctx, p, cfg, cfgHash, d, reg, host, Options{})
+}
+
+// ApplyWith carries out a plan. It refuses with ErrStalePlan when:
+//   - the config hash differs;
+//   - d is bound to another DC than the plan's, or opts differ from the plan's;
+//   - planning again from cfg against the live directory and host gives a
+//     different fingerprint, different changes (operations included) or a
+//     warning the plan did not show.
+//
+// The changes it runs come from that fresh plan, never from the file, so an
+// edited plan file can only make apply refuse.
 //
 // Changes run in order and stop at the first failure. Every object is
-// registered right after it is created or adopted, so planning again after a
+// registered right after it is created or adopted (held in memory by
+// StateRegistry until state\sync exists), so planning again after a
 // failure lists only what is left.
-func Apply(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host) error {
+func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host, opts Options) error {
 	if p == nil || p.Format != planFormat {
 		return errors.New("plan: unsupported plan format")
 	}
 	if p.CfgHash != cfgHash {
 		return fmt.Errorf("%w (config hash %.12s…, plan made from %.12s…)", ErrStalePlan, cfgHash, p.CfgHash)
 	}
-	fp, err := Fingerprint(ctx, d, reg)
+	if !strings.EqualFold(d.Server(), p.DC) {
+		return fmt.Errorf("%w (plan was made against %s, apply is bound to %s)", ErrStalePlan, p.DC, d.Server())
+	}
+	if p.ForceAdopt != opts.ForceAdopt {
+		return fmt.Errorf("%w (the plan was made with force-adopt=%t, apply was given %t)", ErrStalePlan, p.ForceAdopt, opts.ForceAdopt)
+	}
+	fresh, m, err := build(ctx, cfg, cfgHash, d, reg, host, opts)
 	if err != nil {
 		return err
 	}
-	if fp != p.ADFingerprint {
+	if fresh.ADFingerprint != p.ADFingerprint {
 		return fmt.Errorf("%w (directory fingerprint changed)", ErrStalePlan)
-	}
-	fresh, m, err := build(ctx, cfg, cfgHash, d, reg, host)
-	if err != nil {
-		return err
 	}
 	if i, ok := sameChanges(p.Changes, fresh.Changes); !ok {
 		return fmt.Errorf("%w (change %d differs)", ErrStalePlan, i+1)
 	}
-	x := &executor{ctx: ctx, d: d, reg: reg, host: host, syncSAM: m.Identities[0].SAM, auditSAM: m.Identities[1].SAM}
+	for _, w := range fresh.Warnings {
+		if !slices.Contains(p.Warnings, w) {
+			return fmt.Errorf("%w (new warning: %s)", ErrStalePlan, w)
+		}
+	}
+	x := &executor{ctx: ctx, d: d, reg: reg, host: host, syncSAM: m.Identities[0].SAM, auditSAM: m.Identities[1].SAM, now: time.Now}
 	for i, c := range fresh.Changes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -53,6 +71,9 @@ func Apply(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d a
 		if err := x.run(c); err != nil {
 			return fmt.Errorf("plan: change %d (%s %s %s): %w", i+1, c.Action, c.Kind, c.Target, err)
 		}
+	}
+	if sr, ok := reg.(*StateRegistry); ok && len(sr.Pending()) > 0 {
+		return fmt.Errorf("plan: %d registrations could not be written to %s", len(sr.Pending()), sr.Path)
 	}
 	return nil
 }
@@ -79,6 +100,7 @@ type executor struct {
 	reg               Registry
 	host              Host
 	syncSAM, auditSAM string
+	now               func() time.Time
 }
 
 func (x *executor) sids(sams []string) ([]string, error) {
@@ -200,12 +222,18 @@ func (x *executor) run(c Change) error {
 		if err != nil {
 			return fmt.Errorf("SID of %s: %w", a.Trustee, err)
 		}
-		sd, err := d.ReadSD(ctx, a.TargetDN)
+		sd, err := readDACL(ctx, d, a.TargetDN)
 		if err != nil {
 			return err
 		}
-		if ace := a.ace(sid); !sd.HasACE(ace) {
-			if err := d.WriteDACL(ctx, a.TargetDN, sd.WithAddedACE(ace)); err != nil {
+		ace := a.ace(sid)
+		present := sd.HasACE(ace)
+		if !present {
+			nsd, err := sd.WithAddedACE(ace)
+			if err != nil {
+				return err
+			}
+			if err := d.WriteDACL(ctx, a.TargetDN, nsd); err != nil {
 				return err
 			}
 		}
@@ -213,7 +241,8 @@ func (x *executor) run(c Change) error {
 		if err != nil {
 			return err
 		}
-		return x.register(KindACE, a.registryName(), g, false)
+		// An ACE that was already there is not ours: uninstall leaves it.
+		return x.register(KindACE, a.registryName(), g, present)
 
 	case opEventSource:
 		if err := x.host.InstallEventSource(op.Name); err != nil {
@@ -226,10 +255,13 @@ func (x *executor) run(c Change) error {
 		if err != nil {
 			return err
 		}
-		if err := x.host.EnsurePath(*op.Path, s); err != nil {
+		if err := x.host.EnsurePath(PathOp{Spec: *op.Path, Regenerate: op.Regenerate, ForceAdopt: op.ForceAdopt}, s); err != nil {
 			return err
 		}
-		return x.register(KindPath, op.Path.Path, ad.GUID{}, strings.HasSuffix(op.Path.Path, `\adhibp.yaml`))
+		return x.register(KindPath, op.Path.Path, ad.GUID{}, op.Adopt)
+
+	case opMoveAside:
+		return x.host.MoveAside(op.Name, ".preexisting-"+x.now().UTC().Format("20060102T150405Z"))
 
 	case opLogonRight:
 		sid, err := d.SIDOf(ctx, op.Account)

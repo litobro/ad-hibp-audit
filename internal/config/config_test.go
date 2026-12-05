@@ -220,3 +220,11 @@ func TestDurationMarshalRoundTrip(t *testing.T) {
 		t.Fatal("round trip changed values")
 	}
 }
+
+func TestRejectShadowGroupEqualToRotate(t *testing.T) {
+	src := example(t)
+	if !strings.Contains(src, "- group: PSO-Baseline") {
+		t.Fatal("example shape changed")
+	}
+	wantErr(t, "- group: PSO-Baseline", "- group: pso-rotate", "must not be the rotate group")
+}

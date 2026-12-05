@@ -269,7 +269,7 @@ func TestAuditMissingGroupFails(t *testing.T) {
 // mkdirs creates the state layout that apply would create.
 func mkdirs(t *testing.T, root string) {
 	t.Helper()
-	for _, d := range []string{"state", "reports"} {
+	for _, d := range []string{filepath.Join("state", "sync"), filepath.Join("state", "audit"), "reports"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}

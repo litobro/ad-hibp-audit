@@ -21,6 +21,11 @@ type Plan struct {
 	Format        int    `json:"format"`
 	CfgHash       string `json:"cfg_hash"`
 	ADFingerprint string `json:"ad_fingerprint"`
+	// DC is the domain controller the plan was made against; apply must
+	// bind to the same one (whenChanged is per DC).
+	DC string `json:"dc"`
+	// ForceAdopt records --force-adopt; apply must be given the same.
+	ForceAdopt bool `json:"force_adopt,omitempty"`
 	// SyncGMSA and AuditGMSA (sAMAccountNames) resolve the {sync} and
 	// {audit} tokens in ACL templates.
 	SyncGMSA  string   `json:"sync_gmsa"`
@@ -30,7 +35,14 @@ type Plan struct {
 }
 
 // planFormat is the plan file format version.
-const planFormat = 1
+const planFormat = 2
+
+// Options adjusts planning.
+type Options struct {
+	// ForceAdopt lets plan adopt managed paths that already exist with an
+	// owner other than SYSTEM, Administrators or TrustedInstaller.
+	ForceAdopt bool
+}
 
 // Change is one step. Op carries what apply and --emit-ps1 need.
 type Change struct {
@@ -56,6 +68,7 @@ const (
 	opACE            = "ace"
 	opEventSource    = "eventsource"
 	opPath           = "path"
+	opMoveAside      = "move-aside"
 	opLogonRight     = "logon-right"
 	opService        = "service"
 )
@@ -76,6 +89,9 @@ type Op struct {
 	GroupDN     string          `json:"group_dn,omitempty"`
 	ACE         *ACESpec        `json:"ace,omitempty"`
 	Path        *PathSpec       `json:"path,omitempty"`
+	Regenerate  bool            `json:"regenerate,omitempty"`
+	ForceAdopt  bool            `json:"force_adopt,omitempty"`
+	Adopt       bool            `json:"adopt,omitempty"` // path existed before apply
 	Service     *ServiceSpec    `json:"service,omitempty"`
 	Account     string          `json:"account,omitempty"`
 }
@@ -83,36 +99,51 @@ type Op struct {
 // Build compares the config with the directory and host and returns the
 // plan. cfgHash is config.Hash of the file cfg was loaded from.
 func Build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host) (*Plan, error) {
-	p, _, err := build(ctx, cfg, cfgHash, d, reg, host)
+	return BuildWith(ctx, cfg, cfgHash, d, reg, host, Options{})
+}
+
+// BuildWith is Build with options.
+func BuildWith(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host, opts Options) (*Plan, error) {
+	p, _, err := build(ctx, cfg, cfgHash, d, reg, host, opts)
 	return p, err
 }
 
-func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host) (*Plan, *model, error) {
+func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host, opts Options) (*Plan, *model, error) {
 	m, err := buildModel(ctx, cfg, d, host)
 	if err != nil {
 		return nil, nil, err
 	}
-	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, sids: map[string]string{}, groupDN: map[string]string{}, pending: map[string]bool{}}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, sids: map[string]string{}, groupDN: map[string]string{}, pending: map[string]bool{}}
 	if err := df.run(); err != nil {
 		return nil, nil, err
 	}
-	fp, err := Fingerprint(ctx, d, reg)
+	fp, err := fingerprint(ctx, d, df.objs)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, Changes: df.changes,
+	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, Changes: df.changes,
 		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
 		Warnings: append(m.warnings, df.warnings...)}, m, nil
 }
 
-// Fingerprint hashes the sorted whenChanged of every directory object in
-// the registry and the domain head's security descriptor. whenChanged is
-// per-DC, so plan and apply must bind to the same DC (dc.prefer).
-func Fingerprint(ctx context.Context, d ad.Admin, reg Registry) (string, error) {
-	objs, err := reg.Registry()
+// readDACL reads an object's security descriptor and refuses a NULL DACL
+// (which grants everyone everything: adding one ACE to it would be wrong in
+// either direction).
+func readDACL(ctx context.Context, d ad.Admin, dn string) (*ad.SecurityDescriptor, error) {
+	sd, err := d.ReadSD(ctx, dn)
 	if err != nil {
-		return "", fmt.Errorf("plan: read registry: %w", err)
+		return nil, err
 	}
+	if sd.DACL == nil {
+		return nil, fmt.Errorf("%s: %w (it grants everyone full control); fix it by hand first", dn, ad.ErrNilDACL)
+	}
+	return sd, nil
+}
+
+// fingerprint hashes the sorted whenChanged of every directory object in
+// the registry and the domain head's security descriptor. whenChanged is
+// per-DC, so plan and apply must bind to the same DC (Plan.DC).
+func fingerprint(ctx context.Context, d ad.Admin, objs []state.Object) (string, error) {
 	seen := map[ad.GUID]bool{}
 	var lines []string
 	for _, o := range objs {
@@ -129,9 +160,9 @@ func Fingerprint(ctx context.Context, d ad.Admin, reg Registry) (string, error) 
 		lines = append(lines, o.GUID.String()+"="+w)
 	}
 	sort.Strings(lines)
-	sd, err := d.ReadSD(ctx, d.DomainDN())
+	sd, err := readDACL(ctx, d, d.DomainDN())
 	if err != nil {
-		return "", fmt.Errorf("plan: read domain head security descriptor: %w", err)
+		return "", fmt.Errorf("plan: domain head: %w", err)
 	}
 	b, err := sd.Marshal()
 	if err != nil {
@@ -148,6 +179,7 @@ type differ struct {
 	d        ad.Admin
 	reg      Registry
 	host     Host
+	opts     Options
 	objs     []state.Object
 	sids     map[string]string // lower sAMAccountName → SID, when it exists
 	groupDN  map[string]string // lower group name → DN (planned DN if pending)
@@ -189,12 +221,35 @@ func (df *differ) run() error {
 	if df.objs, err = df.reg.Registry(); err != nil {
 		return fmt.Errorf("plan: read registry: %w", err)
 	}
-	steps := []func() error{df.kds, df.gmsas, df.groups, df.ous, df.psos, df.aces, df.eventSource, df.paths, df.logonRights, df.services}
+	if err := df.trustRegistry(); err != nil {
+		return err
+	}
+	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.eventSource, df.logonRights, df.services}
 	for _, s := range steps {
 		if err := s(); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// trustRegistry ignores a registry whose folder apply did not create: a
+// state.db found in a pre-existing state\sync could have been planted, so
+// nothing in it is believed, and the paths step moves it aside.
+func (df *differ) trustRegistry() error {
+	if len(df.objs) == 0 {
+		return nil
+	}
+	dir := syncDir(df.host.Root())
+	info, err := df.host.PathInfo(dir)
+	if err != nil {
+		return fmt.Errorf("plan: %s: %w", dir, err)
+	}
+	if info.Exists && !info.Reparse && trustedOwner(info.Owner) && df.registered(KindPath, dir) != nil {
+		return nil
+	}
+	df.warn("the registry in %s was not written by apply into a folder apply created: it is ignored, and state.db is moved aside", dir)
+	df.objs = nil
 	return nil
 }
 
@@ -220,8 +275,8 @@ func (df *differ) kds() error {
 			newest = k.Created
 		}
 	}
-	df.warn("the KDS root key is only %s old: gMSA passwords may not be retrievable until it is 10 hours old",
-		now.Sub(newest).Round(time.Minute))
+	df.warn("the newest KDS root key was created %s, less than 10 hours ago: gMSA passwords may not be retrievable until it is 10 hours old",
+		newest.UTC().Format(time.RFC3339))
 	return nil
 }
 
@@ -264,7 +319,7 @@ func (df *differ) gmsas() error {
 			}
 			want[s] = r
 		}
-		if !sameSet(info.Retrievers, keys(want)) {
+		if !sameSet(info.Retrievers, keys(want)) || !info.RetrieversExact {
 			cur := make([]string, 0, len(info.Retrievers))
 			for _, s := range info.Retrievers {
 				if n, ok := want[s]; ok {
@@ -273,8 +328,12 @@ func (df *differ) gmsas() error {
 					cur = append(cur, s)
 				}
 			}
+			detail := fmt.Sprintf("PrincipalsAllowedToRetrieveManagedPassword %s → %s", list(cur), strings.Join(id.Retrievers, ", "))
+			if !info.RetrieversExact {
+				detail += " (msDS-GroupMSAMembership is not in the form apply writes: it is rewritten in full)"
+			}
 			df.add(Change{Kind: "gmsa", Action: "update", Target: id.SAM, NeedsDA: true,
-				Detail: fmt.Sprintf("PrincipalsAllowedToRetrieveManagedPassword %s → %s", list(cur), strings.Join(id.Retrievers, ", ")),
+				Detail: detail,
 				Op:     &Op{Type: opGMSARetrievers, Name: id.Name, DN: info.DN, Retrievers: id.Retrievers}})
 		}
 	}
@@ -344,6 +403,9 @@ func (df *differ) group(name string, create bool) error {
 			if cn := cnOf(dn); !strings.EqualFold(cn, name) {
 				df.warn("group %s was renamed to %s in AD (objectGUID %s): update the config to the new name; the audit stops until it matches", name, cn, reg.GUID)
 			}
+			if err := df.checkGrantable(name, dn); err != nil {
+				return err
+			}
 			df.groupDN[strings.ToLower(name)] = dn
 			return nil
 		}
@@ -354,6 +416,9 @@ func (df *differ) group(name string, create bool) error {
 		g, err := df.d.GUIDOf(df.ctx, dn)
 		if err != nil {
 			return fmt.Errorf("plan: group %s: %w", name, err)
+		}
+		if err := df.checkGrantable(name, dn); err != nil {
+			return err
 		}
 		df.adopt(KindGroup, name, dn, g, true)
 		df.groupDN[strings.ToLower(name)] = dn
@@ -369,6 +434,28 @@ func (df *differ) group(name string, create bool) error {
 	df.pending[strings.ToLower(dn)] = true
 	df.add(Change{Kind: "group", Action: "create", Target: name, NeedsDA: true,
 		Detail: "global security group " + dn, Op: &Op{Type: opGroupCreate, Name: name, ParentDN: parent, DN: dn}})
+	return nil
+}
+
+// checkGrantable refuses to hand member write on a privileged group: a
+// shadow group (sync writes member) or the rotate group (audit writes
+// member) must never be one AdminSDHolder protects or a built-in admin
+// group.
+func (df *differ) checkGrantable(name, dn string) error {
+	gets := strings.EqualFold(name, df.m.Rotate.Group)
+	for _, s := range df.m.Shadow {
+		gets = gets || strings.EqualFold(s, name)
+	}
+	if !gets {
+		return nil
+	}
+	info, err := df.d.ReadGroup(df.ctx, dn)
+	if err != nil {
+		return fmt.Errorf("plan: read group %s: %w", name, err)
+	}
+	if info.AdminCount || ad.IsPrivilegedSID(info.SID) {
+		return fmt.Errorf("plan: group %s (%s) is privileged (adminCount=1 or a built-in admin group): refusing to grant member write on it", name, info.SID)
+	}
 	return nil
 }
 
@@ -588,7 +675,7 @@ func (df *differ) aces() error {
 	for _, a := range specs {
 		sid := df.sids[strings.ToLower(a.Trustee)]
 		if sid != "" && !df.pending[strings.ToLower(a.TargetDN)] {
-			sd, err := df.d.ReadSD(df.ctx, a.TargetDN)
+			sd, err := readDACL(df.ctx, df.d, a.TargetDN)
 			if err != nil {
 				return fmt.Errorf("plan: read ACL of %s: %w", a.TargetDN, err)
 			}
@@ -636,37 +723,78 @@ func (df *differ) displaySDDL(t string) string {
 	return strings.NewReplacer("{sync}", "<"+df.m.Identities[0].SAM+">", "{audit}", "<"+df.m.Identities[1].SAM+">").Replace(t)
 }
 
-var initText = map[Init]string{InitDir: "folder", InitEmpty: "empty file", InitEmptyDB: "empty WAL-mode SQLite database",
-	InitRandom32: "32 random bytes", InitNone: "file"}
+var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes", InitNone: "file"}
 
+// paths plans every managed folder and file. A missing path is created
+// with its descriptor in one step. An existing one must not be a reparse
+// point, and must be owned by SYSTEM, Administrators or TrustedInstaller
+// unless --force-adopt. A path apply did not create is adopted: names.key
+// is regenerated and the folder's contents are moved aside, since their
+// writer is unknown.
 func (df *differ) paths() error {
 	for _, p := range df.m.Paths {
-		cur, exists, err := df.host.PathSDDL(p.Path)
+		info, err := df.host.PathInfo(p.Path)
 		if err != nil {
-			return fmt.Errorf("plan: ACL of %s: %w", p.Path, err)
-		}
-		if !exists && p.Init == InitNone {
-			if strings.HasSuffix(p.Path, `\adhibp.yaml`) {
-				df.warn("%s does not exist: the services read their config there", p.Path)
-			}
-			continue
+			return fmt.Errorf("plan: %s: %w", p.Path, err)
 		}
 		spec := p
 		detail := df.displaySDDL(p.SDDL) + " (" + p.Note + ")"
-		if !exists {
-			df.add(Change{Kind: "path", Action: "create", Target: p.Path, Detail: initText[p.Init] + "; " + detail, Op: &Op{Type: opPath, Path: &spec}})
+		if !info.Exists {
+			if p.Init == InitNone {
+				if strings.HasSuffix(p.Path, `\adhibp.yaml`) {
+					df.warn("%s does not exist: the services read their config there", p.Path)
+				}
+				continue
+			}
+			df.add(Change{Kind: "path", Action: "create", Target: p.Path, Detail: initText[p.Init] + " created with its ACL; " + detail,
+				Op: &Op{Type: opPath, Path: &spec}})
 			continue
 		}
+		if err := checkExisting(p.Path, info, df.opts.ForceAdopt); err != nil {
+			return err
+		}
+		untrusted := !trustedOwner(info.Owner)
+		adopt := df.registered(KindPath, p.Path) == nil
+		regenerate := p.Init == InitRandom32 && (adopt || untrusted)
+		if adopt {
+			for _, c := range p.Contents {
+				f := p.Path + `\` + c
+				fi, err := df.host.PathInfo(f)
+				if err != nil {
+					return fmt.Errorf("plan: %s: %w", f, err)
+				}
+				if fi.Exists {
+					df.add(Change{Kind: "path", Action: "move-aside", Target: f,
+						Detail: "found in a folder apply did not create: renamed to " + c + ".preexisting-<timestamp> (with any -journal)",
+						Op:     &Op{Type: opMoveAside, Name: f}})
+				}
+			}
+		}
+		same := false
 		if want, ok := df.resolveSDDL(p.SDDL); ok {
 			norm, err := df.host.NormalizeSDDL(want)
 			if err != nil {
 				return fmt.Errorf("plan: SDDL for %s: %w", p.Path, err)
 			}
-			if norm == cur {
-				continue
-			}
+			same = norm == info.SDDL
 		}
-		df.add(Change{Kind: "path", Action: "set-acl", Target: p.Path, Detail: detail, Op: &Op{Type: opPath, Path: &spec}})
+		if same && !adopt && !untrusted && !regenerate {
+			continue
+		}
+		action := "set-acl"
+		switch {
+		case regenerate:
+			action = "regenerate"
+			detail = "new random contents; " + detail
+		case adopt:
+			action = "adopt"
+		}
+		if untrusted {
+			detail = "FORCED: owned by " + info.Owner + "; " + detail
+			df.warn("%s is owned by %s and is adopted only because of --force-adopt", p.Path, info.Owner)
+		}
+		df.add(Change{Kind: "path", Action: action, Target: p.Path, Detail: detail,
+			Op: &Op{Type: opPath, Path: &spec, Regenerate: regenerate, ForceAdopt: untrusted, Adopt: adopt}})
 	}
 	return nil
 }

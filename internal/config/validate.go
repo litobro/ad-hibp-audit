@@ -116,6 +116,11 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 		if s.Group == "" {
 			add("%s.shadow[%d].group: required", p, i)
 		}
+		if s.Group != "" && strings.EqualFold(s.Group, r.Group) {
+			// The sync identity writes member on shadow groups; it must never
+			// be able to add accounts to the short-expiry group.
+			add("%s.shadow[%d].group: must not be the rotate group %s", p, i, r.Group)
+		}
 		if len(s.Include) == 0 {
 			add("%s.shadow[%d].include: at least one OU is required", p, i)
 		}

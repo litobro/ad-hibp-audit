@@ -28,6 +28,10 @@ type FakeAdmin struct {
 	nextRID   int
 	nextID    byte
 	failOn    map[string]error
+	adminCnt  map[string]bool // lower group DN
+	inexact   map[string]bool // lower gMSA sAMAccountName
+	// ServerName is what Server returns.
+	ServerName string
 	// AdminCalls records writes, e.g. "create-group:CN=X,...".
 	AdminCalls []string
 }
@@ -43,7 +47,8 @@ type fakeOU struct {
 func NewFakeAdmin(domainDN string) *FakeAdmin {
 	f := &FakeAdmin{Fake: NewFake(), domainDN: domainDN, sids: map[string]string{}, gmsas: map[string]*GMSAInfo{},
 		psos: map[string]*PSOInfo{}, ous: map[string]fakeOU{}, sds: map[string]*SecurityDescriptor{},
-		protected: map[string]bool{}, changed: map[GUID]int{}, nextRID: 1100, failOn: map[string]error{}}
+		protected: map[string]bool{}, changed: map[GUID]int{}, nextRID: 1100, failOn: map[string]error{},
+		adminCnt: map[string]bool{}, inexact: map[string]bool{}, ServerName: "dc1.corp.contoso.com"}
 	f.AddOU(domainDN) // the domain head
 	return f
 }
@@ -145,6 +150,49 @@ func (f *FakeAdmin) fail(op string) error { return f.failOn[op] }
 
 func (f *FakeAdmin) DomainDN() string { return f.domainDN }
 
+func (f *FakeAdmin) Server() string { f.mu.Lock(); defer f.mu.Unlock(); return f.ServerName }
+
+// SetAdminCount marks a group as protected by AdminSDHolder.
+func (f *FakeAdmin) SetAdminCount(dn string) {
+	f.mu.Lock()
+	f.adminCnt[strings.ToLower(dn)] = true
+	f.mu.Unlock()
+}
+
+// SetGMSAInexact makes the gMSA's membership descriptor report drift
+// (e.g. an extra deny ACE or the wrong mask) without changing its SIDs.
+func (f *FakeAdmin) SetGMSAInexact(sam string) {
+	f.mu.Lock()
+	f.inexact[strings.ToLower(sam)] = true
+	f.mu.Unlock()
+}
+
+// SetSIDFor overrides the SID of a sAMAccountName (e.g. a privileged RID).
+func (f *FakeAdmin) SetSIDFor(sam, sid string) {
+	f.mu.Lock()
+	f.sids[strings.ToLower(sam)] = sid
+	f.mu.Unlock()
+}
+
+func (f *FakeAdmin) ReadGroup(ctx context.Context, dn string) (GroupInfo, error) {
+	if _, err := f.Fake.GUIDOf(ctx, dn); err != nil {
+		return GroupInfo{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sid, ok := f.sids[strings.ToLower(cnOfDN(dn))]
+	if !ok {
+		return GroupInfo{}, fmt.Errorf("fake: no SID for %s", dn)
+	}
+	return GroupInfo{SID: sid, AdminCount: f.adminCnt[strings.ToLower(dn)]}, nil
+}
+
+func cnOfDN(dn string) string {
+	first, _, _ := strings.Cut(dn, ",")
+	_, v, _ := strings.Cut(first, "=")
+	return v
+}
+
 func (f *FakeAdmin) SIDOf(_ context.Context, sam string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -169,6 +217,7 @@ func (f *FakeAdmin) FindGMSA(_ context.Context, sam string) (GMSAInfo, error) {
 	}
 	c := *g
 	c.Retrievers = slices.Clone(g.Retrievers)
+	c.RetrieversExact = !f.inexact[strings.ToLower(sam)]
 	return c, nil
 }
 
@@ -191,6 +240,7 @@ func (f *FakeAdmin) SetGMSARetrievers(_ context.Context, dn string, sids []strin
 	for _, g := range f.gmsas {
 		if strings.EqualFold(g.DN, dn) {
 			g.Retrievers = slices.Clone(sids)
+			delete(f.inexact, strings.ToLower(g.SAM))
 			f.changed[g.GUID]++
 			f.AdminCalls = append(f.AdminCalls, "set-retrievers:"+g.SAM)
 			return nil

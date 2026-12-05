@@ -1,7 +1,9 @@
 package state
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -329,4 +331,57 @@ func TestMigrationV2BackfillsBacklogDone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReaderNeedsNoWriteAccess: each database lives in its writer's folder
+// in rollback-journal mode, so the other service opens it read-only from a
+// folder and file it cannot write. The writer opens, migrates and writes;
+// then, with the folder and files read-only, a read-only open still reads.
+func TestReaderNeedsNoWriteAccess(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dir := t.TempDir()
+	sp, ap := filepath.Join(dir, "state.db"), filepath.Join(dir, "audit.db")
+	s, err := OpenState(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Register("group", "G", ad.GUID{1}, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	a, err := OpenAudit(ap, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), "-wal") || strings.HasSuffix(e.Name(), "-shm") || strings.HasSuffix(e.Name(), "-journal") {
+			t.Fatalf("side file left behind: %s", e.Name())
+		}
+		os.Chmod(filepath.Join(dir, e.Name()), 0o400)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	ro, err := OpenStateReadOnly(sp)
+	if err != nil {
+		t.Fatalf("read-only open: %v", err)
+	}
+	objs, err := ro.Registry()
+	if err != nil || len(objs) != 1 {
+		t.Fatalf("read: %v %v", objs, err)
+	}
+	ro.Close()
+	ra, err := OpenAudit(ap, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ra.Mode(); err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	ra.Close()
 }

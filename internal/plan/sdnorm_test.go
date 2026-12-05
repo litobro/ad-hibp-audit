@@ -38,8 +38,29 @@ func TestUntrustedWriters(t *testing.T) {
 		{Type: ad.AceAccessAllowed, Mask: 0x6, SID: "S-1-5-11"},                                                       // Authenticated Users: write
 	}}}
 	b, _ := sd.Marshal()
-	got, err := untrustedWriters(b)
+	got, err := untrustedWriters(b, false)
 	if err != nil || !reflect.DeepEqual(got, []string{"S-1-5-11"}) {
 		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestUntrustedWritersOwnerCallbackAndDeleteChild(t *testing.T) {
+	sd := &ad.SecurityDescriptor{Owner: "S-1-5-21-1-2-3-1105", DACL: &ad.ACL{ACEs: []ad.ACE{
+		{Type: ad.AceAccessAllowed, Mask: 0x1f01ff, SID: "S-1-5-32-544"},
+		{Type: 0x09, Raw: []byte{0x09, 0, 8, 0, 0, 0, 0, 0}},                    // callback allow: undecodable
+		{Type: ad.AceAccessAllowed, Mask: 0x40 | 0x1200a9, SID: "S-1-5-32-545"}, // Users: read + delete-child
+	}}}
+	b, _ := sd.Marshal()
+	file, err := untrustedWriters(b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"owner S-1-5-21-1-2-3-1105", "(undecoded allow entry, type 0x9)"}
+	if !reflect.DeepEqual(file, want) {
+		t.Fatalf("file: %v", file)
+	}
+	dir, _ := untrustedWriters(b, true)
+	if !reflect.DeepEqual(dir, append(want, "S-1-5-32-545")) {
+		t.Fatalf("dir: %v", dir)
 	}
 }

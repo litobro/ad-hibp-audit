@@ -63,7 +63,8 @@ type Exception struct {
 type AuditDB struct{ db *sql.DB }
 
 // OpenAudit opens audit.db. Read-only opens never create or migrate the file
-// and every write fails; they work while a writer holds the database (WAL).
+// and every write fails. A reader is blocked only while a write transaction
+// commits (rollback journal); busy_timeout covers that.
 func OpenAudit(path string, readOnly bool) (*AuditDB, error) {
 	db, err := open(path, readOnly, auditMigrations)
 	if err != nil {

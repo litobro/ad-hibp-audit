@@ -271,6 +271,11 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 	if err := errors.Join(checkPSO("baseline", m.Baseline), checkPSO("rotate", m.Rotate)); err != nil {
 		return nil, fmt.Errorf("plan: %w", err)
 	}
+	for _, g := range shadowGroups {
+		if strings.EqualFold(g, m.Rotate.Group) {
+			return nil, fmt.Errorf("plan: shadow group %s is the rotate group: the sync identity would get member write on it", g)
+		}
+	}
 	m.Groups = uniq(append(append(shadowGroups, m.Baseline.Group), m.Rotate.Group))
 	managed := map[string]bool{}
 	for _, g := range m.Groups {
@@ -321,25 +326,41 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 	return m, nil
 }
 
-// pwdLastSetTargets picks where the inherited pwdLastSet ACE goes and warns
-// about scope members it cannot reach. Scope members are the users the
-// shadow rules of scope groups select plus the current members of the
-// scope groups. Each member is anchored at the include OU above it, or at
-// its parent container when it is outside every include OU.
+// isDefaultContainer reports whether dn is the domain head, the Domain
+// Controllers OU or a built-in container directly below the domain head
+// (CN=Users, CN=Computers, CN=System, ...). An inherited ACE there would
+// reach far more than the audit scope.
+func isDefaultContainer(dn, domainDN string) bool {
+	d, dom := strings.ToLower(strings.Join(splitDN(dn), ",")), strings.ToLower(strings.Join(splitDN(domainDN), ","))
+	if d == dom || d == "ou=domain controllers,"+dom {
+		return true
+	}
+	return strings.HasPrefix(d, "cn=") && parentDN(d) == dom
+}
+
+// pwdLastSetTargets puts the inherited pwdLastSet ACE on the include OUs of
+// the shadow rules of scope groups, and nowhere else. Scope members are
+// the users those rules select plus the current members of the scope
+// groups; members the ACE cannot reach (outside every include OU, under
+// blocked inheritance, or protected by AdminSDHolder) are listed in a
+// warning.
 func (m *model) pwdLastSetTargets(ctx context.Context, dom *config.Domain, d ad.Admin) error {
 	type member struct {
 		u      ad.User
-		anchor string
+		anchor string // "" when outside every include OU
 	}
 	members := map[ad.GUID]member{}
-	var anchors []string
+	var targets []string
 	for _, g := range dom.Audit.Scope {
 		for _, s := range dom.Shadow {
 			if !strings.EqualFold(s.Group, g) {
 				continue
 			}
 			for _, inc := range s.Include {
-				anchors = append(anchors, inc.OU)
+				if isDefaultContainer(inc.OU, m.DomainDN) {
+					return fmt.Errorf("plan: include OU %s is the domain head or a default container; the pwdLastSet ACE would reach far beyond the audit scope", inc.OU)
+				}
+				targets = append(targets, inc.OU)
 				us, err := d.SearchUsers(ctx, inc.OU, userFilter, s.OnlyEnabled())
 				if err != nil {
 					return fmt.Errorf("plan: search %s: %w", inc.OU, err)
@@ -357,6 +378,9 @@ func (m *model) pwdLastSetTargets(ctx context.Context, dom *config.Domain, d ad.
 				}
 			}
 		}
+	}
+	targets = uniq(targets)
+	for _, g := range dom.Audit.Scope {
 		dn, err := d.FindGroup(ctx, g)
 		if errors.Is(err, ad.ErrNotFound) {
 			continue
@@ -372,57 +396,60 @@ func (m *model) pwdLastSetTargets(ctx context.Context, dom *config.Domain, d ad.
 			if _, ok := members[u.GUID]; ok {
 				continue
 			}
-			anchor := parentDN(u.DN)
-			for _, a := range anchors {
-				if isUnder(u.DN, a) {
-					anchor = a
+			anchor := ""
+			for _, t := range targets {
+				if isUnder(u.DN, t) {
+					anchor = t
 					break
 				}
 			}
 			members[u.GUID] = member{u, anchor}
 		}
 	}
-	var targets []string
-	byAnchor := map[string][]member{}
-	for _, mb := range members {
-		k := strings.ToLower(mb.anchor)
-		if _, ok := byAnchor[k]; !ok {
-			targets = append(targets, mb.anchor)
-		}
-		byAnchor[k] = append(byAnchor[k], mb)
-	}
 	sort.Slice(targets, func(i, j int) bool { return strings.ToLower(targets[i]) < strings.ToLower(targets[j]) })
 	m.PwdTargets = targets
 
-	var unreachable []string
+	prot := map[string][]string{}
 	for _, t := range targets {
-		prot, err := d.ProtectedUnder(ctx, t)
+		p, err := d.ProtectedUnder(ctx, t)
 		if err != nil {
 			return fmt.Errorf("plan: inheritance check under %s: %w", t, err)
 		}
-		for _, mb := range byAnchor[strings.ToLower(t)] {
-			if mb.u.AdminCount {
-				unreachable = append(unreachable, mb.u.SAM+" (adminCount=1: AdminSDHolder resets its ACL)")
-				continue
-			}
-			for _, p := range prot {
-				if isUnder(mb.u.DN, p) && !strings.EqualFold(strings.Join(splitDN(p), ","), strings.Join(splitDN(t), ",")) {
+		prot[strings.ToLower(t)] = p
+	}
+	var outside, unreachable []string
+	for _, mb := range members {
+		switch {
+		case mb.anchor == "":
+			outside = append(outside, mb.u.SAM+" ("+mb.u.DN+")")
+		case mb.u.AdminCount:
+			unreachable = append(unreachable, mb.u.SAM+" (adminCount=1: AdminSDHolder resets its ACL)")
+		default:
+			for _, p := range prot[strings.ToLower(mb.anchor)] {
+				if isUnder(mb.u.DN, p) && !strings.EqualFold(strings.Join(splitDN(p), ","), strings.Join(splitDN(mb.anchor), ",")) {
 					unreachable = append(unreachable, mb.u.SAM+" (inheritance blocked at "+p+")")
 					break
 				}
 			}
 		}
 	}
-	if total := len(unreachable); total > 0 {
-		sort.Strings(unreachable)
-		const show = 20
-		more := ""
-		if total > show {
-			more = fmt.Sprintf(" and %d more", total-show)
-			unreachable = unreachable[:show]
-		}
-		m.warn("the inherited pwdLastSet ACE cannot reach %d scope member(s), so the audit cannot start their grace period: %s%s",
-			total, strings.Join(unreachable, "; "), more)
+	if len(outside) > 0 {
+		m.warn("%d scope member(s) are outside every include OU, so the audit cannot start their grace period (no ACE is granted outside the include OUs): %s",
+			len(outside), capList(outside))
+	}
+	if len(unreachable) > 0 {
+		m.warn("the inherited pwdLastSet ACE cannot reach %d scope member(s), so the audit cannot start their grace period: %s",
+			len(unreachable), capList(unreachable))
 	}
 	return nil
+}
+
+// capList sorts and joins at most 20 entries, then a count of the rest.
+func capList(l []string) string {
+	sort.Strings(l)
+	const show = 20
+	if len(l) <= show {
+		return strings.Join(l, "; ")
+	}
+	return strings.Join(l[:show], "; ") + fmt.Sprintf(" and %d more", len(l)-show)
 }

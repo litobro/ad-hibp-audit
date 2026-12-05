@@ -1,6 +1,11 @@
 package plan
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
 
 // Host is the local machine side of apply: services, user rights, folders,
 // ACLs and the Event Log source. The Windows implementation is in
@@ -19,14 +24,20 @@ type Host interface {
 	// DomainNetBIOS is the NetBIOS name of the joined domain.
 	DomainNetBIOS() (string, error)
 
-	// NormalizeSDDL renders sddl the way PathSDDL and Service report ACLs,
+	// NormalizeSDDL renders sddl the way PathInfo and Service report ACLs,
 	// so the two can be compared as strings.
 	NormalizeSDDL(sddl string) (string, error)
-	// PathSDDL returns the owner and explicit DACL of path, normalized.
-	PathSDDL(path string) (sddl string, exists bool, err error)
-	// EnsurePath creates the path if needed (never overwriting a file's
-	// contents) and sets its owner and DACL.
-	EnsurePath(p PathSpec, sddl string) error
+	// PathInfo describes path without following a reparse point.
+	PathInfo(path string) (PathInfo, error)
+	// EnsurePath creates the path with its security descriptor in the same
+	// call, or, for an existing path, opens it without following reparse
+	// points, re-checks it with checkExisting and sets owner and DACL on
+	// that handle. Regenerate replaces a file's contents with new random
+	// bytes (atomically, the new file created with the descriptor).
+	EnsurePath(op PathOp, sddl string) error
+	// MoveAside renames path, and any SQLite side files next to it, to
+	// path+suffix. A missing path is not an error.
+	MoveAside(path, suffix string) error
 
 	// Service returns the current configuration of a service (SDDL is its
 	// DACL, normalized).
@@ -48,14 +59,28 @@ type Host interface {
 	OtherServices() ([]string, error)
 }
 
-// Init says what EnsurePath writes into a missing file.
+// PathInfo describes an existing (or missing) path.
+type PathInfo struct {
+	Exists  bool
+	Dir     bool
+	Reparse bool   // a symlink, junction or other reparse point
+	Owner   string // owner SID
+	SDDL    string // owner and explicit DACL, normalized
+}
+
+// PathOp is one path change.
+type PathOp struct {
+	Spec       PathSpec
+	Regenerate bool // write new random contents (names.key)
+	ForceAdopt bool // the path may have an untrusted owner (--force-adopt)
+}
+
+// Init says what EnsurePath creates for a missing path.
 type Init string
 
 const (
 	InitDir      Init = "dir"      // a directory
-	InitEmpty    Init = "empty"    // a zero-length file
-	InitEmptyDB  Init = "empty-db" // emptyWALDatabase()
-	InitRandom32 Init = "random32" // 32 bytes from crypto/rand
+	InitRandom32 Init = "random32" // a file of 32 bytes from crypto/rand
 	InitNone     Init = "none"     // ACL only; a missing file is left missing
 )
 
@@ -67,6 +92,36 @@ type PathSpec struct {
 	SDDL string `json:"sddl"`
 	// Note says why the ACL is what it is (shown in the plan).
 	Note string `json:"note,omitempty"`
+	// Contents names files in this folder that apply moves aside when it
+	// adopts a folder it did not create: their writer is unknown.
+	Contents []string `json:"contents,omitempty"`
+}
+
+// ErrUntrustedPath means a managed path exists with an owner other than
+// SYSTEM, Administrators or TrustedInstaller (without --force-adopt), or is
+// a reparse point.
+var ErrUntrustedPath = errors.New("plan: untrusted existing path")
+
+// trustedOwners may own managed paths.
+var trustedOwners = map[string]bool{
+	"S-1-5-18":     true, // SYSTEM
+	"S-1-5-32-544": true, // Administrators
+	"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": true, // TrustedInstaller
+}
+
+func trustedOwner(sid string) bool { return trustedOwners[strings.ToUpper(sid)] }
+
+// checkExisting is the rule both plan and the host apply to an existing
+// path: never a reparse point; an untrusted owner only with force.
+func checkExisting(path string, info PathInfo, force bool) error {
+	if info.Reparse {
+		return fmt.Errorf("%w: %s is a reparse point (symlink or junction); remove it", ErrUntrustedPath, path)
+	}
+	if !trustedOwner(info.Owner) && !force {
+		return fmt.Errorf("%w: %s exists and is owned by %s, not SYSTEM, Administrators or TrustedInstaller; check it, then run plan and apply with --force-adopt",
+			ErrUntrustedPath, path, info.Owner)
+	}
+	return nil
 }
 
 // ServiceSpec is the desired (or current) configuration of a service.

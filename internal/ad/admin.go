@@ -18,6 +18,11 @@ type Admin interface {
 	GroupFinder
 	// DomainDN is the domain naming context, e.g. DC=corp,DC=contoso,DC=com.
 	DomainDN() string
+	// Server is the DNS name of the domain controller this connection is
+	// bound to. Plan records it; apply must use the same DC.
+	Server() string
+	// ReadGroup returns a group's SID and whether adminCount is set.
+	ReadGroup(ctx context.Context, dn string) (GroupInfo, error)
 	// SIDOf returns the objectSid of the object with this sAMAccountName.
 	SIDOf(ctx context.Context, sam string) (string, error)
 	// KDSRootKeys lists the forest's KDS root keys.
@@ -49,6 +54,27 @@ type Admin interface {
 	WhenChanged(ctx context.Context, g GUID) (string, error)
 }
 
+// GroupInfo is the part of a group plan checks before granting rights on it.
+type GroupInfo struct {
+	SID        string
+	AdminCount bool
+}
+
+// PrivilegedRIDs are the RIDs of groups whose membership is tier 0: Domain
+// Admins, Schema Admins, Enterprise Admins, Administrators, Server
+// Operators, Print Operators, Backup Operators.
+var PrivilegedRIDs = map[uint32]bool{512: true, 518: true, 519: true, 544: true, 548: true, 549: true, 551: true}
+
+// IsPrivilegedSID reports whether sid ends in a privileged RID.
+func IsPrivilegedSID(sid string) bool {
+	i := strings.LastIndex(sid, "-")
+	if i < 0 {
+		return false
+	}
+	rid, err := strconv.ParseUint(sid[i+1:], 10, 32)
+	return err == nil && PrivilegedRIDs[uint32(rid)]
+}
+
 // KDSKey is one KDS root key.
 type KDSKey struct {
 	Created, UseStart time.Time
@@ -61,6 +87,10 @@ type GMSAInfo struct {
 	SID         string
 	DNSHostName string
 	Retrievers  []string // SIDs allowed by msDS-GroupMSAMembership
+	// RetrieversExact is true only when the descriptor is exactly what
+	// GMSAMembershipSD writes (owner Administrators, allow ACEs with mask
+	// 0xF01FF and no flags, nothing else).
+	RetrieversExact bool
 }
 
 // GMSASpec describes a gMSA to create.
@@ -217,24 +247,30 @@ func GMSAMembershipSD(sids []string) ([]byte, error) {
 	return sd.Marshal()
 }
 
-// GMSARetrievers returns the allowed SIDs in a msDS-GroupMSAMembership value.
-func GMSARetrievers(b []byte) ([]string, error) {
+// GMSARetrievers returns the SIDs a msDS-GroupMSAMembership value allows,
+// and whether the descriptor is exactly in the form GMSAMembershipSD
+// writes. Anything else (a raw, callback or deny ACE, another mask, ACE
+// flags, another owner, a NULL DACL) is drift that plan rewrites in full.
+func GMSARetrievers(b []byte) (sids []string, exact bool, err error) {
 	if len(b) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	sd, err := ParseSD(b)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out []string
+	exact = sd.Owner == sidBuiltinAdmins && sd.DACL != nil && sd.SACL == nil
 	if sd.DACL != nil {
 		for _, a := range sd.DACL.ACEs {
 			if a.Raw == nil && a.Type == AceAccessAllowed {
-				out = append(out, a.SID)
+				sids = append(sids, a.SID)
+			}
+			if a.Raw != nil || a.Type != AceAccessAllowed || a.Mask != gmsaRetrieveMask || a.Flags != 0 {
+				exact = false
 			}
 		}
 	}
-	return out, nil
+	return sids, exact, nil
 }
 
 // PSOContainer returns the Password Settings Container DN.

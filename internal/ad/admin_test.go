@@ -57,9 +57,9 @@ func TestGMSAMembershipSD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := GMSARetrievers(b)
-	if err != nil || !reflect.DeepEqual(got, sids) {
-		t.Fatalf("got %v, %v", got, err)
+	got, exact, err := GMSARetrievers(b)
+	if err != nil || !reflect.DeepEqual(got, sids) || !exact {
+		t.Fatalf("got %v, %v, %v", got, exact, err)
 	}
 	sd, _ := ParseSD(b)
 	if sd.Owner != "S-1-5-32-544" || sd.DACL.ACEs[0].Mask != 0xF01FF {
@@ -87,7 +87,11 @@ func TestFakeAdminWhenChangedBumpsOnWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.WriteDACL(ctx, dn, sd.WithAddedACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-18"})); err != nil {
+	nsd, err := sd.WithAddedACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-18"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteDACL(ctx, dn, nsd); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := f.WhenChanged(ctx, g)
@@ -97,5 +101,50 @@ func TestFakeAdminWhenChangedBumpsOnWrite(t *testing.T) {
 	sd2, _ := f.ReadSD(ctx, dn)
 	if !sd2.HasACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-18"}) || sd2.Owner == "" {
 		t.Fatalf("sd2 %+v", sd2)
+	}
+}
+
+// TestGMSARetrieversDrift: anything GMSAMembershipSD would not write is drift.
+func TestGMSARetrieversDrift(t *testing.T) {
+	ok := func() *SecurityDescriptor {
+		return &SecurityDescriptor{Owner: "S-1-5-32-544", DACL: &ACL{ACEs: []ACE{{Type: AceAccessAllowed, Mask: 0xF01FF, SID: "S-1-5-21-1-2-3-1001"}}}}
+	}
+	cases := map[string]func(*SecurityDescriptor){
+		"exact": func(*SecurityDescriptor) {},
+		"owner": func(s *SecurityDescriptor) { s.Owner = "S-1-5-21-1-2-3-500" },
+		"mask":  func(s *SecurityDescriptor) { s.DACL.ACEs[0].Mask = 0x10 },
+		"flags": func(s *SecurityDescriptor) { s.DACL.ACEs[0].Flags = AceContainerInherit },
+		"deny": func(s *SecurityDescriptor) {
+			s.DACL.ACEs = append(s.DACL.ACEs, ACE{Type: AceAccessDenied, Mask: 0xF01FF, SID: "S-1-1-0"})
+		},
+		"raw": func(s *SecurityDescriptor) {
+			s.DACL.ACEs = append(s.DACL.ACEs, ACE{Type: 0x09, Raw: []byte{0x09, 0, 8, 0, 0, 0, 0, 0}})
+		},
+		"null DACL":   func(s *SecurityDescriptor) { s.DACL = nil },
+		"object type": func(s *SecurityDescriptor) { s.DACL.ACEs[0].Type = AceAccessAllowedObject },
+	}
+	for name, mut := range cases {
+		sd := ok()
+		mut(sd)
+		b, err := sd.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, exact, err := GMSARetrievers(b)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if exact != (name == "exact") {
+			t.Errorf("%s: exact = %v", name, exact)
+		}
+	}
+}
+
+func TestIsPrivilegedSID(t *testing.T) {
+	for sid, want := range map[string]bool{"S-1-5-21-1-2-3-512": true, "S-1-5-32-544": true, "S-1-5-32-551": true,
+		"S-1-5-21-1-2-3-519": true, "S-1-5-21-1-2-3-1105": false, "S-1-5-32-545": false} {
+		if IsPrivilegedSID(sid) != want {
+			t.Errorf("%s: want %v", sid, want)
+		}
 	}
 }

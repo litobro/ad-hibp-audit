@@ -463,24 +463,42 @@ func (sd *SecurityDescriptor) HasACE(want ACE) bool {
 	return false
 }
 
+// ErrNilDACL is returned when a security descriptor has no DACL. A NULL
+// DACL grants everyone full access; adding one ACE to it would replace
+// "everyone" with "only this trustee" in the other direction, so callers
+// refuse instead of guessing.
+var ErrNilDACL = errors.New("ad: security descriptor has a NULL DACL")
+
+// isDenyType reports whether t is a deny ACE type, callback variants
+// included (ACCESS_DENIED_CALLBACK 0x0A, ACCESS_DENIED_CALLBACK_OBJECT 0x0C,
+// and 0x10).
+func isDenyType(t byte) bool {
+	switch t {
+	case AceAccessDenied, AceAccessDeniedObject, 0x0A, 0x0C, 0x10:
+		return true
+	}
+	return false
+}
+
 // WithAddedACE returns a DACL-only descriptor for writing back with the
 // DACL_SECURITY_INFORMATION flag: inherited ACEs are dropped (the directory
 // recomputes them), the explicit ACEs are kept in order and want is placed
 // after the last explicit deny ACE and before the explicit allows, which
-// keeps a canonical DACL canonical.
-func (sd *SecurityDescriptor) WithAddedACE(want ACE) *SecurityDescriptor {
+// keeps a canonical DACL canonical. A NULL DACL is refused.
+func (sd *SecurityDescriptor) WithAddedACE(want ACE) (*SecurityDescriptor, error) {
+	if sd.DACL == nil {
+		return nil, ErrNilDACL
+	}
 	out := &SecurityDescriptor{Control: sd.Control & (SEDACLProtected | SEDACLAutoInherited), DACL: &ACL{Revision: aclRevisionDS}}
 	var explicit []ACE
-	if sd.DACL != nil {
-		for _, a := range sd.DACL.ACEs {
-			if a.Flags&AceInherited == 0 {
-				explicit = append(explicit, a)
-			}
+	for _, a := range sd.DACL.ACEs {
+		if a.Flags&AceInherited == 0 {
+			explicit = append(explicit, a)
 		}
 	}
 	pos := 0
 	for i, a := range explicit {
-		if a.Type == AceAccessDenied || a.Type == AceAccessDeniedObject {
+		if isDenyType(a.Type) {
 			pos = i + 1
 		}
 	}
@@ -488,7 +506,7 @@ func (sd *SecurityDescriptor) WithAddedACE(want ACE) *SecurityDescriptor {
 	acl = append(acl, want)
 	acl = append(acl, explicit[pos:]...)
 	out.DACL.ACEs = acl
-	return out
+	return out, nil
 }
 
 // DACLProtected reports whether inheritance from the parent is blocked.
