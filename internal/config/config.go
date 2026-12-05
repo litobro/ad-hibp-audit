@@ -14,6 +14,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultHashesMaxAge is the hash store age limit that init and import-v1
+// write. It is required, not defaulted on load.
+const DefaultHashesMaxAge = Duration(7 * 24 * time.Hour)
+
 // Default values applied by Load.
 const (
 	DefaultMaxRemovedPerRun = 50

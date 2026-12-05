@@ -109,6 +109,11 @@ func TestRequireWindowAndAuditTime(t *testing.T) {
 	wantErr(t, `, audit: "01:30"`, "", "schedule.audit: required")
 }
 
+func TestRequireHashesMaxAge(t *testing.T) {
+	wantErr(t, "hashes: { mode: full, max_age: 7d }", "hashes: { mode: full }", "hashes.max_age: required (default 7d")
+	wantErr(t, "hashes: { mode: full, max_age: 7d }", "hashes: { mode: full, max_age: 0s }", "hashes.max_age: required (default 7d")
+}
+
 func TestRejectAuditTimeOutsideWindow(t *testing.T) {
 	wantErr(t, `audit: "01:30"`, `audit: "06:00"`, "falls outside the window")
 	wantErr(t, `audit: "01:30"`, `audit: "05:00"`, "falls outside the window") // end is exclusive

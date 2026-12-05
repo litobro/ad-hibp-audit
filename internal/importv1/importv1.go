@@ -436,7 +436,7 @@ func Convert(ctx context.Context, v *V1, d ad.Directory, host string, o Options)
 		Version:  2,
 		Domains:  []config.Domain{dom},
 		Schedule: config.Schedule{Timezone: "UTC", Sync: "hourly", Hashes: "00:15", Audit: config.DefaultAuditTime},
-		Hashes:   config.Hashes{Mode: config.DefaultHashesMode, Concurrency: config.DefaultConcurrency},
+		Hashes:   config.Hashes{Mode: config.DefaultHashesMode, MaxAge: config.DefaultHashesMaxAge, Concurrency: config.DefaultConcurrency},
 		Outputs:  config.Outputs{EventLog: true, AccountNames: "plain"},
 	}
 	res.Notes = append(res.Notes,

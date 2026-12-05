@@ -194,6 +194,9 @@ func TestToConfigReportOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load: %v\n%s", err, b)
 	}
+	if c.Hashes.MaxAge != config.DefaultHashesMaxAge || got.Hashes.MaxAge != config.DefaultHashesMaxAge {
+		t.Errorf("hashes.max_age = %v (loaded %v), want %v", c.Hashes.MaxAge, got.Hashes.MaxAge, config.DefaultHashesMaxAge)
+	}
 	if got.Domain().Enforcement.Mode != "report-only" {
 		t.Errorf("loaded mode = %s", got.Domain().Enforcement.Mode)
 	}

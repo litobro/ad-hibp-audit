@@ -47,6 +47,9 @@ func (c *Config) Validate() error {
 	if c.Hashes.Mode != "full" {
 		add("hashes.mode: must be full, got %q", c.Hashes.Mode)
 	}
+	if c.Hashes.MaxAge <= 0 {
+		add("hashes.max_age: required (default 7d, for example hashes: { mode: full, max_age: 7d })")
+	}
 	if c.Hashes.Concurrency < 1 {
 		add("hashes.concurrency: must be at least 1")
 	}
