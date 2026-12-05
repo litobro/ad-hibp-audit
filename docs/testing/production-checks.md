@@ -368,7 +368,9 @@ Requirements:
 - Checks 2 and 3 passed.
 - One enabled, dedicated test user in the test OU, with a password you know is
   in HIBP (a well-known breached password). The user must not be privileged,
-  must not have an SPN and must not have *password never expires*.
+  must not have an SPN and must not have *password never expires*, and its
+  password must not have expired yet: an already-expired password gets a
+  rotate-group add only, with no `-1` write.
 - The include list in the config is the test OU and nothing else. Check
   `adhibp plan` and the sync coverage in `adhibp status` before you switch
   enforcement on in step 2 (`adhibp enforce on`; editing `enforcement.mode` in
@@ -431,7 +433,9 @@ Requirements:
   Cutover step 1 and wait for it to finish (the audit refuses to run without a
   valid store).
 - v1 still runs on its schedule. Neither tool may touch the other's groups:
-  while v2 is in report-only mode, its sync is a dry run and writes nothing.
+  while v2 is in report-only mode, its sync is a dry run and writes nothing,
+  and its audit only releases accounts flagged in its own ledger (none on a
+  new `audit.db`); rotate-group members with no ledger row are left alone.
 - The same HIBP hash file for both runs, or hash files from the same night.
 
 ### Steps
@@ -493,7 +497,15 @@ Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
    until you raise `max_new_per_run`.
 5. Watch the first enforced nights: events 1100 and 1200, the daily digest,
    and the rotate group size. If anything looks wrong, `adhibp enforce off -m
-   "<why>"` returns to report-only without removing existing flags.
+   "<why>"` returns to report-only. Open flags stay, but report-only still
+   releases flagged users: each complete nightly removes users who changed to
+   a clean password from the rotate group and closes their flags (event 1101
+   with `outcome=applied`). Nothing new is flagged or reset while it is off.
+   The first enforced night is also the first audit that writes after a long
+   scan: it opens a fresh LDAP connection after the scan, so a scan longer than
+   the DC's 15-minute idle timeout does not matter. If every write still fails
+   (event 1107 with `reset_failed` or `group_add_failed` for every account, or
+   1101 failures), turn enforcement off and report back.
 6. After a few stable weeks, delete the v1 tasks.
 
 Record the dates, results and alert IDs for every step in your change record.

@@ -75,9 +75,13 @@ controls the host, or controls the audit service's gMSA, can do the same.
 `apply` also creates the baseline and rotate groups and PSOs, the state
 folders and the admin-only registry. It records every object it created or
 adopted by objectGUID, and tags nothing in AD. Accounts protected by
-AdminSDHolder do not carry the inherited `pwdLastSet` right; that is fine,
-because privileged accounts get no grace period (they are put in the rotate
-group at once, which expires the password now).
+AdminSDHolder do not carry the inherited `pwdLastSet` right. Privileged
+accounts get no grace period: the audit expires their password by writing
+`pwdLastSet = 0`, which needs that right. Without it the write is denied and
+the account is reported as an enforcement failure (event 1107, reason
+`expire_denied`) and not added to the rotate group, so grant the audit gMSA
+*Write pwdLastSet* on the AdminSDHolder object if privileged accounts are to
+be enforced.
 
 gMSA names must be 15 characters or fewer.
 
@@ -161,7 +165,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` as for `plan`. |
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
 | `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since. |
-| `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
+| `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. In every mode the audit still releases flagged users who now have a clean password (removes them from the rotate group and closes the flag) on complete runs. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
 | `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception list` and `exception remove <user>` too. Expired exceptions lapse by themselves. |
 | `unflag <user>` | Removes the account from the rotate group and records it in the ledger. |
 | `run sync\|hashes\|audit` | Runs a job now. `hashes update` is the same as `run hashes`. |
@@ -243,8 +247,19 @@ Other rules worth knowing:
 
 - Privileged accounts (`adminCount=1` or a member of Domain, Enterprise or
   Schema Admins, Administrators, or the Account, Server or Backup Operators
-  groups) are flagged with **no grace**: their password expires at once. Event
-  1102.
+  groups) are flagged with **no grace**: the audit writes `pwdLastSet = 0`, so
+  the password has expired and must be changed at the next logon, then adds
+  the account to the rotate group. Event 1102 at severity 9, with `expires_at`
+  = the run time. If that write is denied (AdminSDHolder, see above) or fails,
+  the account is not added to the group; it is recorded as an enforcement
+  failure (event 1107 at severity 9, reason `expire_denied` or
+  `expire_failed`) and retried the next run. A later password change clears the flag as for any account.
+- An account whose password **has already expired** (from
+  `msDS-UserPasswordExpiryTimeComputed`, or when that value cannot be read) is
+  only added to the rotate group: the `-1` write would make the expired,
+  breached password valid again. Its flag expires at the flag time and event
+  1100 has reason `already_expired`. The same goes for `pwdLastSet = 0`
+  (reason `no_reset`).
 - Accounts whose password never expires, accounts with an SPN, and accounts
   with a valid exception are reported (events 1103 to 1105) but not enforced.
 - If the `pwdLastSet` write fails (denied, AdminSDHolder, blocked
@@ -257,6 +272,17 @@ Other rules worth knowing:
   it. Disabled or deleted accounts are closed.
 - A **partial** run (any account failed to replicate, or the window ran out)
   can add flags but never clears them.
+- **Removals run in every mode.** In `report-only` and `auto`, a complete run
+  still releases flagged users: an open flag whose user now has a clean
+  password (or is disabled, deleted or excepted) is closed and the user is
+  removed from the rotate group; event 1101 has `outcome=applied`. Nothing
+  else is written outside `enforced`: new flags, resets and group adds stay
+  dry runs, and rotate-group members with no ledger row (for example v1's,
+  side by side) are left alone. So `enforce off` releases users as they change
+  their passwords instead of keeping them in the rotate group.
+- **Fresh connection for writes.** The audit opens a new LDAP connection to
+  the same DC after the scan and before its first write, because a long scan
+  can outlast the DC's idle timeout (15 minutes by default).
 - **No password, no clear.** An account whose replication returns no
   password hash is never cleared or closed as clean: a flagged or adopted
   account stays as it is and is reported. If more than 1% of the replicated
@@ -339,7 +365,7 @@ Under `C:\ProgramData\adhibp\`:
 |---|---|
 | `adhibp.yaml` | The config. Administrators write; both gMSAs read. |
 | `state\sync\state.db` | Sync runs, coverage, the OUs the sync follows (sync only). |
-| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode (audit gMSA and Administrators; the sync gMSA has no access). |
+| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode, the last accepted store (audit gMSA and Administrators; the sync gMSA has no access). |
 | `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |
@@ -352,7 +378,10 @@ Under `C:\ProgramData\adhibp\`:
 
 Nothing the sync identity can write is trusted by the audit service. Before it
 acts, the audit validates the config and the store (sorted entries, a count at
-least 90% of the previous store, a consistent manifest). If the store fails,
+least 90% of the previous store, a consistent manifest). The audit also keeps
+its own record of the last store it accepted in `audit.db` and checks each
+store against that too (at least 90% of its count, not an older version), so
+rewriting `hashes\previous` cannot lower the baseline. If the store fails,
 it aborts with event 1300 and enforces nothing new; existing flags stay.
 
 ## Security notes and limits
