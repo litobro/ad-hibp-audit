@@ -1947,3 +1947,179 @@ func TestRunStoreOlderThanAuditBaseline(t *testing.T) {
 	s, err := e.run(Nightly)
 	assertStoreRefused(t, e, s, err, "rollback")
 }
+
+// --- fix round 2 ---
+
+// afterScanDir is a scan connection the DC drops once the scan has begun:
+// ReadUser fails after the first DRSR call (N-1).
+type afterScanDir struct {
+	*ad.Fake
+	repl *testRepl
+}
+
+func (d *afterScanDir) ReadUser(ctx context.Context, g ad.GUID) (ad.User, error) {
+	d.repl.mu.Lock()
+	n := len(d.repl.calls)
+	d.repl.mu.Unlock()
+	if n > 0 {
+		return ad.User{}, errConnClosed
+	}
+	return d.Fake.ReadUser(ctx, g)
+}
+
+func TestRunOutOfScopeReadsBeforeScan(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	e.addUser(false, 90*24*time.Hour, nil) // in scope: the first DRSR call
+	moved := ad.User{GUID: ad.GUID{0x03, 1}, SAM: "moved", DN: "CN=moved,OU=Elsewhere," + testDomainDN, Enabled: true,
+		PwdLastSet: FileTime(runNow.Add(-time.Hour))}
+	e.dir.AddUser(moved)
+	e.repl.hashes[moved.GUID] = cleanHash(500)
+	e.flagged(moved, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	e.deps.Dir = &afterScanDir{Fake: e.dir, repl: e.repl}
+	e.deps.Reconnect = func(context.Context) (ad.Directory, error) { return e.dir, nil }
+	s := e.mustRun(Nightly)
+	if s.Partial || s.Errors != 0 || s.Cleared != 1 {
+		t.Fatalf("summary = %+v: out-of-scope reads used the stale scan connection", s)
+	}
+	if f := e.flagOf(moved.GUID); f.Status != state.StatusClosed || e.members()[moved.GUID] {
+		t.Fatalf("out-of-scope flag not cleared: %+v", f)
+	}
+	if f := e.flagOf(gone); f.Status != state.StatusClosed || f.CloseReason != "deleted" {
+		t.Fatalf("deleted account not closed: %+v", f)
+	}
+}
+
+// N-2: outside enforced mode a partial run defers Close as well.
+func TestRunReportOnlyPartialDefersDisabledClose(t *testing.T) {
+	e := newEnv(t)
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	off := e.addUser(true, 90*24*time.Hour, func(u *ad.User) { u.Enabled = false })
+	e.flagged(off, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	s := e.mustRun(Nightly)
+	if !s.Partial || len(e.dir.Calls) != 0 {
+		t.Fatalf("partial report-only run wrote: %v (%+v)", e.dir.Calls, s)
+	}
+	if f := e.flagOf(off.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[off.GUID] {
+		t.Fatalf("partial report-only run closed a disabled account: %+v", f)
+	}
+}
+
+// privDenied sets up a privileged, breached account whose pwdLastSet write
+// is denied, and runs one enforced nightly (group_only flag).
+func privDenied(t *testing.T) (*env, ad.User, time.Time) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 3*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.dir.DenyPwdLastSet(u.GUID)
+	e.mustRun(Nightly)
+	f := e.flagOf(u.GUID)
+	if f == nil || !f.GroupOnly {
+		t.Fatalf("flag = %+v, want group_only", f)
+	}
+	e.bus = &recBus{}
+	e.deps.Bus = e.bus
+	return e, u, f.ExpiresAt
+}
+
+// N-3: a denied retry keeps the first denial's expiry and is not counted
+// as a new flag; its 1102 still alerts.
+func TestRunGroupOnlyRetryDenied(t *testing.T) {
+	e, u, exp := privDenied(t)
+	e.clock.now = runNow.Add(20 * 24 * time.Hour) // past the true expiry
+	e.deps.MaxStoreAge = 60 * 24 * time.Hour
+	s := e.mustRun(Nightly)
+	if s.Flagged != 0 {
+		t.Fatalf("denied retry counted as flagged: %+v", s)
+	}
+	if f := e.flagOf(u.GUID); f == nil || !f.GroupOnly || !f.ExpiresAt.Equal(exp) {
+		t.Fatalf("flag = %+v, want expires_at kept at %v", f, exp)
+	}
+	ev := e.bus.byID(events.EvPrivilegedFlag)
+	if len(ev) != 1 || ev[0].Severity != 9 || ev[0].Fields["outcome"] != "group_only" ||
+		ev[0].Fields["detail"] != "expire_denied" || ev[0].Fields["expires_at"] != exp.Format(time.RFC3339) {
+		t.Fatalf("1102 = %+v", ev)
+	}
+}
+
+func TestRunGroupOnlyDryRunEvent(t *testing.T) {
+	e, _, _ := privDenied(t)
+	e.setMode(state.ModeReportOnly, 0)
+	e.dir.Calls = nil
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("report-only wrote: %v", e.dir.Calls)
+	}
+	ev := e.bus.byID(events.EvPrivilegedFlag)
+	if len(ev) != 1 || ev[0].Severity != 9 || ev[0].Fields["mode"] != "report-only" ||
+		ev[0].Fields["outcome"] != "group_only" || ev[0].Fields["detail"] != "expire_denied" {
+		t.Fatalf("dry 1102 = %+v", ev)
+	}
+}
+
+// N-4: a store whose version name lies in the future is refused and does
+// not become the audit's baseline.
+func TestRunFutureVersionRefused(t *testing.T) {
+	e := newEnv(t)
+	var hs [][16]byte
+	for i := 0; i < 1000; i++ {
+		hs = append(hs, breachedHash(i))
+	}
+	buildTestStore(t, e.root, "20991231T235959Z", hs, runNow.Add(-90*time.Minute))
+	st, err := hashstore.Open(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	e.deps.Store = st
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "future")
+	if _, ok, _ := e.ledger.StoreBaseline(); ok {
+		t.Fatal("future version recorded as the baseline")
+	}
+}
+
+// N-5: a privileged account that changes to another breached password is
+// expired again at once, keeping the original pwdLastSet.
+func TestRunPrivilegedRepeatNoGrace(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.mustRun(Nightly) // forced expiry
+	changed := u
+	changed.PwdLastSet = FileTime(runNow.Add(12 * time.Hour))
+	e.dir.AddUser(changed)
+	e.repl.hashes[u.GUID] = breachedHash(7) // another breached password
+	e.dir.Calls = nil
+	e.bus = &recBus{}
+	e.deps.Bus = e.bus
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "expirepwd") < 0 {
+		t.Fatalf("privileged repeat not expired: %v", e.dir.Calls)
+	}
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || f.OrigPwdLastSet != u.PwdLastSet || f.Offences != 1 || !f.ExpiresAt.Equal(e.clock.now) {
+		t.Fatalf("flag = %+v", f)
+	}
+	ev := e.bus.byID(events.EvPrivilegedFlag)
+	if len(ev) != 1 || ev[0].Severity != 9 {
+		t.Fatalf("1102 = %+v", ev)
+	}
+	// Expired now: the next night does nothing.
+	e.dir.Calls = nil
+	e.clock.now = runNow.Add(48 * time.Hour)
+	e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("writes after the repeat was expired: %v", e.dir.Calls)
+	}
+}

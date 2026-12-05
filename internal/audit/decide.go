@@ -80,6 +80,12 @@ const (
 	reasonExpired = "group add only: password had already expired"
 )
 
+// Reasons for a FlagNoGrace on an open flag.
+const (
+	reasonPrivRetry  = "privileged: retrying forced expiry"
+	reasonPrivRepeat = "privileged: password changed, still breached"
+)
+
 // noReset returns the reason the -1 write must be skipped, or "".
 func noReset(in Input) string {
 	switch {
@@ -240,11 +246,16 @@ func decideFlagged(in Input, f *state.Flag, priv bool) Decision {
 		if f.GroupOnly && in.Breached && priv {
 			// The forced expiry was denied last time: try it again, so a
 			// right granted later takes effect without manual action.
-			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged: retrying forced expiry", Severity: privilegedSeverity}
+			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: reasonPrivRetry, Severity: privilegedSeverity}
 		}
 		return Decision{Action: None} // stays flagged
 	}
 	if in.Breached {
+		if priv {
+			// No grace for a privileged account's second breached
+			// password either: expire it again now (N-5).
+			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: reasonPrivRepeat, Severity: privilegedSeverity}
+		}
 		return Decision{Action: Repeat, Event: evRepeat, Reason: "password changed, still breached"}
 	}
 	if in.RunComplete {

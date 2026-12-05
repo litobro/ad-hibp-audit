@@ -109,6 +109,7 @@ type account struct {
 	// the scope: if ReadUser cannot find it as a user (a nested group, a
 	// computer, a deleted object) it is skipped, never closed or removed.
 	rotateOnly bool
+	notUser    bool // rotateOnly and ReadUser found no user: skipped
 	breached   bool
 	noPassword bool
 	privileged bool
@@ -300,6 +301,16 @@ func (r *runner) checkStore() string {
 	if cur.Finished.After(now.Add(maxFutureSkew)) {
 		return "future"
 	}
+	// The version name becomes the audit's rollback baseline, so a name
+	// in the future would refuse every later store (N-4).
+	stamp, _ := splitVersion(cur.Version)
+	vt, err := time.Parse(versionLayout, stamp)
+	if err != nil {
+		return "invalid"
+	}
+	if vt.After(now.Add(maxFutureSkew)) {
+		return "future"
+	}
 	if now.Sub(cur.Finished) > r.d.MaxStoreAge {
 		return "stale"
 	}
@@ -327,6 +338,9 @@ func bootstrapOK(m hashstore.Manifest, allowTest bool) bool {
 	}
 	return m.Count >= minBootstrapCount
 }
+
+// versionLayout is the timestamp part of a store version.
+const versionLayout = "20060102T150405Z"
 
 // notNewer reports whether store version a is not strictly newer than b.
 // Versions are UTC timestamps (20060102T150405Z) with an optional -N suffix.
@@ -468,6 +482,14 @@ func (r *runner) scan() {
 	case Recheck:
 		r.buildRecheckScope()
 	}
+	// Accounts found outside the scope (ledger accounts and rotate-group
+	// members) are read now, before the first DRSR call: a long scan can
+	// outlast the DC's LDAP idle timeout on the scan connection.
+	for _, a := range r.accounts {
+		if !a.known {
+			r.read(a)
+		}
+	}
 	for _, a := range r.accounts {
 		if err := r.ctx.Err(); err != nil || !r.d.Window.Contains(r.now()) {
 			r.partial = true
@@ -573,7 +595,26 @@ func (r *runner) sortedFlags() []*state.Flag {
 	return out
 }
 
-// check reads (if needed) and replicates one account and looks its hash up.
+// read reads an account not found through the scope (before the scan).
+func (r *runner) read(a *account) {
+	u, err := r.d.Dir.ReadUser(r.ctx, a.user.GUID)
+	switch {
+	case errors.Is(err, ad.ErrNotFound) && a.rotateOnly:
+		// Not a user (a nested group or computer) or already gone: only
+		// ledger accounts take the deleted path.
+		a.notUser = true
+	case errors.Is(err, ad.ErrNotFound):
+		a.deleted = true
+	case err != nil:
+		r.ldapErr, r.partial = true, true
+		r.sum.Errors++
+		a.errCode = "read_failed"
+	default:
+		a.user, a.known = u, true
+	}
+}
+
+// check replicates one account (read beforehand if needed) and looks its hash up.
 // It returns false for an account this run does not cover (a re-check of a
 // flag whose password has not changed).
 func (r *runner) check(a *account) bool {
@@ -583,23 +624,11 @@ func (r *runner) check(a *account) bool {
 	a.excepted = r.excepted[g]
 	a.privileged = r.privileged[g]
 
-	if !a.known { // ledger account not found through scope: read it
-		u, err := r.d.Dir.ReadUser(r.ctx, g)
-		switch {
-		case errors.Is(err, ad.ErrNotFound) && a.rotateOnly:
-			// Not a user (a nested group or computer) or already gone:
-			// only ledger accounts take the deleted path.
-			return false
-		case errors.Is(err, ad.ErrNotFound):
-			a.deleted = true
-			return true
-		case err != nil:
-			r.ldapErr, r.partial = true, true
-			r.sum.Errors++
-			a.errCode = "read_failed"
-			return true
-		}
-		a.user, a.known = u, true
+	switch {
+	case a.notUser:
+		return false
+	case a.deleted || a.errCode == "read_failed":
+		return true
 	}
 	if r.kind == Recheck && (a.flag == nil || !passwordChanged(a.user, a.flag)) {
 		return false

@@ -87,8 +87,10 @@ func (r *runner) apply() error {
 			a.outcome = outApplied
 			r.emitDecision(a, true, nil)
 			continue
-		case (d.Action == Clear || a.deleted) && r.partial:
-			a.outcome = outDeferred // a partial run never clears or closes deleted accounts
+		case (d.Action == Clear || a.deleted || (d.Action == Close && !enforcing)) && r.partial:
+			// A partial run never clears or closes deleted accounts, and
+			// outside enforced mode it closes nothing at all.
+			a.outcome = outDeferred
 			continue
 		case !enforcing && !isLedgerRemoval(a):
 			a.outcome = outDryRun
@@ -355,9 +357,12 @@ func (r *runner) enforceFlag(a *account) error {
 // the rotate group, so AD expires it at pwdLastSet + grace_days. The flag
 // records that true expiry and group_only, and 1102 carries
 // outcome=group_only, detail=expire_denied at severity 9. Later enforced
-// runs retry the write. Any other write error, or a failed group add, is
-// recorded as enforce_failed (1107) and retried next run. On a retry the
-// first attempt's original pwdLastSet is kept.
+// runs retry the write; a denied retry keeps the first denial's expiry and
+// is not counted as a new flag. Any other write error, or a failed group
+// add, is recorded as enforce_failed (1107) and retried next run. On a
+// retry the first attempt's original pwdLastSet is kept. A privileged
+// repeat (changed to another breached password) takes this path too: the
+// flag is rebased on the change and its offence count goes up.
 func (r *runner) enforceNoGrace(a *account) error {
 	g := a.user.GUID
 	orig := a.user.PwdLastSet
@@ -388,10 +393,29 @@ func (r *runner) enforceNoGrace(a *account) error {
 	if !forced {
 		expires = r.groupExpiry(a.user.PwdLastSet, now)
 	}
+	repeat := a.dec.Reason == reasonPrivRepeat
 	var f state.Flag
+	extra := map[string]string{}
 	if a.flag != nil {
 		f = *a.flag
-		f.SAM, f.ExpiresAt, f.Status, f.GroupOnly = a.user.SAM, expires, state.StatusFlagged, !forced
+		f.SAM, f.Status = a.user.SAM, state.StatusFlagged
+		switch {
+		case forced:
+			f.ExpiresAt, f.GroupOnly = expires, false
+		case a.flag.Status == state.StatusFlagged && a.flag.GroupOnly && !repeat:
+			// A denied retry keeps the first denial's expiry (N-3).
+		default:
+			f.ExpiresAt, f.GroupOnly = expires, true
+		}
+		if repeat {
+			// Rebase on the user's change so it is not counted again.
+			f.FlaggedAt = fileTimeToTime(a.user.PwdLastSet)
+			f.Offences++
+			if err := r.d.Ledger.RebaseFlag(g, f.FlaggedAt, f.ExpiresAt, f.Offences); err != nil {
+				return err
+			}
+			extra["offences"] = strconv.Itoa(f.Offences)
+		}
 		if err := r.d.Ledger.UpdateFlag(f); err != nil {
 			return err
 		}
@@ -403,10 +427,13 @@ func (r *runner) enforceNoGrace(a *account) error {
 		}
 	}
 	a.outcome = outApplied
-	r.sum.Flagged++
-	var extra map[string]string
+	// Only a new flag, or one that was enforce_failed, counts as flagged:
+	// a retry or repeat on an open flag does not (N-3).
+	if a.flag == nil || a.flag.Status != state.StatusFlagged {
+		r.sum.Flagged++
+	}
 	if !forced {
-		extra = map[string]string{"outcome": outGroupOnly, "detail": "expire_denied"}
+		extra["outcome"], extra["detail"] = outGroupOnly, "expire_denied"
 	}
 	r.emitFlagged(a, f, a.dec.Event, extra)
 	return nil
@@ -532,6 +559,10 @@ func (r *runner) emitDecision(a *account, applied bool, extra map[string]string)
 	}
 	if a.dec.Action == Adopt {
 		f["adopted"] = "true"
+	}
+	if a.dec.Reason == reasonPrivRetry {
+		// Dry run of a forced-expiry retry: say that it is not forced yet.
+		f["outcome"], f["detail"] = outGroupOnly, "expire_denied"
 	}
 	for k, v := range extra {
 		f[k] = v
