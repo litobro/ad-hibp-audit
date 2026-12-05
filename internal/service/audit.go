@@ -139,7 +139,18 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return a.setupFailed("ldap", "", fmt.Errorf("connect %s: %w", dc, err))
 	}
-	defer dir.Close()
+	defer func() { dir.Close() }() // whichever connection is current
+	// reconnect replaces the scan connection, which may have been dropped
+	// while idle through a long scan, with a fresh one for the write phase.
+	reconnect := func(ctx context.Context) (ad.Directory, error) {
+		nd, err := a.OpenDir(ctx, dc, dom.Name)
+		if err != nil {
+			return nil, fmt.Errorf("connect %s: %w", dc, err)
+		}
+		dir.Close()
+		dir = nd
+		return nd, nil
+	}
 
 	rotateDN, scopeDNs, err := resolveGroups(ctx, dir, dom)
 	if errors.Is(err, ad.ErrNotFound) || errors.Is(err, ad.ErrAmbiguous) {
@@ -175,6 +186,7 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 		Ledger: ledger, Bus: a.Bus, Dom: dom, Window: w, Now: a.Now,
 		RotateGroupDN: rotateDN, ScopeGroupDNs: scopeDNs, ReportDir: a.Paths.Reports(),
 		MaxStoreAge: a.Cfg.Hashes.MaxAge.Std(), AllowTestStore: false,
+		Reconnect: reconnect,
 	}, kind)
 
 	if sum.PrivilegedLookupFailed {

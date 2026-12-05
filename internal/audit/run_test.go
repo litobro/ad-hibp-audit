@@ -1635,3 +1635,92 @@ func TestRunEnforceRetryExpiredNoReset(t *testing.T) {
 		t.Fatalf("retry over an expired password: calls %v", e.dir.Calls)
 	}
 }
+
+// --- reconnect before writes (I-7) ---
+
+// staleDir is a connection the DC dropped while it sat idle through the
+// scan: reads still work through the embedded fake, every write fails.
+type staleDir struct {
+	*ad.Fake
+	stale  bool
+	closed bool
+}
+
+var errConnClosed = errors.New("ldap: connection closed")
+
+func (d *staleDir) AddMembers(ctx context.Context, dn string, g []ad.GUID) error {
+	if d.stale {
+		return errConnClosed
+	}
+	return d.Fake.AddMembers(ctx, dn, g)
+}
+
+func (d *staleDir) RemoveMembers(ctx context.Context, dn string, g []ad.GUID) error {
+	if d.stale {
+		return errConnClosed
+	}
+	return d.Fake.RemoveMembers(ctx, dn, g)
+}
+
+func (d *staleDir) SetPwdLastSetNow(ctx context.Context, g ad.GUID) error {
+	if d.stale {
+		return errConnClosed
+	}
+	return d.Fake.SetPwdLastSetNow(ctx, g)
+}
+
+func (d *staleDir) ExpirePasswordNow(ctx context.Context, g ad.GUID) error {
+	if d.stale {
+		return errConnClosed
+	}
+	return d.Fake.ExpirePasswordNow(ctx, g)
+}
+
+func (d *staleDir) Close() error { d.closed = true; return nil }
+
+func TestRunWritesOnFreshConnection(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+
+	scanConn := &staleDir{Fake: e.dir, stale: true}
+	e.deps.Dir = scanConn
+	var fresh *staleDir
+	e.deps.Reconnect = func(context.Context) (ad.Directory, error) {
+		if fresh != nil {
+			t.Fatal("reconnected twice")
+		}
+		fresh = &staleDir{Fake: e.dir}
+		return fresh, nil
+	}
+	s := e.mustRun(Nightly)
+	if fresh == nil {
+		t.Fatal("no reconnect before the write phase")
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+		t.Fatalf("flag not applied on the fresh connection: %+v", f)
+	}
+	if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusClosed || s.Cleared != 1 || s.Errors != 0 {
+		t.Fatalf("clear not applied on the fresh connection: %+v %+v", f, s)
+	}
+}
+
+func TestRunReconnectFailureWritesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.deps.Reconnect = func(context.Context) (ad.Directory, error) { return nil, errors.New("dial failed") }
+	s, err := e.run(Nightly)
+	if err == nil || s.Clean {
+		t.Fatalf("err = %v, summary %+v: want a failed run", err, s)
+	}
+	if len(e.dir.Calls) != 0 || e.flagOf(u.GUID) != nil {
+		t.Fatalf("wrote after a failed reconnect: %v", e.dir.Calls)
+	}
+	if done, _ := e.ledger.BacklogDone(); done {
+		t.Fatal("backlog used up by a run that wrote nothing")
+	}
+}

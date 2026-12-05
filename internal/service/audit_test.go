@@ -382,3 +382,49 @@ func TestTracebackUnsafe(t *testing.T) {
 		}
 	}
 }
+
+// connDir counts Close calls on one connection to the fake directory.
+type connDir struct {
+	*ad.Fake
+	id     int
+	closed int
+}
+
+func (c *connDir) Close() error { c.closed++; return nil }
+
+// The audit gets a fresh LDAP connection for its write phase (I-7): the
+// scan connection may have been dropped by the DC while idle.
+func TestAuditReconnectsForWrites(t *testing.T) {
+	e := newAuditEnv(t)
+	var conns []*connDir
+	e.svc.OpenDir = func(context.Context, string, string) (ad.Directory, error) {
+		c := &connDir{Fake: e.dir, id: len(conns) + 1}
+		conns = append(conns, c)
+		return c, nil
+	}
+	var scanConn, writeConn ad.Directory
+	e.svc.Run = func(ctx context.Context, d audit.Deps, k audit.RunKind) (audit.Summary, error) {
+		scanConn = d.Dir
+		if d.Reconnect == nil {
+			t.Fatal("audit.Deps.Reconnect not set")
+		}
+		nd, err := d.Reconnect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeConn = nd
+		if conns[0].closed != 1 {
+			t.Fatalf("scan connection closed %d times at reconnect, want 1", conns[0].closed)
+		}
+		return audit.Summary{}, nil
+	}
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(conns) != 2 || scanConn != ad.Directory(conns[0]) || writeConn != ad.Directory(conns[1]) {
+		t.Fatalf("connections: %d opened, scan %v write %v", len(conns), scanConn, writeConn)
+	}
+	if conns[0].closed != 1 || conns[1].closed != 1 {
+		t.Fatalf("close counts: scan %d write %d, want 1 each", conns[0].closed, conns[1].closed)
+	}
+}

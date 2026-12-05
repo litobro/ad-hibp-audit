@@ -72,6 +72,12 @@ type Deps struct {
 	ReportDir     string
 	// MaxStoreAge is hashes.max_age. Zero or less refuses every store.
 	MaxStoreAge time.Duration
+	// Reconnect, when set, returns a fresh directory connection that
+	// replaces Dir for the write phase: the scan can outlast the DC's idle
+	// timeout (MaxConnIdleTime, 15 minutes by default), and Dir would then
+	// fail every write. The caller owns and closes both connections. If it
+	// fails the run stops before any write.
+	Reconnect func(ctx context.Context) (ad.Directory, error)
 	// AllowTestStore lets a store with fewer than 20 prefix bits skip the
 	// size floor when no previous store is recorded. Tests only.
 	AllowTestStore bool
@@ -191,6 +197,9 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	r.scan()
 	r.checkSecrets()
 	r.decide()
+	if err := r.reconnect(); err != nil {
+		return r.finish(err)
+	}
 	if err := r.apply(); err != nil {
 		return r.finish(err)
 	}
@@ -201,6 +210,22 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 		}
 	}
 	return r.finish(nil)
+}
+
+// reconnect swaps in a fresh directory connection before apply (I-7). The
+// DRSR replicator is not touched.
+func (r *runner) reconnect() error {
+	if r.d.Reconnect == nil || r.inGroup == nil {
+		return nil // no connection factory, or apply has nothing to do
+	}
+	dir, err := r.d.Reconnect(r.ctx)
+	if err != nil {
+		r.ldapErr = true
+		r.sum.Errors++
+		return fmt.Errorf("audit: reconnecting before the write phase: %w", err)
+	}
+	r.d.Dir = dir
+	return nil
 }
 
 // finish writes the report, emits 1001 and returns the summary.
