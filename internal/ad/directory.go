@@ -60,6 +60,9 @@ type Directory interface {
 	RemoveMembers(ctx context.Context, groupDN string, users []GUID) error
 	// SetPwdLastSetNow writes pwdLastSet = -1.
 	SetPwdLastSetNow(ctx context.Context, user GUID) error
+	// ExpirePasswordNow writes pwdLastSet = 0: the password has expired and
+	// must be changed at next logon.
+	ExpirePasswordNow(ctx context.Context, user GUID) error
 	// ReadUser reads a user account by GUID. Any other object (a group,
 	// computer or gMSA), or none, gives ErrNotFound.
 	ReadUser(ctx context.Context, user GUID) (User, error)

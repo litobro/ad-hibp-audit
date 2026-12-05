@@ -16,7 +16,7 @@ type Action int
 const (
 	None         Action = iota // nothing to do
 	Flag                       // record orig pwdLastSet, write -1, add to group
-	FlagNoGrace                // add to group only (privileged: expires now)
+	FlagNoGrace                // write pwdLastSet=0, add to group (privileged: expires now)
 	ReportOnly                 // cannot or must not enforce; report it
 	Repeat                     // flagged account changed password, still breached
 	Clear                      // remove from group, close the flag as cleared
@@ -227,7 +227,7 @@ func decideFlagged(in Input, f *state.Flag, priv bool) Decision {
 	if f.Status == "enforce_failed" {
 		switch {
 		case in.Breached && priv:
-			// Privileged accounts get no grace: group add only, no -1 retry.
+			// Privileged accounts get no grace: expire now, no -1 retry.
 			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged", Severity: privilegedSeverity}
 		case in.Breached:
 			return Decision{Action: EnforceRetry, Event: evEnforceErr, Reason: "enforce failed, retrying", NoReset: noReset(in) != ""}

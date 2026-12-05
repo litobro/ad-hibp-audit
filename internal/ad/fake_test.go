@@ -104,3 +104,24 @@ func TestFakeFindGroup(t *testing.T) {
 	var _ GroupFinder = f
 	var _ GroupFinder = (*ldapDir)(nil)
 }
+
+func TestFakeExpirePasswordNow(t *testing.T) {
+	f := NewFake()
+	f.AddUser(User{GUID: g(1), SAM: "a", DN: "CN=a,DC=corp,DC=contoso,DC=com", Enabled: true, PwdLastSet: 5})
+	if err := f.ExpirePasswordNow(context.Background(), g(1)); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := f.ReadUser(context.Background(), g(1)); u.PwdLastSet != 0 {
+		t.Fatalf("pwdLastSet = %d, want 0", u.PwdLastSet)
+	}
+	if len(f.Calls) != 1 || f.Calls[0] != "expirepwd" {
+		t.Fatalf("calls %v", f.Calls)
+	}
+	f.DenyPwdLastSet(g(1))
+	if err := f.ExpirePasswordNow(context.Background(), g(1)); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("want ErrAccessDenied, got %v", err)
+	}
+	if err := f.ExpirePasswordNow(context.Background(), g(9)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
+	}
+}

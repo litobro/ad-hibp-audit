@@ -87,7 +87,8 @@ func (f *Fake) SetPDC(host string) { f.mu.Lock(); f.pdc = host; f.mu.Unlock() }
 // matches more than n entries fails with an error and returns no results.
 func (f *Fake) FailSearchAfter(n int) { f.mu.Lock(); f.failAfter = n; f.mu.Unlock() }
 
-// DenyPwdLastSet makes SetPwdLastSetNow for g return ErrAccessDenied.
+// DenyPwdLastSet makes SetPwdLastSetNow and ExpirePasswordNow for g return
+// ErrAccessDenied.
 func (f *Fake) DenyPwdLastSet(g GUID) { f.mu.Lock(); f.denyPwd[g] = true; f.mu.Unlock() }
 
 // checkSearch applies the injected paging failure to a result of n entries. Caller holds mu.
@@ -283,6 +284,21 @@ func (f *Fake) SetPwdLastSetNow(_ context.Context, g GUID) error {
 	}
 	u.PwdLastSet = time.Now().UnixNano()/100 + 116444736000000000
 	f.Calls = append(f.Calls, "pwdlastset")
+	return nil
+}
+
+func (f *Fake) ExpirePasswordNow(_ context.Context, g GUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.denyPwd[g] {
+		return ErrAccessDenied
+	}
+	u, ok := f.users[g]
+	if !ok {
+		return ErrNotFound
+	}
+	u.PwdLastSet = 0
+	f.Calls = append(f.Calls, "expirepwd")
 	return nil
 }
 

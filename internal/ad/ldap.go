@@ -430,6 +430,16 @@ func (d *ldapDir) SetPwdLastSetNow(ctx context.Context, user GUID) error {
 	return mapErr(d.conn.Modify(req))
 }
 
+func (d *ldapDir) ExpirePasswordNow(ctx context.Context, user GUID) error {
+	dn, err := d.ResolveGUID(ctx, user)
+	if err != nil {
+		return err
+	}
+	req := ldap.NewModifyRequest(dn, nil)
+	req.Replace("pwdLastSet", []string{"0"})
+	return mapErr(d.conn.Modify(req))
+}
+
 // readUserFilter matches the user account with GUID g and nothing else: a
 // group, computer or gMSA with that GUID gives ErrNotFound.
 func readUserFilter(g GUID) string {

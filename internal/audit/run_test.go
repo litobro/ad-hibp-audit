@@ -649,12 +649,69 @@ func TestRunPrivilegedNoGrace(t *testing.T) {
 	u := e.addUser(true, 90*24*time.Hour, nil)
 	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
 	e.mustRun(Nightly)
-	if callIndex(e.dir.Calls, "pwdlastset") >= 0 || !e.members()[u.GUID] {
-		t.Fatalf("privileged: calls %v", e.dir.Calls)
+	exp, add := callIndex(e.dir.Calls, "expirepwd"), callIndex(e.dir.Calls, "add:")
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 || exp < 0 || add < exp || !e.members()[u.GUID] {
+		t.Fatalf("privileged: calls %v, want pwdLastSet=0 then group add", e.dir.Calls)
+	}
+	if dc, _ := e.dir.ReadUser(context.Background(), u.GUID); dc.PwdLastSet != 0 {
+		t.Fatalf("pwdLastSet = %d, want 0 (expired now)", dc.PwdLastSet)
+	}
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || f.OrigPwdLastSet != u.PwdLastSet || !f.ExpiresAt.Equal(runNow) {
+		t.Fatalf("flag = %+v", f)
 	}
 	ev := e.bus.byID(events.EvPrivilegedFlag)
-	if len(ev) != 1 || ev[0].Severity != 9 {
+	if len(ev) != 1 || ev[0].Severity != 9 || ev[0].Fields["expires_at"] != runNow.Format(time.RFC3339) {
 		t.Fatalf("1102 = %+v", ev)
+	}
+
+	// The admin changes the password to a clean one: the next run clears it.
+	changed := u
+	changed.PwdLastSet = FileTime(runNow.Add(12 * time.Hour))
+	e.dir.AddUser(changed)
+	e.repl.hashes[u.GUID] = cleanHash(0)
+	e.clock.now = runNow.Add(24 * time.Hour)
+	s := e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusClosed || e.members()[u.GUID] || s.Cleared != 1 {
+		t.Fatalf("changed privileged password not cleared: %+v %+v", f, s)
+	}
+}
+
+func TestRunPrivilegedRetryKeepsOriginal(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.flagged(u, runNow.Add(-24*time.Hour), state.StatusEnforceFailed) // OrigPwdLastSet 1
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "expirepwd") < 0 || !e.members()[u.GUID] {
+		t.Fatalf("retry: calls %v", e.dir.Calls)
+	}
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || f.OrigPwdLastSet != 1 || !f.ExpiresAt.Equal(runNow) {
+		t.Fatalf("flag after retry = %+v", f)
+	}
+}
+
+func TestRunPrivilegedExpireDenied(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.dir.DenyPwdLastSet(u.GUID)
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "add:") >= 0 || e.members()[u.GUID] {
+		t.Fatalf("group add after a denied expiry: %v", e.dir.Calls)
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusEnforceFailed || f.OrigPwdLastSet != u.PwdLastSet {
+		t.Fatalf("flag = %+v, want enforce_failed", f)
+	}
+	ev := e.bus.byID(events.EvEnforceFailed)
+	if len(ev) != 1 || ev[0].Fields["reason"] != "expire_denied" {
+		t.Fatalf("1107 = %+v", ev)
+	}
+	if n := len(e.bus.byID(events.EvPrivilegedFlag)); n != 0 {
+		t.Fatalf("%d 1102 events for an unenforced account", n)
 	}
 }
 

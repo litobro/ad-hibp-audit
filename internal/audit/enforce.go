@@ -324,17 +324,32 @@ func (r *runner) enforceFlag(a *account) error {
 	return nil
 }
 
-// enforceNoGrace adds a privileged account to the rotate group only, so its
-// password expires now.
+// enforceNoGrace expires a privileged account's password now (pwdLastSet =
+// 0, must change at next logon) and then adds it to the rotate group. A
+// pwdLastSet already 0 is not written again. If the write is denied or
+// fails the account is not added to the group and is recorded as
+// enforce_failed (retried next run).
 func (r *runner) enforceNoGrace(a *account) error {
 	g := a.user.GUID
+	orig := a.user.PwdLastSet
+	if a.flag != nil { // retry: keep the original from the first attempt
+		orig = a.flag.OrigPwdLastSet
+	}
+	if a.user.PwdLastSet != 0 {
+		if err := r.d.Dir.ExpirePasswordNow(r.ctx, g); err != nil {
+			code := "expire_failed"
+			if errors.Is(err, ad.ErrAccessDenied) {
+				code = "expire_denied"
+			} else {
+				r.ldapErr = true
+				r.sum.Errors++
+			}
+			return r.enforceFailed(a, orig, code)
+		}
+	}
 	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
 		r.ldapErr = true
 		r.sum.Errors++
-		orig := a.user.PwdLastSet
-		if a.flag != nil {
-			orig = a.flag.OrigPwdLastSet
-		}
 		return r.enforceFailed(a, orig, "group_add_failed")
 	}
 	now := r.now()
@@ -346,7 +361,7 @@ func (r *runner) enforceNoGrace(a *account) error {
 			return err
 		}
 	} else {
-		f = state.Flag{GUID: g, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: a.user.PwdLastSet,
+		f = state.Flag{GUID: g, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: orig,
 			ExpiresAt: now, Status: state.StatusFlagged}
 		if err := r.d.Ledger.Flag(f); err != nil {
 			return err
