@@ -38,11 +38,12 @@ const (
 	ReasonGroupVanished     = "group_vanished"     // rule: the registered group no longer resolves
 	ReasonDuplicateGroup    = "duplicate_group"    // rule: two rules name the same group
 	ReasonWriteFailed       = "write_failed"       // rule: an add or remove failed part way
+	ReasonIncludeEmpty      = "include_empty"      // rule: an include OU search returned no users
 	reasonCoverageUnknown   = "coverage_unknown"   // 1600: gaps could not be computed
 )
 
-// removalPercent is the share of the current group that may be removed in one
-// run when it is larger than max_removed_per_run.
+// removalPercent is the share of the group's current user members that may
+// be removed in one run when it is larger than max_removed_per_run.
 const removalPercent = 5
 
 // changeTolerance matches the audit's: the tool's own "-1" write lands at or
@@ -97,6 +98,12 @@ type runner struct {
 	dry       bool
 	wrote     bool // an AD write was attempted
 	eventErrs []error
+
+	// users is every user account in the domain, enabled or not, loaded
+	// once per run by allUsers. usersErr caches a failed load.
+	users    map[ad.GUID]ad.User
+	usersErr error
+	nonUser  int // direct members of shadow groups that are not users
 }
 
 // Run syncs every shadow rule of dom. It writes nothing to AD when dryRun is
@@ -168,6 +175,7 @@ func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, 
 
 	summary := map[string]string{
 		"added": strconv.Itoa(added), "removed": strconv.Itoa(removed), "dry_run": strconv.FormatBool(r.dry),
+		"non_user_members": strconv.Itoa(r.nonUser),
 	}
 	if coverageKnown {
 		res.Gaps, err = r.gaps(ctx, covered)
@@ -236,10 +244,16 @@ func (r *runner) resolveOUs(ctx context.Context, reg Registry, objs []state.Obje
 // nil when it could not be computed.
 func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous map[string]string, groups map[string]ad.GUID) (GroupResult, map[ad.GUID]bool) {
 	desired := map[ad.GUID]bool{}
+	includeEmpty := false
 	for _, ref := range rule.Include {
-		users, err := r.d.SearchUsers(ctx, ous[ref.OU], userFilter, rule.EnabledOnly)
+		users, err := r.d.SearchUsers(ctx, ous[ref.OU], userFilter, rule.OnlyEnabled())
 		if err != nil {
 			return GroupResult{Aborted: ReasonLDAPError}, nil
+		}
+		// A search that succeeds with no users (an ACL change, an emptied
+		// OU) would otherwise drain the group over successive runs.
+		if len(users) == 0 {
+			includeEmpty = true
 		}
 		for _, u := range users {
 			desired[u.GUID] = true
@@ -253,6 +267,10 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 		for _, u := range users {
 			delete(desired, u.GUID)
 		}
+	}
+
+	if includeEmpty {
+		return GroupResult{Aborted: ReasonIncludeEmpty}, desired
 	}
 
 	gg, ok := groups[rule.Group]
@@ -271,9 +289,20 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 		return GroupResult{Aborted: ReasonLDAPError}, desired
 	}
 
+	// Only user members are managed. Nested groups, computers and contacts
+	// are left alone: a PSO applies through a nested group, so removing one
+	// would drop all its users while counting as a single removal.
+	users, err := r.allUsers(ctx)
+	if err != nil {
+		return GroupResult{Aborted: ReasonLDAPError}, desired
+	}
 	current := map[ad.GUID]bool{}
 	for _, g := range members {
-		current[g] = true
+		if _, isUser := users[g]; isUser {
+			current[g] = true
+		} else {
+			r.nonUser++
+		}
 	}
 	var adds, removes []ad.GUID
 	for g := range desired {
@@ -326,21 +355,42 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 // gaps returns enabled users in the domain that no rule covers, leaving out
 // built-in and well-known accounts.
 func (r *runner) gaps(ctx context.Context, covered map[ad.GUID]bool) ([]ad.User, error) {
-	base := domainDN(r.dom.Name)
-	if base == "" {
-		return nil, errors.New("syncer: no domain name")
-	}
-	users, err := r.d.SearchUsers(ctx, base, userFilter, true)
+	users, err := r.allUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := []ad.User{}
 	for _, u := range users {
-		if !covered[u.GUID] && !wellKnown(u.SAM) {
+		if u.Enabled && !covered[u.GUID] && !wellKnown(u.SAM) {
 			out = append(out, u)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].GUID[:], out[j].GUID[:]) < 0 })
 	return out, nil
+}
+
+// allUsers returns every user account in the domain, enabled or disabled,
+// from one paged search per run. A failure is cached so every rule that needs
+// it aborts the same way.
+func (r *runner) allUsers(ctx context.Context) (map[ad.GUID]ad.User, error) {
+	if r.users != nil || r.usersErr != nil {
+		return r.users, r.usersErr
+	}
+	base := domainDN(r.dom.Name)
+	if base == "" {
+		r.usersErr = errors.New("syncer: no domain name")
+		return nil, r.usersErr
+	}
+	list, err := r.d.SearchUsers(ctx, base, userFilter, false)
+	if err != nil {
+		r.usersErr = err
+		return nil, err
+	}
+	r.users = make(map[ad.GUID]ad.User, len(list))
+	for _, u := range list {
+		r.users[u.GUID] = u
+	}
+	return r.users, nil
 }
 
 // wellKnown reports built-in accounts that no shadow rule is expected to

@@ -165,9 +165,13 @@ type Shadow struct {
 	Group            string  `yaml:"group"`
 	Include          []OURef `yaml:"include"`
 	Exclude          []OURef `yaml:"exclude"`
-	EnabledOnly      bool    `yaml:"enabled_only"`
+	EnabledOnly      *bool   `yaml:"enabled_only"` // nil until defaults: true
 	MaxRemovedPerRun int     `yaml:"max_removed_per_run"`
 }
+
+// OnlyEnabled reports whether the rule selects enabled users only. An omitted
+// enabled_only means true (design section 6.1); an explicit false is honoured.
+func (s Shadow) OnlyEnabled() bool { return s.EnabledOnly == nil || *s.EnabledOnly }
 
 // Audit configures the nightly audit.
 type Audit struct {
@@ -279,6 +283,10 @@ func (c *Config) applyDefaults() {
 			d.Policies.Rotate.MaxAge = "grace_days"
 		}
 		for j := range d.Shadow {
+			if d.Shadow[j].EnabledOnly == nil {
+				t := true
+				d.Shadow[j].EnabledOnly = &t
+			}
 			if d.Shadow[j].MaxRemovedPerRun == 0 {
 				d.Shadow[j].MaxRemovedPerRun = DefaultMaxRemovedPerRun
 			}

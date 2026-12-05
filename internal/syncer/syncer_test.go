@@ -136,7 +136,7 @@ func newEnv(t *testing.T) *env {
 			Group:            groupCN,
 			Include:          []config.OURef{{OU: staffOU}},
 			Exclude:          []config.OURef{{OU: svcOU}},
-			EnabledOnly:      true,
+			EnabledOnly:      ptrTrue(),
 			MaxRemovedPerRun: 50,
 		}},
 		Enforcement: config.Enforcement{Mode: "enforced"},
@@ -424,6 +424,7 @@ func TestSyncAbortsWhenUnregisteredOUDoesNotResolve(t *testing.T) {
 func TestSyncGroupProblemsAbortOnlyThatRule(t *testing.T) {
 	e := newEnv(t)
 	alice := e.user("alice", staffOU, true)
+	e.user("olivia", otherOU, true)
 	e.dom.Shadow = append(e.dom.Shadow,
 		config.Shadow{Group: "Never-Applied", Include: []config.OURef{{OU: otherOU}}, MaxRemovedPerRun: 50},
 		config.Shadow{Group: "Gone", Include: []config.OURef{{OU: otherOU}}, MaxRemovedPerRun: 50})
@@ -579,3 +580,101 @@ func TestSyncRegisterErrorStopsBeforeWrites(t *testing.T) {
 	}
 	noWrites(t, e.f)
 }
+
+func TestSyncLeavesNonUserMembers(t *testing.T) {
+	e := newEnv(t)
+	nested := e.f.AddGroup("CN=Nested,OU=Groups," + root)
+	computer := ad.GUID{0xC0, 1} // a member the user search does not return
+	e.f.AddMember(groupDN, nested)
+	e.f.AddMember(groupDN, computer)
+	// 1000 user members, 60 of them now out of scope: limit 50 (5% of the
+	// 1000 users is 50), so 60 removals abort. The non-user members must
+	// neither be removed nor count toward the 5% base.
+	for i := 0; i < 940; i++ {
+		e.f.AddMember(groupDN, e.user(fmt.Sprintf("in%04d", i), staffOU, true))
+	}
+	for i := 0; i < 60; i++ {
+		e.f.AddMember(groupDN, e.user(fmt.Sprintf("out%02d", i), otherOU, true))
+	}
+	// Pad with non-user members: if they counted, 5% of 1000+n would exceed 60.
+	for i := 0; i < 300; i++ {
+		g := ad.GUID{0xC1, byte(i >> 8), byte(i)}
+		e.f.AddMember(groupDN, g)
+	}
+	res, err := e.run(t, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonRemovalLimit {
+		t.Fatalf("non-user members widened the limit: %+v", gr)
+	}
+	noWrites(t, e.f)
+
+	// Within the limit: the users are removed, the non-users stay.
+	e2 := newEnv(t)
+	nested = e2.f.AddGroup("CN=Nested,OU=Groups," + root)
+	e2.f.AddMember(groupDN, nested)
+	e2.f.AddMember(groupDN, computer)
+	e2.user("alice", staffOU, true)
+	stale := e2.user("stale", otherOU, true)
+	e2.f.AddMember(groupDN, stale)
+	res, err = e2.run(t, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gr := res.PerGroup[groupCN]; gr.Removed != 1 || gr.Added != 1 || gr.Aborted != "" {
+		t.Fatalf("%+v", gr)
+	}
+	m := e2.members(t)
+	if !m[nested] || !m[computer] || m[stale] {
+		t.Fatalf("members %v", m)
+	}
+	if sum := e2.bus.byID(events.EvSyncSummary); len(sum) != 1 || sum[0].Fields["non_user_members"] != "2" {
+		t.Fatalf("1600 %+v", sum)
+	}
+}
+
+func TestSyncAbortsOnEmptyInclude(t *testing.T) {
+	e := newEnv(t)
+	e.dom.Shadow[0].Include = append(e.dom.Shadow[0].Include, config.OURef{OU: staffOU2})
+	e.user("alice", staffOU, true)
+	e.user("gone", staffOU2, false) // disabled: the enabled-only search returns 0
+	stale := e.user("stale", otherOU, true)
+	e.f.AddMember(groupDN, stale)
+	res, err := e.run(t, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noWrites(t, e.f)
+	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonIncludeEmpty || gr.Added != 0 || gr.Removed != 0 {
+		t.Fatalf("%+v", gr)
+	}
+	if ab := e.bus.byID(events.EvSyncAborted); len(ab) != 1 || ab[0].Fields["reason"] != ReasonIncludeEmpty {
+		t.Fatalf("1601 %+v", ab)
+	}
+}
+
+func TestSyncEnabledOnlyDefaultsTrue(t *testing.T) {
+	e := newEnv(t)
+	e.dom.Shadow[0].EnabledOnly = nil
+	e.user("alice", staffOU, true)
+	dis := e.user("dis", staffOU, false)
+	if _, err := e.run(t, false); err != nil {
+		t.Fatal(err)
+	}
+	if e.members(t)[dis] {
+		t.Fatal("disabled user added with enabled_only omitted")
+	}
+	f := false
+	e = newEnv(t)
+	e.dom.Shadow[0].EnabledOnly = &f
+	e.user("alice", staffOU, true)
+	dis = e.user("dis", staffOU, false)
+	if _, err := e.run(t, false); err != nil {
+		t.Fatal(err)
+	}
+	if !e.members(t)[dis] {
+		t.Fatal("explicit enabled_only: false not honoured")
+	}
+}
+func ptrTrue() *bool { b := true; return &b }

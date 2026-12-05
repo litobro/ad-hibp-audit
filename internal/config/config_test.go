@@ -155,3 +155,23 @@ func TestParseDuration(t *testing.T) {
 		t.Error("want error")
 	}
 }
+
+func TestShadowEnabledOnlyDefault(t *testing.T) {
+	c, err := loadMutated(t, "        enabled_only: true\n", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := c.Domain().Shadow[0]; s.EnabledOnly == nil || !*s.EnabledOnly || !s.OnlyEnabled() {
+		t.Fatalf("omitted enabled_only: %v", s.EnabledOnly)
+	}
+	c, err = loadMutated(t, "enabled_only: true", "enabled_only: false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := c.Domain().Shadow[0]; s.EnabledOnly == nil || *s.EnabledOnly || s.OnlyEnabled() {
+		t.Fatalf("explicit false not honoured: %v", s.EnabledOnly)
+	}
+	if !(Shadow{}).OnlyEnabled() {
+		t.Fatal("nil EnabledOnly must mean true")
+	}
+}
