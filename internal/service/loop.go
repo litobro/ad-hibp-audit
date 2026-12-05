@@ -257,6 +257,14 @@ func prevOccurrence(s schedule.Spec, now time.Time) time.Time {
 
 // emit builds and sends one event; a build failure is logged, never fatal.
 func emit(bus Emitter, logf func(string, ...any), id int, fields map[string]string) {
+	emitSev(bus, logf, id, 0, fields)
+}
+
+// alertSeverity is the email alert threshold (outputs.email.alerts).
+const alertSeverity = 7
+
+// emitSev is emit with the severity raised to sev (0 keeps the default).
+func emitSev(bus Emitter, logf func(string, ...any), id, sev int, fields map[string]string) {
 	if bus == nil {
 		return
 	}
@@ -266,6 +274,9 @@ func emit(bus Emitter, logf func(string, ...any), id int, fields map[string]stri
 			logf("event %d not emitted: %v", id, err)
 		}
 		return
+	}
+	if sev > e.Severity {
+		e.Severity = sev
 	}
 	bus.Emit(e)
 }

@@ -84,12 +84,17 @@ type SyncService struct {
 	gaps       *int
 	lastDigest time.Time
 	counts     map[int]int
+	// started is when the service started: with no nightly recorded, the
+	// stale-nightly alert counts from here.
+	started time.Time
+	// watchAlerted is when each nightly-watch condition last alerted.
+	watchAlerted map[string]time.Time
 }
 
 // NewSyncService wires the production dependencies.
 func NewSyncService(cfg *config.Config, p Paths, bus Bus, starter Starter, loc *time.Location, logf func(string, ...any)) *SyncService {
 	return &SyncService{
-		Cfg: cfg, Paths: p, Bus: bus, Starter: starter, Loc: loc, Logf: logf, Now: time.Now, Tracker: NewTracker(),
+		Cfg: cfg, Paths: p, Bus: bus, Starter: starter, Loc: loc, Logf: logf, Now: time.Now, Tracker: NewTracker(), started: time.Now(),
 		PickDC: ad.PickDC, OpenDir: ad.Open, SyncRun: syncer.Run,
 		UpdateStore: hashstore.Update, UpdateStoreWith: hashstore.UpdateWithOptions, Fetch: hibp.Fetch, FreeSpace: hashstore.FreeSpace,
 	}
@@ -123,6 +128,7 @@ func (s *SyncService) Jobs() []Job {
 		{Name: "sync", Spec: schedule.Hourly(), Run: s.syncJob},
 		{Name: "hashes", Spec: schedule.Daily(s.Cfg.Schedule.Hashes, s.Loc), Run: s.hashesJob, LastRun: s.lastStoreUpdate},
 		{Name: "start-audit", Spec: schedule.Daily(s.Cfg.Schedule.Audit, s.Loc), Window: &w, Run: s.startAuditJob, LastRun: s.lastNightly},
+		{Name: "nightly-watch", Spec: schedule.Hourly(), Run: s.nightlyWatchJob},
 	}
 	if s.Relay != nil {
 		jobs = append(jobs, Job{Name: "relay-alerts", Spec: schedule.Hourly(), Run: s.relayJob})
@@ -316,6 +322,51 @@ func (s *SyncService) hashesJobWith(ctx context.Context, allowUnreadable bool) e
 	return err
 }
 
+// nightlyWatchJob raises an alert (1302, severity 7) when the last nightly
+// audit is older than 24 hours plus the audit window's length, so a
+// silently failing audit service is noticed (design section 2: it must not
+// stop enforcing without anyone finding out). detail is nightly_stale, or
+// nightly_unknown when no nightly is recorded or the snapshot cannot be
+// read, counted then from the service start. Each condition alerts at most
+// once a day.
+func (s *SyncService) nightlyWatchJob(context.Context) error {
+	now := s.Now()
+	limit := 24*time.Hour + windowLength(s.Cfg.Domain().Audit.Window)
+	detail, base := "nightly_stale", time.Time{}
+	if snap, err := s.snapshot(); err == nil && snap != nil && !snap.LastNightly.IsZero() {
+		base = snap.LastNightly
+	} else {
+		detail, base = "nightly_unknown", s.started
+	}
+	if base.IsZero() || now.Sub(base) <= limit {
+		return nil
+	}
+	s.mu.Lock()
+	last, alerted := s.watchAlerted[detail]
+	if alerted && now.Sub(last) < 24*time.Hour {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.watchAlerted == nil {
+		s.watchAlerted = map[string]time.Time{}
+	}
+	s.watchAlerted[detail] = now
+	s.mu.Unlock()
+	emitSev(s, s.logf, events.EvRunMissedWindow, alertSeverity, map[string]string{
+		"job": "audit", "detail": detail, "duration": now.Sub(base).Round(time.Minute).String(),
+	})
+	return nil
+}
+
+// windowLength is the length of an "HH:MM-HH:MM" window, 0 if malformed.
+func windowLength(w string) time.Duration {
+	start, end, err := config.ParseWindow(strings.TrimSpace(w))
+	if err != nil {
+		return 0
+	}
+	return time.Duration((end-start+24*60)%(24*60)) * time.Minute
+}
+
 // lastStoreUpdate is when the current store finished downloading.
 func (s *SyncService) lastStoreUpdate() (time.Time, error) {
 	m, err := s.storeManifest()
@@ -365,6 +416,9 @@ func (s *SyncService) digestJob(context.Context) error {
 	}
 	if m, err := s.storeManifest(); err == nil {
 		d.StoreAge = now.Sub(m.Finished)
+	}
+	if snap, err := s.snapshot(); err == nil && snap != nil && !snap.LastNightly.IsZero() {
+		d.NightlyAge = now.Sub(snap.LastNightly)
 	}
 	return s.Bus.Digest(now, d)
 }

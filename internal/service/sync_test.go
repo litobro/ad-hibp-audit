@@ -157,7 +157,7 @@ func TestSyncJobsWiring(t *testing.T) {
 	for _, j := range e.svc.Jobs() {
 		names[j.Name] = j
 	}
-	if len(names) != 3 || names["sync"].Window != nil || names["start-audit"].Window == nil || names["hashes"].LastRun == nil || names["start-audit"].LastRun == nil {
+	if len(names) != 4 || names["nightly-watch"].Run == nil || names["sync"].Window != nil || names["start-audit"].Window == nil || names["hashes"].LastRun == nil || names["start-audit"].LastRun == nil {
 		t.Fatalf("jobs: %+v", names)
 	}
 	if got := names["start-audit"].Spec.Next(at(0, 0)); !got.Equal(at(1, 30)) {
@@ -496,5 +496,93 @@ func TestPipeJobUpdatesTheTracker(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("status does not show the pipe job: %+v", st.Jobs)
+	}
+}
+
+// TestNightlyWatchAlertsOncePerDay: a nightly audit older than 24h plus the
+// window length raises an alert, at most once a day per condition.
+func TestNightlyWatchAlertsOncePerDay(t *testing.T) {
+	e := newSyncEnv(t)
+	e.now = time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	e.svc.started = e.now
+	alerts := func() []events.Event { return e.bus.byID(events.EvRunMissedWindow) }
+	check := func() {
+		t.Helper()
+		if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A fresh nightly: nothing.
+	e.writeSnapNightly(t, e.now.Add(-8*time.Hour))
+	check()
+	if n := len(alerts()); n != 0 {
+		t.Fatalf("%d alerts for a fresh nightly", n)
+	}
+	// 24h + 4h window = 28h. At 27h: nothing; past 28h: one alert.
+	e.now = e.now.Add(19 * time.Hour) // 27h after the nightly
+	check()
+	if n := len(alerts()); n != 0 {
+		t.Fatalf("%d alerts inside the limit", n)
+	}
+	e.now = e.now.Add(2 * time.Hour) // 29h
+	check()
+	ev := alerts()
+	if len(ev) != 1 || ev[0].Fields["detail"] != "nightly_stale" || ev[0].Severity < 7 {
+		t.Fatalf("1302: %+v", ev)
+	}
+	// Hourly checks for the rest of the day stay quiet; the next day alerts again.
+	for i := 0; i < 23; i++ {
+		e.now = e.now.Add(time.Hour)
+		check()
+	}
+	if n := len(alerts()); n != 1 {
+		t.Fatalf("%d alerts within a day", n)
+	}
+	e.now = e.now.Add(time.Hour)
+	check()
+	if n := len(alerts()); n != 2 {
+		t.Fatalf("%d alerts after a day, want 2", n)
+	}
+}
+
+func TestNightlyWatchWithoutSnapshot(t *testing.T) {
+	e := newSyncEnv(t)
+	e.now = time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	e.svc.started = e.now
+	// No snapshot: counted from the service start, so a new install is not
+	// alarmed before its first night.
+	if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.bus.byID(events.EvRunMissedWindow)); n != 0 {
+		t.Fatalf("%d alerts at start", n)
+	}
+	e.now = e.now.Add(29 * time.Hour)
+	if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev := e.bus.byID(events.EvRunMissedWindow); len(ev) != 1 || ev[0].Fields["detail"] != "nightly_unknown" || ev[0].Severity < 7 {
+		t.Fatalf("1302: %+v", ev)
+	}
+}
+
+func TestDigestShowsNightlyAge(t *testing.T) {
+	e := newSyncEnv(t)
+	e.now = time.Date(2026, 12, 4, 5, 0, 0, 0, time.UTC)
+	e.writeSnapNightly(t, e.now.Add(-3*time.Hour))
+	if err := e.svc.digestJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.bus.digests[0]; d.NightlyAge != 3*time.Hour {
+		t.Fatalf("nightly age %v", d.NightlyAge)
+	}
+}
+
+func (e *syncEnv) writeSnapNightly(t *testing.T, last time.Time) {
+	t.Helper()
+	snap := state.Snapshot{Version: state.SnapshotVersion, WrittenAt: last, Mode: state.ModeReportOnly,
+		LastNightly: last, OpenFlags: []state.SnapshotFlag{}}
+	if err := state.WriteSnapshot(e.svc.Paths.Snapshot(), snap, nil); err != nil {
+		t.Fatal(err)
 	}
 }

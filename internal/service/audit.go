@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -57,6 +58,8 @@ type AuditService struct {
 	PrevManifest func(root string) (*hashstore.Manifest, error)
 	OpenLedger   func(path string) (*state.AuditDB, error)
 	Run          func(ctx context.Context, d audit.Deps, kind audit.RunKind) (audit.Summary, error)
+	// Getenv reads the process environment (GOTRACEBACK).
+	Getenv func(string) string
 	// PrepareSnapshot adjusts the temporary snapshot file before it replaces
 	// snapshot.json (on Windows: grants the sync gMSA read on that file
 	// only). Nil does nothing.
@@ -74,6 +77,7 @@ func NewAuditService(cfg *config.Config, p Paths, bus Emitter, loc *time.Locatio
 		PrevManifest: hashstore.PreviousManifest,
 		OpenLedger:   func(path string) (*state.AuditDB, error) { return state.OpenAudit(path, false) },
 		Run:          audit.Run,
+		Getenv:       os.Getenv,
 		PrepareSnapshot: func(tmp string) error {
 			return grantSnapshotRead(tmp, cfg.Domain().Identities.Sync.GMSA)
 		},
@@ -89,6 +93,12 @@ func (a *AuditService) logf(format string, args ...any) {
 // RunOnce decides Nightly or Recheck from the window and the ledger, runs it
 // and returns. Start arguments play no part (design section 5.2).
 func (a *AuditService) RunOnce(ctx context.Context) error {
+	if a.Getenv != nil {
+		if tb := a.Getenv("GOTRACEBACK"); tracebackUnsafe(tb) {
+			return a.setupFailed("traceback", "traceback_unsafe",
+				fmt.Errorf("GOTRACEBACK=%s hands a crash to Windows Error Reporting, which can write a dump holding hash material; refusing to run", strings.TrimSpace(tb)))
+		}
+	}
 	dom := a.Cfg.Domain()
 	now := a.Now()
 	w := AuditWindow(dom, a.Loc)
@@ -108,12 +118,12 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 
 	ledger, err := a.OpenLedger(a.Paths.AuditDB())
 	if err != nil {
-		return a.setupFailed("ledger", fmt.Errorf("open audit.db: %w", err))
+		return a.setupFailed("ledger", "", fmt.Errorf("open audit.db: %w", err))
 	}
 	defer ledger.Close()
 	last, err := ledger.LastNightly()
 	if err != nil {
-		return a.setupFailed("ledger", fmt.Errorf("read last nightly: %w", err))
+		return a.setupFailed("ledger", "", fmt.Errorf("read last nightly: %w", err))
 	}
 	kind, _ := decideKind(w, schedule.Daily(a.Cfg.Schedule.Audit, a.Loc), now, last)
 	if forced {
@@ -123,21 +133,22 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 
 	dc, err := a.PickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
 	if err != nil {
-		return a.setupFailed("dc", fmt.Errorf("pick DC: %w", err))
+		return a.setupFailed("dc", "", fmt.Errorf("pick DC: %w", err))
 	}
 	dir, err := a.OpenDir(ctx, dc, dom.Name)
 	if err != nil {
-		return a.setupFailed("ldap", fmt.Errorf("connect %s: %w", dc, err))
+		return a.setupFailed("ldap", "", fmt.Errorf("connect %s: %w", dc, err))
 	}
 	defer dir.Close()
 
 	rotateDN, scopeDNs, err := resolveGroups(ctx, dir, dom)
 	if errors.Is(err, ad.ErrNotFound) || errors.Is(err, ad.ErrAmbiguous) {
-		emit(a.Bus, a.logf, events.EvStoreInvalid, map[string]string{"job": "audit", "detail": "group_not_found"})
-		return a.setupFailed("groups", err)
+		// A renamed or duplicated group stops the audit until the config
+		// names it again.
+		return a.setupFailed("groups", "group_not_found", err)
 	}
 	if err != nil {
-		return a.setupFailed("groups", err)
+		return a.setupFailed("groups", "", err)
 	}
 
 	store, err := a.OpenStore(a.Paths.Root)
@@ -154,7 +165,7 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	if store != nil {
 		repl, err = a.openReplicator(ctx, dir, dc, dom)
 		if err != nil {
-			return a.setupFailed("drsr", err)
+			return a.setupFailed("drsr", "", err)
 		}
 		defer repl.Close()
 	}
@@ -243,13 +254,31 @@ func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc 
 	return repl, nil
 }
 
-// setupFailed emits 1001 for a run that could not start and returns err.
-func (a *AuditService) setupFailed(stage string, err error) error {
+// setupFailed reports a run that could not start: an alert-severity 1300
+// (detail, or setup_<stage> when empty), which the sync service relays by
+// email, then 1001. It returns err.
+func (a *AuditService) setupFailed(stage, detail string, err error) error {
 	a.logf("audit: %v", err)
+	if detail == "" {
+		detail = "setup_" + stage
+	}
+	emitSev(a.Bus, a.logf, events.EvStoreInvalid, alertSeverity, map[string]string{"job": "audit", "detail": detail})
 	emit(a.Bus, a.logf, events.EvJobEnd, map[string]string{
 		"job": "audit", "outcome": "failed", "reason": "setup_" + stage, "partial": "true",
 	})
 	return err
+}
+
+// tracebackUnsafe reports a GOTRACEBACK setting under which the Go runtime
+// raises a crash to the operating system (crash) or to Windows Error
+// Reporting (wer), either of which can write a memory dump of the audit
+// process. Every other setting prints a traceback and exits.
+func tracebackUnsafe(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "crash", "wer":
+		return true
+	}
+	return false
 }
 
 // resolveGroups finds the rotate group and the scope groups by their

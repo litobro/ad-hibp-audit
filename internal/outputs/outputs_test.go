@@ -241,10 +241,11 @@ func TestEmailAlertOnSeverity7(t *testing.T) {
 
 func TestDigestNamesFalse(t *testing.T) {
 	d := DigestData{
-		Counts:   map[int]int{1100: 2, 1102: 1},
-		Accounts: map[int][]string{1100: {"alice", "bob"}, 1102: {"carol"}},
-		StoreAge: 30 * time.Hour,
-		NextRuns: map[string]time.Time{"audit": time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)},
+		Counts:     map[int]int{1100: 2, 1102: 1},
+		Accounts:   map[int][]string{1100: {"alice", "bob"}, 1102: {"carol"}},
+		StoreAge:   30 * time.Hour,
+		NightlyAge: 5 * time.Hour,
+		NextRuns:   map[string]time.Time{"audit": time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)},
 	}
 	now := time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC)
 
@@ -268,6 +269,9 @@ func TestDigestNamesFalse(t *testing.T) {
 	}
 	if !strings.Contains(m[0], "1100 Account flagged: 2") {
 		t.Fatalf("counts missing: %s", m[0])
+	}
+	if !strings.Contains(m[0], "Last nightly audit: 5h ago") {
+		t.Fatalf("nightly age missing: %s", m[0])
 	}
 
 	f2 := newFakeSMTP(t)

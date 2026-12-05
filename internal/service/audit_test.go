@@ -326,3 +326,59 @@ func TestOpenReplicatorUsesOwnGMSAKey(t *testing.T) {
 		t.Fatal("opened with an unreadable blob")
 	}
 }
+
+// TestAuditSetupFailuresAlert: every setup failure is an alert (severity 7
+// or more) the sync service relays by email, not only a 1001.
+func TestAuditSetupFailuresAlert(t *testing.T) {
+	cases := []struct {
+		name   string
+		break_ func(e *auditEnv)
+		detail string
+	}{
+		{"ledger", func(e *auditEnv) {
+			e.svc.OpenLedger = func(string) (*state.AuditDB, error) { return nil, errors.New("locked") }
+		}, "setup_ledger"},
+		{"dc", func(e *auditEnv) {
+			e.svc.PickDC = func(context.Context, string, string, []string) (string, error) { return "", errors.New("no DC") }
+		}, "setup_dc"},
+		{"ldap", func(e *auditEnv) {
+			e.svc.OpenDir = func(context.Context, string, string) (ad.Directory, error) { return nil, errors.New("bind failed") }
+		}, "setup_ldap"},
+		{"groups", func(e *auditEnv) { e.svc.Cfg.Domains[0].Audit.Scope = []string{"PSO-Missing"} }, "group_not_found"},
+		{"traceback", func(e *auditEnv) {
+			e.svc.Getenv = func(k string) string {
+				if k == "GOTRACEBACK" {
+					return "crash"
+				}
+				return ""
+			}
+		}, "traceback_unsafe"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuditEnv(t)
+			c.break_(e)
+			if err := e.svc.RunOnce(context.Background()); err == nil {
+				t.Fatal("RunOnce succeeded")
+			}
+			if len(e.kinds) != 0 {
+				t.Fatal("audit.Run called")
+			}
+			ev := e.bus.byID(events.EvStoreInvalid)
+			if len(ev) != 1 || ev[0].Fields["detail"] != c.detail || ev[0].Severity < 7 {
+				t.Fatalf("1300: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestTracebackUnsafe(t *testing.T) {
+	for v, want := range map[string]bool{
+		"": false, "none": false, "single": false, "all": false, "system": false, "2": false,
+		"crash": true, "wer": true, "CRASH": true, " wer ": true,
+	} {
+		if got := tracebackUnsafe(v); got != want {
+			t.Errorf("tracebackUnsafe(%q) = %v, want %v", v, got, want)
+		}
+	}
+}

@@ -29,6 +29,9 @@ type DigestData struct {
 	Accounts map[int][]string
 	// StoreAge is the age of the current hash store.
 	StoreAge time.Duration
+	// NightlyAge is the time since the last completed nightly audit; zero
+	// means none is recorded.
+	NightlyAge time.Duration
 	// NextRuns maps a job name to its next scheduled run.
 	NextRuns map[string]time.Time
 }
@@ -215,6 +218,11 @@ func (s *emailSink) digestBody(now time.Time, d DigestData) string {
 		}
 	}
 	fmt.Fprintf(&b, "\nHash store age: %s\n", d.StoreAge.Round(time.Hour))
+	if d.NightlyAge > 0 {
+		fmt.Fprintf(&b, "Last nightly audit: %dh ago\n", int(d.NightlyAge.Round(time.Hour)/time.Hour))
+	} else {
+		b.WriteString("Last nightly audit: none recorded\n")
+	}
 	if len(d.NextRuns) > 0 {
 		b.WriteString("\nUpcoming runs\n")
 		jobs := make([]string, 0, len(d.NextRuns))
