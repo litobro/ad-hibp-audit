@@ -3,6 +3,7 @@ package drsr
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/oiweiwei/go-msrpc/midl/uuid"
@@ -62,4 +63,42 @@ func TestKRB5ConfigInMemory(t *testing.T) {
 	if len(c.Realms) != 1 || len(c.Realms[0].KDC) != 1 || c.Realms[0].KDC[0] != "dc1.corp.contoso.com:88" {
 		t.Fatalf("realms %+v", c.Realms)
 	}
+}
+
+type ctxKey struct{}
+
+func TestMergeCancel(t *testing.T) {
+	base := context.WithValue(context.Background(), ctxKey{}, "sec")
+	call, cancelCall := context.WithCancel(context.Background())
+	c, stop := mergeCancel(base, call)
+	defer stop()
+	if c.Value(ctxKey{}) != "sec" {
+		t.Fatal("base values lost")
+	}
+	if c.Err() != nil {
+		t.Fatal("premature cancel")
+	}
+	cancelCall()
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("per-call cancel not propagated")
+	}
+}
+
+func TestMergeCancelDeadlineAndBaseIndependent(t *testing.T) {
+	base, cancelBase := context.WithCancel(context.Background())
+	call, cc := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cc()
+	c, stop := mergeCancel(base, call)
+	defer stop()
+	if _, ok := c.Deadline(); !ok {
+		t.Fatal("deadline not inherited")
+	}
+	<-c.Done()
+	// A finished call must not cancel the replicator-owned base.
+	if base.Err() != nil {
+		t.Fatal("base cancelled by call")
+	}
+	cancelBase()
 }
