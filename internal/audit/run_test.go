@@ -1724,3 +1724,61 @@ func TestRunReconnectFailureWritesNothing(t *testing.T) {
 		t.Fatal("backlog used up by a run that wrote nothing")
 	}
 }
+
+// --- store baseline kept by the audit (M-3) ---
+
+func TestRunRecordsStoreBaseline(t *testing.T) {
+	e := newEnv(t)
+	e.mustRun(Nightly)
+	b, ok, err := e.ledger.StoreBaseline()
+	cur := e.store.Manifest()
+	if err != nil || !ok || b.Version != cur.Version || b.Count != cur.Count || b.PrefixBits != cur.PrefixBits {
+		t.Fatalf("baseline %+v %v %v, want the accepted store", b, ok, err)
+	}
+	e.mustRun(Nightly) // the same store again is accepted
+}
+
+func TestRunStoreBaselineNotRecordedOnRefusal(t *testing.T) {
+	e := newEnv(t)
+	e.clock.now = runNow.Add(8 * 24 * time.Hour) // stale
+	if _, err := e.run(Nightly); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, ok, _ := e.ledger.StoreBaseline(); ok {
+		t.Fatal("baseline recorded for a refused store")
+	}
+}
+
+// A sync identity that points hashes\previous at a small manifest cannot
+// lower the shrink baseline: the audit compares with its own record.
+func TestRunShrinkCheckedAgainstAuditBaseline(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 3)
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	cur := e.store.Manifest()
+	if err := e.ledger.SetStoreBaseline(state.StoreBaseline{Version: "20261202T001500Z",
+		Count: cur.Count * 10, PrefixBits: cur.PrefixBits, At: runNow.Add(-24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	small := cur
+	small.Count = cur.Count / 2
+	small.Version = "20261202T001500Z"
+	e.deps.PrevManifest = &small // passes the hashes\previous check
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "invalid")
+	if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("flag cleared with a shrunk store: %+v", f)
+	}
+}
+
+func TestRunStoreOlderThanAuditBaseline(t *testing.T) {
+	e := newEnv(t)
+	cur := e.store.Manifest()
+	if err := e.ledger.SetStoreBaseline(state.StoreBaseline{Version: "20261204T001500Z",
+		Count: cur.Count, PrefixBits: cur.PrefixBits, At: runNow}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "rollback")
+}

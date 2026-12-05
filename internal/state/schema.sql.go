@@ -74,4 +74,15 @@ UPDATE mode SET backlog_done = 1 WHERE mode = 'enforced' OR EXISTS (SELECT 1 FRO
 -- audit service uses it to pick Nightly or Recheck; the sync service reads it
 -- to detect a missed nightly start.
 ALTER TABLE mode ADD COLUMN last_nightly INTEGER NOT NULL DEFAULT 0;
+`, `
+-- The last hash store the audit accepted. The 90% shrink check and the
+-- rollback check compare against this row, which only the audit writes,
+-- rather than against hashes\previous, which the sync identity controls.
+CREATE TABLE store_baseline (
+	id          INTEGER PRIMARY KEY CHECK (id = 1),
+	version     TEXT NOT NULL,
+	count       INTEGER NOT NULL,
+	prefix_bits INTEGER NOT NULL,
+	accepted_at INTEGER NOT NULL
+);
 `}

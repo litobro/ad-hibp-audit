@@ -105,6 +105,11 @@ func validate(cur Manifest, prev *Manifest, full bool) error {
 	return checkOrder(ntlm, idx, cur.Count, cur.PrefixBits, full)
 }
 
+// CheckCount applies only the count checks of Validate (empty, too large,
+// prefix width changed, under 90% of prev) without reading the files. The
+// audit uses it against its own record of the last accepted store.
+func CheckCount(cur Manifest, prev *Manifest) error { return checkCount(cur, prev) }
+
 // checkCount rejects an empty store, one too large for its index, one that
 // shrank below 90% of prev, and one whose prefix width differs from prev.
 func checkCount(cur Manifest, prev *Manifest) error {

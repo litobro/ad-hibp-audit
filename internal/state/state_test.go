@@ -351,3 +351,29 @@ func TestJournalModes(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreBaseline(t *testing.T) {
+	a, p := newAudit(t)
+	if _, ok, err := a.StoreBaseline(); err != nil || ok {
+		t.Fatalf("initial: %v %v", ok, err)
+	}
+	at := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	b := StoreBaseline{Version: "20261203T001500Z", Count: 1_000_000_000, PrefixBits: 20, At: at}
+	if err := a.SetStoreBaseline(b); err != nil {
+		t.Fatal(err)
+	}
+	b.Version, b.Count = "20261204T001500Z", 1_000_000_001
+	if err := a.SetStoreBaseline(b); err != nil { // replaces the one row
+		t.Fatal(err)
+	}
+	a.Close()
+	a, err := OpenAudit(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	got, ok, err := a.StoreBaseline()
+	if err != nil || !ok || got.Version != b.Version || got.Count != b.Count || got.PrefixBits != 20 || !got.At.Equal(at) {
+		t.Fatalf("got %+v %v %v", got, ok, err)
+	}
+}

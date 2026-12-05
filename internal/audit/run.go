@@ -58,6 +58,8 @@ type Deps struct {
 	Store *hashstore.Store
 	// PrevManifest and PrevErr are the results of hashstore.PreviousManifest
 	// for the store root. Both nil means no previous store is recorded.
+	// Once the ledger holds a store baseline (the last store this audit
+	// accepted), the store is also checked against that.
 	PrevManifest *hashstore.Manifest
 	PrevErr      error
 	Ledger       *state.AuditDB
@@ -191,6 +193,9 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 		return r.finish(ErrStoreInvalid)
 	}
 
+	if err := r.recordStoreBaseline(); err != nil {
+		return r.finish(err)
+	}
 	if err := r.load(); err != nil {
 		return r.finish(err)
 	}
@@ -272,6 +277,22 @@ func (r *runner) checkStore() string {
 	if prev != nil && notNewer(cur.Version, prev.Version) {
 		return "rollback"
 	}
+	// The audit's own record of the last accepted store (M-3): the sync
+	// identity writes hashes\previous, so it must not be able to lower
+	// the shrink baseline. No row (first run): the checks above stand.
+	base, ok, err := r.d.Ledger.StoreBaseline()
+	if err != nil {
+		return "baseline_unreadable"
+	}
+	if ok {
+		bm := hashstore.Manifest{Version: base.Version, Count: base.Count, PrefixBits: base.PrefixBits}
+		if err := hashstore.CheckCount(cur, &bm); err != nil {
+			return "invalid"
+		}
+		if cur.Version != base.Version && notNewer(cur.Version, base.Version) {
+			return "rollback"
+		}
+	}
 	if r.d.MaxStoreAge <= 0 {
 		return "max_age_unset"
 	}
@@ -283,6 +304,18 @@ func (r *runner) checkStore() string {
 		return "stale"
 	}
 	return ""
+}
+
+// recordStoreBaseline stores the store that just passed checkStore as the
+// audit's shrink and rollback baseline.
+func (r *runner) recordStoreBaseline() error {
+	m := r.d.Store.Manifest()
+	if err := r.d.Ledger.SetStoreBaseline(state.StoreBaseline{
+		Version: m.Version, Count: m.Count, PrefixBits: m.PrefixBits, At: r.now(),
+	}); err != nil {
+		return fmt.Errorf("audit: recording the store baseline: %w", err)
+	}
+	return nil
 }
 
 // bootstrapOK decides whether a store with no recorded previous version may

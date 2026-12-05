@@ -370,3 +370,39 @@ func (a *AuditDB) SetLastNightly(t time.Time) error {
 	_, err := a.db.Exec(`UPDATE mode SET last_nightly = ? WHERE id = 1`, ts(t))
 	return err
 }
+
+// StoreBaseline is the last hash store the audit accepted.
+type StoreBaseline struct {
+	Version    string
+	Count      uint64
+	PrefixBits int
+	At         time.Time // when the audit accepted it
+}
+
+// StoreBaseline returns the recorded baseline; ok is false when none has
+// been recorded (first run).
+func (a *AuditDB) StoreBaseline() (b StoreBaseline, ok bool, err error) {
+	var count, at int64
+	err = a.db.QueryRow(`SELECT version, count, prefix_bits, accepted_at FROM store_baseline WHERE id = 1`).
+		Scan(&b.Version, &count, &b.PrefixBits, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return StoreBaseline{}, false, nil
+	}
+	if err != nil {
+		return StoreBaseline{}, false, err
+	}
+	if count < 0 {
+		return StoreBaseline{}, false, fmt.Errorf("state: store baseline count %d is negative", count)
+	}
+	b.Count, b.At = uint64(count), fromTS(at)
+	return b, true, nil
+}
+
+// SetStoreBaseline records b as the last accepted store.
+func (a *AuditDB) SetStoreBaseline(b StoreBaseline) error {
+	_, err := a.db.Exec(`INSERT INTO store_baseline (id, version, count, prefix_bits, accepted_at) VALUES (1, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET version = excluded.version, count = excluded.count,
+		prefix_bits = excluded.prefix_bits, accepted_at = excluded.accepted_at`,
+		b.Version, int64(b.Count), b.PrefixBits, ts(b.At))
+	return err
+}
