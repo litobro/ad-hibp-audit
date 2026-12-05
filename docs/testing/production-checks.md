@@ -110,8 +110,9 @@ need more care than check 1. For every one of them:
   hashes is what a DCSync attack looks like, and the audit identity will raise
   the same alerts. Give them the host name, the audit gMSA name, the time window
   and the check number.
-- Use disabled or dedicated test accounts only. The one exception is check 5,
-  which needs a single enabled dedicated test user (see there).
+- Use dedicated test accounts only, locked down and disabled again afterwards.
+  Checks 2 and 5 need enabled test users (the audit skips disabled accounts);
+  see each check for the lock-down.
 - Run with enforcement `report-only` unless the check says otherwise.
 - Use test names that cannot be mistaken for production: `gmsa-hibp-tst*` for
   gMSAs, `PSO-Test-*` for groups and PSOs, and a test OU such as
@@ -120,81 +121,77 @@ need more care than check 1. For every one of them:
   repository does not keep results.
 - If a check fails, stop. Do not carry on to the next one.
 
-## Check 2: replication against the real domain
+## Check 2: replication through the audit service, report-only
 
-Proves that the audit identity can replicate one account at a time, decrypt
-`unicodePwd`, and get the same NT hash as a known test password. It uses the
-integration test in `internal/drsr`.
+Proves that the installed audit service can replicate accounts, decrypt
+`unicodePwd` and match it against the store, and that it re-authenticates on
+every run. It uses the real service and the real CLI. Nothing is derived or run
+by hand as the gMSA.
 
 Requirements:
 
-- Check 1 passed.
-- The test audit gMSA (for example `gmsa-hibp-tst`) holds *Replicating
-  Directory Changes* and *Replicating Directory Changes All* on the domain
-  head. Grant them by hand for this check; `apply` does it for the real
-  identity in check 3.
-- At least two disabled test users in the test OU with known passwords.
-- A Go toolchain on a build machine (not on the tier-0 host).
+- Check 1 passed, and check 3's `init`, `plan` and `apply` are done, so the
+  services exist. Run this check after check 3, even though it is numbered
+  first. Check 3's smoke tests need not be finished.
+- The audit scope is limited to the test OU, and enforcement is `report-only`
+  (the default after `init`). Confirm with `adhibp status`.
+- A current hash store (`adhibp run hashes -m "production check 2"` and wait for
+  it to finish).
+- Two **enabled**, dedicated test users in the test OU. The audit skips
+  disabled accounts, so disabled users would prove nothing. Lock both down for
+  the duration:
+  - logon hours set to none (the KDC also refuses Kerberos outside logon hours);
+  - no group memberships beyond the baseline group the sync adds;
+  - "Account is sensitive and cannot be delegated" set.
+- Test user A has a known-breached password of at least 15 characters that the
+  baseline PSO accepts. If the PSO rejects every breached password you try,
+  temporarily relax the **test** PSO, not a production one. Test user B has a
+  long random password.
+- The SOC has been told (see above).
 
 ### Steps
 
-1. Build the test binary and copy it to the host:
+1. Run the first audit:
 
    ```
-   GOOS=windows go test -c -tags integration -o drsr-it.test.exe ./internal/drsr/
+   adhibp run audit --outside-window -m "production check 2"
    ```
 
-2. The test reads its settings from environment variables. All six must be
-   set, or the test skips itself:
-
-   | Variable | Value |
-   |---|---|
-   | `ADHIBP_IT_SERVER` | DC host name |
-   | `ADHIBP_IT_REALM` | `corp.contoso.com` |
-   | `ADHIBP_IT_PRINCIPAL` | the test gMSA's sAMAccountName |
-   | `ADHIBP_IT_AES256_HEX` | the gMSA's AES256 key, 64 hex characters |
-   | `ADHIBP_IT_USER_GUID` | objectGUID of one test user |
-   | `ADHIBP_IT_KNOWN_PASSWORD` | that user's password |
-
-   The key and the password are secrets. Do not put them in a script that is
-   kept, in shell history or in a ticket. Remove them when the check is done.
-
-3. Run the binary as the test gMSA, for example from a one-shot scheduled task
-   whose principal is the gMSA (`-LogonType Password`), with the output
-   redirected to a file the gMSA can write:
+   Wait for `adhibp-audit` to stop (`adhibp status`, or the 1001 event).
+2. Look at the result:
+   - the report in `<root>\reports\` has a line for each test user;
+   - `adhibp status <user A>` shows an open flag from the audit snapshot;
+   - `adhibp status <user B>` shows "not flagged".
+3. Check the directory. User A is **not** in the rotate group and its
+   `pwdLastSet` is unchanged: report-only mode changes nothing.
+4. Run a second audit the same way, without restarting any service:
 
    ```
-   drsr-it.test.exe -test.run TestReplicateTestAccount -test.v
+   adhibp run audit --outside-window -m "production check 2, second run"
    ```
 
-4. Repeat with the second test user's GUID and password. Also repeat once
-   with a test user whose password has never been set, if you can create one.
-5. Re-authentication and cleanup. Run the whole test twice in a row, then run
-   two audits back to back in one service process (`adhibp run audit
-   --outside-window -m "check 2"`, wait for it to stop, repeat). Both must
-   succeed. This shows that each run opens a new Replicator and
-   re-authenticates, that the key slice is cleared after `Open`, and that no
-   credential is left behind once `Open`'s context is cancelled.
+   It must also succeed. This shows that each run re-authenticates.
+5. Check the report lines for every in-scope account. None may show an
+   unexpected `no_password`. If a test user does, its `unicodePwd` was not
+   replicated; stop.
 
 ### Pass and fail
 
-- Pass: the test prints `match: true` for every test account.
-- Pass: every replicated test account has `unicodePwd`. A missing attribute
-  fails the test (`has=false`); it must never be a silent skip. Check this for
-  each account you run.
-- Pass: the second back-to-back audit gets the same results as the first, with
-  no authentication error in the Application log (source `adhibp`).
-- Fail: `match: false`, a missing `unicodePwd`, `access denied` or a
-  replication error. Stop and report back. A `match: false` means the hash
-  decryption is wrong; do not go on, because every later check depends on it.
-
-The test prints no hash and no key.
+- Pass: user A is reported as breached with no group change; user B is not
+  flagged; each `run audit --outside-window` produced one 1900 event with
+  `detail=outside_window`, and both runs ended with 1001 and no replication
+  error; no `no_password` for in-scope accounts.
+- Fail: A not reported as breached (the hash did not match, or the password is
+  not in the store), a replication or authentication error, a `no_password` on
+  a test user, a group change, or a second run that fails. Stop and report
+  back: later checks depend on this.
 
 ### Cleanup
 
-Delete `drsr-it.test.exe` and the scheduled task, clear the environment
-variables, and remove the replication rights from the test gMSA if you will not
-run check 3 straight away.
+Disable both test users, or reset A to a random password and then disable it.
+Restore any PSO setting you relaxed. Remove the logon-hours restriction only if
+you will reuse the accounts.
+
 
 ## Check 3: init, plan and apply with test names
 
@@ -204,7 +201,7 @@ trust each other.
 
 Requirements:
 
-- Check 2 passed.
+- Check 1 passed.
 - A Domain Admin (or delegated) account for `apply`, and an elevated prompt on
   the host.
 - A test OU with a few disabled test users, and `PSO-Test-*` group names.
@@ -308,7 +305,7 @@ the only one that runs with enforcement `enforced`.
 
 Requirements:
 
-- Check 3 passed.
+- Checks 2 and 3 passed.
 - One enabled, dedicated test user in the test OU, with a password you know is
   in HIBP (a well-known breached password). The user must not be privileged,
   must not have an SPN and must not have *password never expires*.
@@ -409,3 +406,13 @@ Do this only after checks 1 to 6 pass.
 5. After a few stable weeks, delete the v1 tasks.
 
 Record the dates, results and alert IDs for every step in your change record.
+
+## Appendix: developer integration test (not for production hosts)
+
+`internal/drsr` has an integration test, `TestReplicateTestAccount`, built with
+`-tags integration`. It replicates one test account directly and compares the
+result with a known password. It needs the test gMSA's key and a known
+password in environment variables, so it is **not** part of the production
+checks and must not be run on a production host. Use it only in a lab domain
+with throwaway accounts. This document gives no way to obtain the key; the
+test skips itself if its variables are unset.
