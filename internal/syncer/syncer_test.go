@@ -262,15 +262,19 @@ func TestSyncDryRunWritesNothing(t *testing.T) {
 	}
 }
 
-func TestSyncReportOnlyModeRunsDry(t *testing.T) {
+// TestSyncConfigModeIsOnlyASeed: the config's enforcement.mode does not make
+// the sync dry. The caller decides from the audit ledger's mode.
+func TestSyncConfigModeIsOnlyASeed(t *testing.T) {
 	e := newEnv(t)
 	e.dom.Enforcement.Mode = "report-only"
-	e.user("alice", staffOU, true)
+	alice := e.user("alice", staffOU, true)
 	if _, err := e.run(t, false); err != nil {
 		t.Fatal(err)
 	}
-	noWrites(t, e.f)
-	if sum := e.bus.byID(events.EvSyncSummary); len(sum) != 1 || sum[0].Fields["dry_run"] != "true" {
+	if !e.members(t)[alice] {
+		t.Fatal("a report-only config made the sync dry")
+	}
+	if sum := e.bus.byID(events.EvSyncSummary); len(sum) != 1 || sum[0].Fields["dry_run"] != "false" {
 		t.Fatalf("1600 %+v", sum)
 	}
 }

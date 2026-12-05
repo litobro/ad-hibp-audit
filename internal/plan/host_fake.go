@@ -28,7 +28,9 @@ type FakeHost struct {
 	// InitRace, when set, runs inside InitDatabase between creating the
 	// file and SQLite opening it (to simulate a gMSA racing apply).
 	InitRace func(h *FakeHost, path string)
-	nextID   int
+	// Seeds records the enforcement mode each audit database was created with.
+	Seeds  map[string]string
+	nextID int
 	// Calls records state-changing calls in order.
 	Calls []string
 }
@@ -141,7 +143,7 @@ func (h *FakeHost) observe(path string) initObservation {
 // InitDatabase follows the Windows sequence: create with CREATE_NEW,
 // observe, let SQLite open (InitRace runs here), observe again, and apply
 // checkInit to both observations.
-func (h *FakeHost) InitDatabase(path string, kind DBKind) error {
+func (h *FakeHost) InitDatabase(path string, kind DBKind, seedMode string) error {
 	h.mu.Lock()
 	if _, ok := h.Paths[path]; ok {
 		h.mu.Unlock()
@@ -161,6 +163,12 @@ func (h *FakeHost) InitDatabase(path string, kind DBKind) error {
 		return err
 	}
 	h.Calls = append(h.Calls, "init-db:"+path)
+	if kind == DBAudit {
+		if h.Seeds == nil {
+			h.Seeds = map[string]string{}
+		}
+		h.Seeds[path] = seedMode
+	}
 	return nil
 }
 

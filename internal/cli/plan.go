@@ -48,6 +48,7 @@ func runPlan(args []string, e *env) int {
 	if err := p.Render(e.out); err != nil {
 		return e.finish("plan", err)
 	}
+	warnModeMismatch(e.out, &c, cfg.Domain().Enforcement.Mode)
 	if outFile != "" {
 		if err := p.WriteFile(outFile); err != nil {
 			return e.finish("plan", err)
@@ -55,6 +56,26 @@ func runPlan(args []string, e *env) int {
 		fmt.Fprintf(e.out, "plan saved to %s; apply it with: adhibp apply %s -m <reason>\n", outFile, outFile)
 	}
 	return 0
+}
+
+// warnModeMismatch tells the administrator when the config's
+// enforcement.mode differs from the audit ledger's. The ledger is the only
+// authority (design section 6.5); the config only seeds a new audit.db, so
+// editing it never changes the mode of an installed system. Without a
+// readable ledger there is nothing to compare.
+func warnModeMismatch(out io.Writer, c *common, cfgMode string) {
+	db, err := c.openLedger(true)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	m, _, err := db.Mode()
+	if err != nil || string(m) == cfgMode {
+		return
+	}
+	fmt.Fprintf(out, "\nwarning: the config's enforcement.mode is %s but the audit ledger's mode is %s.\n"+
+		"  The ledger wins: the config only seeds a new audit.db. Change the mode with\n"+
+		"  adhibp enforce on|off|auto -m <reason>, or edit the config to match.\n", cfgMode, m)
 }
 
 // Uninstall runs `adhibp uninstall --plan`.

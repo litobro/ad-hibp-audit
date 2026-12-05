@@ -40,7 +40,10 @@ type Host interface {
 	MoveAside(path, suffix string) error
 	// InitDatabase creates and migrates a database that does not exist yet
 	// (as the administrator running apply; it inherits its folder's ACL).
-	InitDatabase(path string, kind DBKind) error
+	// For an audit database, seedMode is the config's enforcement.mode,
+	// written into the new ledger (design section 6.5: the config only
+	// seeds the mode; the ledger is the authority from then on).
+	InitDatabase(path string, kind DBKind, seedMode string) error
 
 	// Service returns the current configuration of a service (SDDL is its
 	// DACL, normalized).

@@ -16,7 +16,7 @@ Changes (32; [DA] needs Domain Admin):
   8. create path C:\ProgramData\adhibp\state\audit
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;;0x100020;;;<gmsa-hibp-sync$>) (audit.db: audit only; sync may traverse (it reads snapshot.json alone))
   9. create path C:\ProgramData\adhibp\state\audit\audit.db
-       empty audit database, created by apply and recorded in apply.db
+       empty audit database, created by apply and recorded in apply.db; enforcement mode seeded from the config: report-only
  10. create path C:\ProgramData\adhibp\state\names.key
        32 random bytes created with its ACL; O:BAD:PAI(A;;FR;;;<gmsa-hibp-sync$>)(A;;FR;;;<gmsa-hibp-aud$>) (32 random bytes; both gMSAs read, nobody else)
  11. create path C:\ProgramData\adhibp\hashes

@@ -186,13 +186,13 @@ func TestInitDatabaseRaceDecision(t *testing.T) {
 	for name, race := range races {
 		h := NewFakeHost()
 		h.InitRace = race
-		if err := h.InitDatabase(db, DBState); !errors.Is(err, ErrUntrustedPath) {
+		if err := h.InitDatabase(db, DBState, ""); !errors.Is(err, ErrUntrustedPath) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
 	h := NewFakeHost()
 	h.Paths[db+"-wal"] = FakePath{}
-	if err := h.InitDatabase(db, DBState); !errors.Is(err, ErrUntrustedPath) {
+	if err := h.InitDatabase(db, DBState, ""); !errors.Is(err, ErrUntrustedPath) {
 		t.Errorf("side file before open: err = %v", err)
 	}
 	ok := NewFakeHost()
@@ -201,7 +201,7 @@ func TestInitDatabaseRaceDecision(t *testing.T) {
 		h.Paths[path+"-wal"] = FakePath{}
 		h.mu.Unlock()
 	}
-	if err := ok.InitDatabase(db, DBState); err != nil {
+	if err := ok.InitDatabase(db, DBState, ""); err != nil {
 		t.Fatalf("clean init: %v", err)
 	}
 }

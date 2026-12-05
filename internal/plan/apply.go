@@ -274,7 +274,7 @@ func (x *executor) run(c Change) error {
 		return x.register(KindPath, op.Path.Path, ad.GUID{}, op.Adopt && !op.Regenerate)
 
 	case opInitDB:
-		if err := x.host.InitDatabase(op.Name, op.Path.DBKind); err != nil {
+		if err := x.host.InitDatabase(op.Name, op.Path.DBKind, op.Mode); err != nil {
 			return err
 		}
 		return x.register(KindPath, op.Name, ad.GUID{}, false)

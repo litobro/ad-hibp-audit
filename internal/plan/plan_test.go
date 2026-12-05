@@ -748,3 +748,60 @@ func TestPlanFileRoundTrip(t *testing.T) {
 		t.Fatal("unknown field accepted")
 	}
 }
+
+// TestApplySeedsTheLedgerModeOnCreateOnly: the config's enforcement.mode is
+// written into audit.db when apply creates it, and never again; afterwards
+// only `adhibp enforce` (or auto) changes the ledger's mode.
+func TestApplySeedsTheLedgerModeOnCreateOnly(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Domains[0].Enforcement.Mode = "enforced"
+	auditDB := `C:\ProgramData\adhibp\state\audit\audit.db`
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := e.host.Seeds[auditDB]; got != "enforced" {
+		t.Fatalf("audit.db seeded with %q, want enforced", got)
+	}
+	if got, ok := e.host.Seeds[`C:\ProgramData\adhibp\state\sync\state.db`]; ok {
+		t.Fatalf("state.db seeded with %q", got)
+	}
+	// A later config change re-plans nothing for audit.db: no reseed.
+	e.cfg.Domains[0].Enforcement.Mode = "report-only"
+	delete(e.host.Seeds, auditDB)
+	p := e.build(t)
+	if c := find(p, "path", "create", auditDB); c != nil {
+		t.Fatalf("audit.db planned again: %+v", c)
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatalf("second Apply: %v", err)
+	}
+	if got, ok := e.host.Seeds[auditDB]; ok {
+		t.Fatalf("audit.db reseeded with %q", got)
+	}
+}
+
+func TestSeedAuditMode(t *testing.T) {
+	for _, m := range []string{"report-only", "auto", "enforced"} {
+		t.Run(m, func(t *testing.T) {
+			db, err := state.OpenAudit(filepath.Join(t.TempDir(), "audit.db"), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := seedAuditMode(db, m); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, _ := db.Mode(); string(got) != m {
+				t.Fatalf("mode %s, want %s", got, m)
+			}
+		})
+	}
+	db, err := state.OpenAudit(filepath.Join(t.TempDir(), "audit.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := seedAuditMode(db, "bogus"); err == nil {
+		t.Fatal("an invalid mode was seeded")
+	}
+}

@@ -107,7 +107,9 @@ type runner struct {
 }
 
 // Run syncs every shadow rule of dom. It writes nothing to AD when dryRun is
-// set or the configured enforcement mode is report-only.
+// set. The caller decides dryRun from the audit ledger's enforcement mode
+// (design section 6.5); dom.Enforcement.Mode is only the seed for a new
+// audit.db and plays no part here.
 //
 // Errors: Run always returns a populated Result. It returns ErrAborted
 // (wrapped) when an OU check aborted the whole sync, an error when the
@@ -116,7 +118,7 @@ type runner struct {
 // emitted; that is reported as an error only if no AD write happened, so a
 // caller never mistakes a run that changed AD for one that did nothing.
 func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, ledger FlagReader, bus Emitter, dryRun bool) (Result, error) {
-	r := &runner{d: d, dom: dom, bus: bus, dry: dryRun || dom.Enforcement.Mode == string(state.ModeReportOnly)}
+	r := &runner{d: d, dom: dom, bus: bus, dry: dryRun}
 	res := Result{PerGroup: map[string]GroupResult{}}
 
 	objs, err := reg.Registry()

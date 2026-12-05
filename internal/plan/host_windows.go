@@ -301,7 +301,7 @@ func (h *winHost) observeInit(path string) (initObservation, error) {
 // SQLite's open (the same file ID, a trusted owner, side files only of
 // SQLite's own making); on a mismatch the database is closed and apply
 // stops without recording it, so the next plan moves it aside.
-func (h *winHost) InitDatabase(path string, kind DBKind) error {
+func (h *winHost) InitDatabase(path string, kind DBKind, seedMode string) error {
 	// Owner set explicitly at creation, not left to the token's default.
 	guard, err := createGuarded(path, windows.GENERIC_WRITE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
@@ -326,6 +326,10 @@ func (h *winHost) InitDatabase(path string, kind DBKind) error {
 	case DBAudit:
 		db, err := state.OpenAudit(path, false)
 		if err != nil {
+			return err
+		}
+		if err := seedAuditMode(db, seedMode); err != nil {
+			db.Close()
 			return err
 		}
 		closeDB = db.Close

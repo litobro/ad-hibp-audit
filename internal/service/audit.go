@@ -198,6 +198,23 @@ func (a *AuditService) writeSnapshot(ledger *state.AuditDB, sum audit.Summary) e
 	return state.WriteSnapshot(a.Paths.Snapshot(), snap, a.PrepareSnapshot)
 }
 
+// RefreshSnapshot rewrites snapshot.json from the ledger, keeping the last
+// run's counts. The CLI calls it after an enforcement-mode change so the
+// sync service, which learns the mode only from the snapshot, follows the
+// change at its next run rather than after the next audit. On Windows the
+// file gets the same read entry for the sync gMSA as the audit service's.
+func RefreshSnapshot(p Paths, syncGMSA string, ledger *state.AuditDB, now time.Time) error {
+	var counts map[string]int
+	if old, err := state.ReadSnapshot(p.Snapshot(), now); err == nil {
+		counts = old.Counts
+	}
+	snap, err := ledger.Snapshot(now, counts)
+	if err != nil {
+		return err
+	}
+	return state.WriteSnapshot(p.Snapshot(), snap, func(tmp string) error { return grantSnapshotRead(tmp, syncGMSA) })
+}
+
 // openReplicator reads the service's own gMSA password, derives its keys and
 // opens one DRSR connection with the AES256 key, zeroing every copy of the
 // secret it holds before returning.

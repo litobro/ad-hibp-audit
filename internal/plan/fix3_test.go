@@ -158,7 +158,7 @@ func TestInitDatabaseRefusesSideFiles(t *testing.T) {
 	h := NewFakeHost()
 	db := `C:\R\state\audit\audit.db`
 	h.Paths[db+"-journal"] = FakePath{}
-	if err := h.InitDatabase(db, DBAudit); err == nil {
+	if err := h.InitDatabase(db, DBAudit, ""); err == nil {
 		t.Fatal("database created next to a planted journal")
 	}
 }

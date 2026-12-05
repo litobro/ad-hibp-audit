@@ -95,6 +95,8 @@ type Op struct {
 	Adopt       bool            `json:"adopt,omitempty"` // path existed before apply
 	Service     *ServiceSpec    `json:"service,omitempty"`
 	Account     string          `json:"account,omitempty"`
+	// Mode is the enforcement mode a new audit database is seeded with.
+	Mode string `json:"mode,omitempty"`
 }
 
 // Build compares the config with the directory and host and returns the
@@ -987,8 +989,15 @@ func (df *differ) database(p PathSpec) error {
 		df.moveAside(db, why)
 	}
 	spec := p
-	df.add(Change{Kind: "path", Action: "create", Target: db, Detail: "empty " + string(p.DBKind) + " database, created by apply and recorded in apply.db",
-		Op: &Op{Type: opInitDB, Name: db, Path: &spec}})
+	detail := "empty " + string(p.DBKind) + " database, created by apply and recorded in apply.db"
+	op := &Op{Type: opInitDB, Name: db, Path: &spec}
+	if p.DBKind == DBAudit {
+		// The config's mode seeds a new ledger only; an existing one keeps
+		// its own mode (adhibp enforce changes it).
+		op.Mode = df.m.SeedMode
+		detail += "; enforcement mode seeded from the config: " + op.Mode
+	}
+	df.add(Change{Kind: "path", Action: "create", Target: db, Detail: detail, Op: op})
 	return nil
 }
 

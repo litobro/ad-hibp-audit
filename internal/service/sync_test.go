@@ -66,6 +66,7 @@ type syncEnv struct {
 	result  syncer.Result
 	err     error
 	stop    context.CancelFunc
+	dry     []bool // the dryRun argument of every SyncRun call
 }
 
 func newSyncEnv(t *testing.T) *syncEnv {
@@ -93,15 +94,61 @@ func newSyncEnv(t *testing.T) *syncEnv {
 		return ad.NewFake(), nil
 	}
 	s.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, bus syncer.Emitter, dry bool) (syncer.Result, error) {
-		if dry {
-			t.Error("sync job asked for a dry run")
-		}
+		e.dry = append(e.dry, dry)
 		ev, _ := events.New(events.EvSyncSummary, map[string]string{"added": "1"})
 		bus.Emit(ev)
 		return e.result, e.err
 	}
 	e.svc = s
 	return e
+}
+
+// writeSnap publishes an audit snapshot with mode m.
+func (e *syncEnv) writeSnap(t *testing.T, m state.Mode) {
+	t.Helper()
+	snap := state.Snapshot{Version: state.SnapshotVersion, WrittenAt: e.svc.Now(), Mode: m, OpenFlags: []state.SnapshotFlag{}}
+	if err := state.WriteSnapshot(e.svc.Paths.Snapshot(), snap, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSyncDryFollowsTheLedgerMode: the audit ledger's mode (published in
+// snapshot.json) is the only authority. The config's enforcement.mode is a
+// seed for a new audit.db and plays no part here.
+func TestSyncDryFollowsTheLedgerMode(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfgMode string
+		snap    state.Mode // "" = no snapshot
+		bad     bool       // an unreadable snapshot
+		wantDry bool
+	}{
+		{"no snapshot", "enforced", "", false, true},
+		{"unreadable snapshot", "enforced", "", true, true},
+		{"ledger report-only, config enforced", "enforced", state.ModeReportOnly, false, true},
+		{"ledger enforced, config report-only", "report-only", state.ModeEnforced, false, false},
+		{"ledger auto", "report-only", state.ModeAuto, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			e.svc.Cfg.Domains[0].Enforcement.Mode = c.cfgMode
+			switch {
+			case c.bad:
+				if err := os.WriteFile(e.svc.Paths.Snapshot(), []byte("{not json"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case c.snap != "":
+				e.writeSnap(t, c.snap)
+			}
+			if err := e.svc.syncJob(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.dry) != 1 || e.dry[0] != c.wantDry {
+				t.Fatalf("dryRun = %v, want [%v]", e.dry, c.wantDry)
+			}
+		})
+	}
 }
 
 func TestSyncJobsWiring(t *testing.T) {

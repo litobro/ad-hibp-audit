@@ -324,6 +324,45 @@ func TestEnforceOnEmits1910And1900(t *testing.T) {
 	}
 }
 
+func TestEnforceAutoSetsTheLedgerAndSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.newLedger().Close()
+	if code := runEnforce(h.sargs("auto"), h.e); code != 2 || len(h.events) != 0 {
+		t.Fatalf("without -m: exit %d events %v", code, h.ids())
+	}
+	if code := runEnforce(h.sargs("auto", "-m", "start the clean-run count"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	e1910, e1900 := h.event(events.EvEnforceMode), h.event(events.EvAdminAction)
+	if e1910 == nil || e1900 == nil {
+		t.Fatalf("events = %v", h.ids())
+	}
+	if f := e1910.Fields; f["from"] != "report-only" || f["to"] != "auto" || f["caller"] != `CORP\tester` {
+		t.Fatalf("1910 fields = %v", f)
+	}
+	if f := e1900.Fields; f["action"] != "enforce_auto" || f["reason"] != "start the clean-run count" {
+		t.Fatalf("1900 fields = %v", f)
+	}
+	db, err := state.OpenAudit(h.paths().AuditDB(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if m, _, _ := db.Mode(); m != state.ModeAuto {
+		t.Fatalf("ledger mode = %s", m)
+	}
+	// The sync learns the mode from snapshot.json: it is refreshed at once,
+	// so the sync leaves dry-run without waiting for the next audit.
+	snap, err := state.ReadSnapshot(h.paths().Snapshot(), h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Mode != state.ModeAuto {
+		t.Fatalf("snapshot mode = %s", snap.Mode)
+	}
+}
+
 func TestUnflagEmits1101(t *testing.T) {
 	h := newHarness(t)
 	h.writeConfig(nil)
@@ -716,6 +755,31 @@ func TestPlanApplyUninstallWithFakes(t *testing.T) {
 	}
 	if _, err := h.adm.FindGMSA(context.Background(), "gmsa-hibp-sync$"); err != nil {
 		t.Fatalf("apply did not create the gMSA: %v", err)
+	}
+}
+
+func TestPlanWarnsWhenConfigAndLedgerModesDiffer(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil) // enforcement.mode: report-only
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	if code := runPlan(h.args(), h.e); code != 0 {
+		t.Fatalf("plan: exit %d: %s", code, h.err.String())
+	}
+	if strings.Contains(h.out.String(), "enforcement.mode") {
+		t.Fatalf("warned with no ledger:\n%s", h.out.String())
+	}
+	db := h.newLedger()
+	if err := db.SetMode(state.ModeEnforced, "test", "test"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	h.reset()
+	if code := runPlan(h.args(), h.e); code != 0 {
+		t.Fatalf("plan: exit %d: %s", code, h.err.String())
+	}
+	out := h.out.String()
+	if !strings.Contains(out, "enforcement.mode is report-only") || !strings.Contains(out, "audit ledger's mode is enforced") {
+		t.Fatalf("no mode warning:\n%s", out)
 	}
 }
 

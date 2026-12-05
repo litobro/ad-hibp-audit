@@ -194,13 +194,14 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	defer reg.Close()
 
 	var ledger syncer.FlagReader = emptyFlags{}
-	if snap, err := s.snapshot(); err != nil {
-		s.logf("sync: audit snapshot unusable, no re-check detection: %v", err)
+	snap, snapErr := s.snapshot()
+	if snapErr != nil {
+		s.logf("sync: audit snapshot unusable, no re-check detection; running dry: %v", snapErr)
 	} else if snap != nil {
 		ledger = snap
 	}
 
-	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, false)
+	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr))
 	aborted := errors.Is(runErr, syncer.ErrAborted)
 
 	run := state.SyncRun{Started: started, Finished: s.Now(), Version: version.Version, Aborted: aborted}
@@ -236,6 +237,18 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 		return fmt.Errorf("%w: sync aborted", ErrSkipped)
 	}
 	return runErr
+}
+
+// syncDry decides whether the sync may write (design section 6.5). The audit
+// ledger's mode is the only authority, and the sync learns it from the
+// snapshot: report-only, no snapshot, or one that cannot be read means a dry
+// run; auto or enforced means the sync writes. The config's
+// enforcement.mode only seeds a new audit.db.
+func syncDry(snap *state.Snapshot, err error) bool {
+	if err != nil || snap == nil {
+		return true
+	}
+	return snap.Mode != state.ModeAuto && snap.Mode != state.ModeEnforced
 }
 
 // startAuditJob is the nightly start of the audit service.

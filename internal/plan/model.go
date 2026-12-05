@@ -123,6 +123,7 @@ type model struct {
 	PwdTargets  []string // DNs that get the inherited pwdLastSet ACE
 	StatusGroup string
 	Paths       []PathSpec
+	SeedMode    string // enforcement.mode, written into a new audit.db only
 	Services    []ServiceSpec
 	warnings    []string
 }
@@ -292,6 +293,7 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 		return nil, err
 	}
 	m.Paths = layout(host.Root())
+	m.SeedMode = dom.Enforcement.Mode
 
 	bin, err := host.BinaryPath()
 	if err != nil {
