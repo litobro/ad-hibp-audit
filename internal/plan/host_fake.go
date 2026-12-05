@@ -23,6 +23,7 @@ type FakeHost struct {
 	GPORight   bool
 	Sources    map[string]bool
 	Others     []string
+	Admins     []string // members of the local Administrators group
 	FailOn     map[string]error
 	// InitRace, when set, runs inside InitDatabase between creating the
 	// file and SQLite opening it (to simulate a gMSA racing apply).
@@ -214,3 +215,8 @@ func (h *FakeHost) InstallEventSource(name string) error {
 }
 
 func (h *FakeHost) OtherServices() ([]string, error) { return slices.Clone(h.Others), nil }
+
+// LocalAdministrators returns Admins.
+func (h *FakeHost) LocalAdministrators() ([]string, error) {
+	return append([]string(nil), h.Admins...), nil
+}

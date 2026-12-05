@@ -60,6 +60,10 @@ type Host interface {
 	// OtherServices lists running auto-start services that are not part of
 	// Windows or adhibp (the host is tier 0 and should run nothing else).
 	OtherServices() ([]string, error)
+
+	// LocalAdministrators lists the members of the local Administrators group
+	// as DOMAIN\\name.
+	LocalAdministrators() ([]string, error)
 }
 
 // PathInfo describes an existing (or missing) path.

@@ -45,7 +45,7 @@ func runEnforce(args []string, e *env) int {
 		return e.finish("enforce", err)
 	}
 	e.send(events.EvEnforceMode, map[string]string{"from": string(from), "to": string(to), "caller": caller})
-	e.adminAction("enforce "+args[0], reason)
+	e.adminAction("enforce_"+args[0], reason)
 	fmt.Fprintf(e.out, "enforcement mode: %s -> %s\n", from, to)
 	return 0
 }

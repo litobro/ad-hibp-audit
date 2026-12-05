@@ -19,13 +19,13 @@ func TestWizardCollectsAnswersAndKeepsDefaults(t *testing.T) {
 		{Key: "domain", Label: "Domain", Required: true},
 		{Key: "tz", Label: "Time zone", Value: "UTC"},
 	})
-	typeText(m, "corp.example.com")
+	typeText(m, "corp.contoso.com")
 	enter(m)
 	enter(m) // keep the default
 	if !m.done {
 		t.Fatal("wizard did not finish")
 	}
-	if m.fields[0].Value != "corp.example.com" || m.fields[1].Value != "UTC" {
+	if m.fields[0].Value != "corp.contoso.com" || m.fields[1].Value != "UTC" {
 		t.Fatalf("answers = %+v", m.fields)
 	}
 }

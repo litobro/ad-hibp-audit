@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -322,7 +323,7 @@ func TestSecretSetEmitsAdminAction(t *testing.T) {
 		t.Fatalf("resp %+v stored %q", resp, store.pw)
 	}
 	ev := e.bus.byID(events.EvAdminAction)
-	if len(ev) != 1 || ev[0].Fields["caller"] != `CORP\admin1` || ev[0].Fields["reason"] != "new relay" || ev[0].Fields["action"] != "secrets set smtp" {
+	if len(ev) != 1 || ev[0].Fields["caller"] != `CORP\admin1` || ev[0].Fields["reason"] != "new relay" || ev[0].Fields["action"] != "secrets_set_smtp" {
 		t.Fatalf("1900: %+v", ev)
 	}
 	for _, f := range ev[0].Fields {
@@ -336,3 +337,51 @@ type memSecrets struct{ pw string }
 
 func (m *memSecrets) SMTPPassword() (string, error)   { return m.pw, nil }
 func (m *memSecrets) SetSMTPPassword(pw string) error { m.pw = pw; return nil }
+
+func TestRunJobViaPipeEmits1900AndRunsUnderTheService(t *testing.T) {
+	e := newSyncEnv(t)
+	var gotAllow bool
+	done := make(chan struct{})
+	e.svc.UpdateStoreWith = func(_ context.Context, _ string, o hashstore.UpdateOptions, _ func(context.Context, *hashstore.Writer) error, _ func(string) (uint64, error)) (hashstore.Manifest, error) {
+		gotAllow = o.AllowUnreadableCurrent
+		close(done)
+		return hashstore.Manifest{Version: "v1", Count: 5}, nil
+	}
+	h := e.svc.Handler(&memSecrets{})
+	resp := h.Handle(context.Background(), Request{Op: OpRunJob, Job: "hashes", AllowUnreadableCurrent: true, Reason: "store restored"}, Caller{Name: `CORP\admin1`, Admin: true})
+	if !resp.OK {
+		t.Fatalf("resp %+v", resp)
+	}
+	<-done
+	e.svc.WaitJobs()
+	if !gotAllow {
+		t.Fatal("allow_unreadable_current not passed on")
+	}
+	ev := e.bus.byID(events.EvAdminAction)
+	if len(ev) != 1 || ev[0].Fields["action"] != "hashes_update" || ev[0].Fields["caller"] != `CORP\admin1` || ev[0].Fields["reason"] != "store restored" {
+		t.Fatalf("1900: %+v", ev)
+	}
+}
+
+func TestRunJobRefusesWhileRunning(t *testing.T) {
+	e := newSyncEnv(t)
+	release := make(chan struct{})
+	started := make(chan struct{}, 2)
+	e.svc.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, _ syncer.Emitter, _ bool) (syncer.Result, error) {
+		started <- struct{}{}
+		<-release
+		return syncer.Result{}, nil
+	}
+	h := e.svc.Handler(&memSecrets{})
+	req := Request{Op: OpRunJob, Job: "sync", Reason: "r"}
+	c := Caller{Name: `CORP\admin1`, Admin: true}
+	if r := h.Handle(context.Background(), req, c); !r.OK {
+		t.Fatalf("first: %+v", r)
+	}
+	<-started
+	if r := h.Handle(context.Background(), req, c); r.OK || !strings.Contains(r.Error, "already running") {
+		t.Fatalf("second: %+v", r)
+	}
+	close(release)
+	e.svc.WaitJobs()
+}

@@ -40,19 +40,16 @@ type env struct {
 	readSecret func(prompt string) (string, error)
 	// dialPipe connects to the sync service's status pipe.
 	dialPipe func() (io.ReadWriteCloser, error)
-	// startAudit starts the audit service.
+	// startAudit and startSync start the services through the SCM.
 	startAudit func(ctx context.Context) error
+	startSync  func(ctx context.Context) error
+	// sleep waits between pipe retries.
+	sleep    func(time.Duration)
+	startErr error // set when startAudit failed (so run withdraws its override)
 	// isTTY reports whether stdin is a terminal.
 	isTTY func() bool
 	// wizard asks the questions of `init` interactively, filling o.
 	wizard func(o *initOptions, in io.Reader, out io.Writer) error
-	// runJob runs a sync-service job now, in this process.
-	runJob func(ctx context.Context, e *env, cfg *config.Config, root, job string, o jobOptions) error
-}
-
-// jobOptions are the per-run switches of `run` and `hashes update`.
-type jobOptions struct {
-	AllowUnreadableCurrent bool
 }
 
 // defaultEnv wires the production implementations.
@@ -71,7 +68,8 @@ func defaultEnv(out, errOut io.Writer) *env {
 		startAudit: startAuditService,
 		isTTY:      stdinIsTTY,
 		wizard:     runWizard,
-		runJob:     runJobInProcess,
+		startSync:  startSyncService,
+		sleep:      time.Sleep,
 	}
 	e.emit = defaultEmitter(errOut)
 	return e
@@ -150,16 +148,29 @@ func needReason(reason string) (string, error) {
 	if r == "" {
 		return "", usagef("-m <reason> is required: say why in a few words")
 	}
+	// The reason goes into event 1900. Refuse one the event model would
+	// reject now, before anything changes.
+	if _, err := events.New(events.EvAdminAction, map[string]string{"caller": "x", "action": "x", "reason": r}); err != nil {
+		return "", usagef("the reason cannot be recorded: %v", err)
+	}
 	return r, nil
 }
 
 // adminAction emits event 1900 for a state-changing command: the caller's
-// identity, what was done and the reason. A failure to build or deliver the
-// event is reported on stderr and never aborts the command.
-func (e *env) adminAction(action, reason string) {
+// identity, a fixed action code (never an account name), the reason and any
+// further key/value pairs: user (the target account, which name hiding
+// hashes or drops), outcome (partial or failed) and detail (a code). A
+// failure to build or deliver the event is reported on stderr and never
+// aborts the command.
+func (e *env) adminAction(action, reason string, kv ...string) {
 	f := map[string]string{"caller": e.caller(), "action": action}
 	if reason != "" {
 		f["reason"] = reason
+	}
+	for i := 0; i+1 < len(kv); i += 2 {
+		if kv[i+1] != "" {
+			f[kv[i]] = kv[i+1]
+		}
 	}
 	e.send(events.EvAdminAction, f)
 }

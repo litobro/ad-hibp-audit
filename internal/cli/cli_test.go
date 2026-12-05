@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -27,17 +31,19 @@ const (
 // harness is a CLI environment made of fakes: nothing here reaches a real
 // directory, host or service.
 type harness struct {
-	t        *testing.T
-	e        *env
-	out, err bytes.Buffer
-	root     string
-	adm      *ad.FakeAdmin
-	host     *plan.FakeHost
-	events   []events.Event
-	now      time.Time
-	started  int
-	secret   string
-	pipe     *service.Handler
+	t          *testing.T
+	e          *env
+	out, err   bytes.Buffer
+	root       string
+	adm        *ad.FakeAdmin
+	host       *plan.FakeHost
+	events     []events.Event
+	now        time.Time
+	started    int
+	secret     string
+	pipe       *service.Handler
+	pipeDown   int // dial failures left before the pipe answers
+	syncStarts int
 }
 
 func newHarness(t *testing.T) *harness {
@@ -64,9 +70,10 @@ func newHarness(t *testing.T) *harness {
 		readSecret: func(string) (string, error) { return "s3cret-pass", nil },
 		startAudit: func(context.Context) error { h.started++; return nil },
 		isTTY:      func() bool { return false },
-		runJob:     func(context.Context, *env, *config.Config, string, string, jobOptions) error { return nil },
+		startSync:  func(context.Context) error { h.syncStarts++; h.pipeDown = 0; return nil },
+		sleep:      func(time.Duration) {},
 		dialPipe: func() (io.ReadWriteCloser, error) {
-			if h.pipe == nil {
+			if h.pipe == nil || h.pipeDown > 0 {
 				return nil, os.ErrNotExist
 			}
 			c, s := net.Pipe()
@@ -178,7 +185,8 @@ func TestExceptionRequiresFields(t *testing.T) {
 	if code := runException(h.sargs("add", "alice", "--owner", "ops", "--reason", "legacy app", "--expires", "90d"), h.e); code != 0 {
 		t.Fatalf("valid exception: exit %d: %s", code, h.err.String())
 	}
-	if ev := h.event(events.EvAdminAction); ev == nil || ev.Fields["caller"] != `CORP\tester` || ev.Fields["reason"] != "legacy app" {
+	if ev := h.event(events.EvAdminAction); ev == nil || ev.Fields["caller"] != `CORP\tester` || ev.Fields["reason"] != "legacy app" ||
+		ev.Fields["action"] != "exception_add" || ev.Account != "alice" {
 		t.Fatalf("1900 = %+v", ev)
 	}
 	db, _ := state.OpenAudit(h.paths().AuditDB(), true)
@@ -221,29 +229,59 @@ func TestExceptionRejectsOver365(t *testing.T) {
 func TestRunAuditOutsideWindowRequiresReason(t *testing.T) {
 	h := newHarness(t) // 12:00 UTC; the window is 01:00-05:00
 	h.writeConfig(nil)
+	h.newLedger().Close() // apply creates state\audit
 
 	for name, a := range map[string][]string{
-		"no flags":                 {"audit", "-m", "why"},
+		"in window flag missing":   {"audit", "-m", "why"},
 		"flag without a reason":    {"audit", "--outside-window"},
 		"no reason, no flag":       {"audit"},
 		"flag with a blank reason": {"audit", "--outside-window", "-m", "  "},
 	} {
 		h.reset()
-		if code := runRun(h.args(a...), h.e); code != 2 {
+		if code := runRun(h.sargs(a[0], a[1:]...), h.e); code != 2 {
 			t.Errorf("%s: exit %d, want 2 (%s)", name, code, h.err.String())
+		}
+		if msg := h.err.String(); !strings.Contains(msg, "-m") && !strings.Contains(msg, "window") {
+			t.Errorf("%s: stderr %q names neither the window nor -m", name, msg)
+		}
+		if _, err := os.Stat(h.paths().Override()); err == nil {
+			t.Errorf("%s: an override was written", name)
 		}
 	}
 	if h.started != 0 {
 		t.Fatalf("service started %d times without authorisation", h.started)
 	}
 	h.reset()
+	var seen service.Override
+	h.e.startAudit = func(context.Context) error {
+		h.started++
+		// The override must be on disk before the service starts.
+		b, err := os.ReadFile(h.paths().Override())
+		if err != nil {
+			t.Fatalf("no override when the service started: %v", err)
+		}
+		return json.Unmarshal(b, &seen)
+	}
 	if code := runRun(h.sargs("audit", "--outside-window", "-m", "month-end recheck"), h.e); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
+	if seen.Reason != "month-end recheck" || seen.Caller != `CORP\tester` || seen.Expires.Sub(seen.Created) > time.Hour || seen.Nonce == "" {
+		t.Fatalf("override = %+v", seen)
+	}
 	ev := h.event(events.EvAdminAction)
-	if h.started != 1 || ev == nil || !strings.Contains(ev.Fields["action"], "--outside-window") || ev.Fields["reason"] != "month-end recheck" {
+	if h.started != 1 || ev == nil || ev.Fields["detail"] != "outside_window" || ev.Fields["reason"] != "month-end recheck" {
 		t.Fatalf("started=%d 1900=%+v", h.started, ev)
 	}
+	// If the service cannot be started the override is withdrawn.
+	h.e.startAudit = func(context.Context) error { return os.ErrPermission }
+	h.reset()
+	if code := runRun(h.sargs("audit", "--outside-window", "-m", "again"), h.e); code == 0 {
+		t.Fatal("start failure reported as success")
+	}
+	if _, err := os.Stat(h.paths().Override()); err == nil {
+		t.Fatal("an override was left behind after a failed start")
+	}
+	h.e.startAudit = func(context.Context) error { h.started++; return nil }
 	// Inside the window the flag is not needed.
 	h.now = time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
 	h.reset()
@@ -268,7 +306,7 @@ func TestEnforceOnEmits1910And1900(t *testing.T) {
 	if f := e1910.Fields; f["from"] != "report-only" || f["to"] != "enforced" || f["caller"] != `CORP\tester` {
 		t.Fatalf("1910 fields = %v", f)
 	}
-	if f := e1900.Fields; f["caller"] != `CORP\tester` || f["reason"] != "cutover approved" || f["action"] != "enforce on" {
+	if f := e1900.Fields; f["caller"] != `CORP\tester` || f["reason"] != "cutover approved" || f["action"] != "enforce_on" {
 		t.Fatalf("1900 fields = %v", f)
 	}
 	db, _ := state.OpenAudit(h.paths().AuditDB(), true)
@@ -311,7 +349,7 @@ func TestUnflagEmits1101(t *testing.T) {
 	if ev == nil || ev.Account != "alice" || ev.Fields["pwdLastSet_original"] != "132000000000000000" || ev.Fields["reason"] != "admin_unflag" {
 		t.Fatalf("1101 = %+v", ev)
 	}
-	if a := h.event(events.EvAdminAction); a == nil || a.Fields["reason"] != "false positive, ticket 123" {
+	if a := h.event(events.EvAdminAction); a == nil || a.Fields["reason"] != "false positive, ticket 123" || a.Fields["action"] != "unflag" || a.Account != "alice" {
 		t.Fatalf("1900 = %+v", a)
 	}
 	members, _ := h.adm.DirectMembers(context.Background(), rotateDN)
@@ -535,24 +573,62 @@ func TestSecretsSetSendsOverPipeNeverArgv(t *testing.T) {
 	}
 }
 
-func TestRunHashesAllowUnreadableNeedsReasonAndEmits1900(t *testing.T) {
+func TestRunJobsGoThroughTheSyncService(t *testing.T) {
 	h := newHarness(t)
 	h.writeConfig(nil)
-	var gotJob string
-	var gotOpts jobOptions
-	h.e.runJob = func(_ context.Context, _ *env, _ *config.Config, _ string, job string, o jobOptions) error {
-		gotJob, gotOpts = job, o
+	var got []service.Request
+	h.pipe = &service.Handler{RunJob: func(c service.Caller, job string, allow bool, reason string) error {
+		got = append(got, service.Request{Job: job, AllowUnreadableCurrent: allow, Reason: reason, Name: c.Name})
 		return nil
-	}
+	}}
 	if code := runRun(h.sargs("hashes", "--allow-unreadable-current"), h.e); code != 2 {
 		t.Fatalf("exit %d", code)
 	}
 	if code := runRun(h.sargs("hashes", "--allow-unreadable-current", "-m", "store restored from backup"), h.e); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
-	ev := h.event(events.EvAdminAction)
-	if gotJob != "hashes" || !gotOpts.AllowUnreadableCurrent || ev == nil || !strings.Contains(ev.Fields["action"], "allow-unreadable-current") {
-		t.Fatalf("job=%q opts=%+v 1900=%+v", gotJob, gotOpts, ev)
+	if len(got) != 1 || got[0].Job != "hashes" || !got[0].AllowUnreadableCurrent || got[0].Reason != "store restored from backup" {
+		t.Fatalf("pipe request = %+v", got)
+	}
+	if len(h.events) != 0 {
+		t.Fatalf("the CLI emitted %v: the service records the caller and emits 1900", h.ids())
+	}
+	h.reset()
+	if code := runRun(h.sargs("sync", "-m", "after OU move"), h.e); code != 0 || got[1].Job != "sync" {
+		t.Fatalf("sync: exit %d %v", code, got)
+	}
+	// hashes update is the same job.
+	h.reset()
+	if code := runHashesCmd(h.sargs("update", "-m", "manual refresh"), h.e); code != 0 || got[2].Job != "hashes" || got[2].AllowUnreadableCurrent {
+		t.Fatalf("hashes update: exit %d %v", code, got)
+	}
+}
+
+func TestRunJobStartsTheServiceThenRetries(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.pipe = &service.Handler{RunJob: func(service.Caller, string, bool, string) error { return nil }}
+	h.pipeDown = 1
+	if code := runRun(h.sargs("sync", "-m", "x"), h.e); code != 0 || h.syncStarts != 1 {
+		t.Fatalf("exit %d starts %d: %s", code, h.syncStarts, h.err.String())
+	}
+	// The service never comes up: a clear message, not a hang.
+	h.reset()
+	h.pipeDown = 1000
+	h.e.startSync = func(context.Context) error { h.syncStarts++; return nil }
+	if code := runRun(h.sargs("sync", "-m", "x"), h.e); code == 0 || !strings.Contains(h.err.String(), "adhibp-sync") {
+		t.Fatalf("exit %d %q", code, h.err.String())
+	}
+}
+
+func TestSyncReregisterOURefusesWithoutStateDB(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	if code := runSync(h.sargs("reregister-ou", staffOU, "-m", "x"), h.e); code == 0 || !strings.Contains(h.err.String(), "has apply been run") {
+		t.Fatalf("exit %d %q", code, h.err.String())
+	}
+	if _, err := os.Stat(h.paths().StateDB()); err == nil {
+		t.Fatal("the CLI created state.db")
 	}
 }
 
@@ -561,6 +637,11 @@ func TestSyncReregisterOU(t *testing.T) {
 	h.writeConfig(nil)
 	if err := os.MkdirAll(h.paths().SyncDir(), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if sdb, err := state.OpenState(h.paths().StateDB()); err != nil { // apply creates it
+		t.Fatal(err)
+	} else {
+		sdb.Close()
 	}
 	if code := runSync(h.sargs("reregister-ou", "OU=Other,"+testDomainDN, "-m", "x"), h.e); code == 0 {
 		t.Fatal("an OU that is not in the config was registered")
@@ -683,7 +764,7 @@ func TestImportV1WiresResolversAndDedupes(t *testing.T) {
 		t.Fatal("not report-only")
 	}
 	out := h.out.String()
-	if !strings.Contains(out, "adopt group hibp-users") || !strings.Contains(out, "adopt pso PSO-Base-v1") {
+	if !strings.Contains(out, "apply will adopt") || !strings.Contains(out, "adopt group hibp-users") || !strings.Contains(out, "adopt pso PSO-Base-v1") {
 		t.Fatalf("adoptions not listed:\n%s", out)
 	}
 	if !strings.Contains(out, "disable these v1 scheduled tasks") {
@@ -692,39 +773,17 @@ func TestImportV1WiresResolversAndDedupes(t *testing.T) {
 	if strings.Contains(out, "placeholders: set them from the adopted PSO") {
 		t.Fatalf("placeholder note left after reading the PSO:\n%s", out)
 	}
-	// apply.db was not touched: the adoptions wait in a file for apply.
-	if _, err := os.Stat(h.host.Root()); err == nil {
-		t.Log("host root exists on the local disk")
+	// import-v1 writes the config only: apply.db is not touched, and no
+	// side file of adoptions is left for apply to trust.
+	if _, err := os.Stat(plan.ApplyDBPath(h.host.Root())); err == nil {
+		t.Fatal("import-v1 created apply.db")
 	}
-	if _, err := os.Stat(pendingPath(&common{root: h.root})); err != nil {
-		t.Fatalf("pending adoptions missing: %v", err)
+	if es, _ := os.ReadDir(h.root); len(es) != 1 || es[0].Name() != "adhibp.yaml" {
+		t.Fatalf("import-v1 left more than the config in %s: %v", h.root, es)
 	}
-	if ev := h.event(events.EvAdminAction); ev == nil || ev.Fields["action"] != "import-v1" {
+	if ev := h.event(events.EvAdminAction); ev == nil || ev.Fields["action"] != "import_v1" {
 		t.Fatalf("1900 = %+v", ev)
 	}
-	// Registering them dedupes by GUID and removes the file.
-	reg := &memRegistry{}
-	if err := registerPending(&common{root: h.root}, reg); err != nil {
-		t.Fatal(err)
-	}
-	seen := map[string]bool{}
-	for _, o := range reg.objs {
-		if seen[o.GUID.String()] || !o.Adopted {
-			t.Fatalf("duplicate or non-adopted registration: %+v", reg.objs)
-		}
-		seen[o.GUID.String()] = true
-	}
-	if _, err := os.Stat(pendingPath(&common{root: h.root})); err == nil {
-		t.Fatal("pending file not removed")
-	}
-}
-
-type memRegistry struct{ objs []state.Object }
-
-func (r *memRegistry) Registry() ([]state.Object, error) { return r.objs, nil }
-func (r *memRegistry) Register(kind, name string, g ad.GUID, adopted bool) error {
-	r.objs = append(r.objs, state.Object{Kind: kind, Name: name, GUID: g, Adopted: adopted})
-	return nil
 }
 
 func TestTestCommandNeedsOutputConfigured(t *testing.T) {
@@ -759,5 +818,187 @@ func TestDoctorLDAPS(t *testing.T) {
 	out.Reset()
 	if code := runDoctorLDAPS([]string{"--server", "dc1"}, &out, &errOut, bad, pick); code != 1 || !strings.Contains(out.String(), "FAILED") {
 		t.Fatalf("exit %d: %s", code, out.String())
+	}
+}
+
+func TestAdminActionsUseFixedCodesAndHideNames(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	rotateDN := "CN=PSO-Rotate," + testDomainDN
+	h.adm.AddGroupNamed("PSO-Rotate", testDomainDN)
+	u := h.addUser("jsmith-admin", 1)
+	h.adm.AddMember(rotateDN, u.GUID)
+	db := h.newLedger()
+	db.Flag(state.Flag{GUID: u.GUID, SAM: u.SAM, FlaggedAt: h.now, OrigPwdLastSet: 5, ExpiresAt: h.now.Add(time.Hour), Status: state.StatusFlagged})
+	db.Close()
+	steps := [][]string{
+		{"exception", "add", u.SAM, "--owner", "ops", "--reason", "legacy", "--expires", "30d"},
+		{"exception", "remove", u.SAM, "-m", "no longer needed"},
+		{"unflag", u.SAM, "-m", "false positive"},
+	}
+	for _, a := range steps {
+		h.reset()
+		var code int
+		switch a[0] {
+		case "exception":
+			code = runException(h.sargs(a[1], a[2:]...), h.e)
+		case "unflag":
+			code = runUnflag(h.args(a[1:]...), h.e)
+		}
+		if code != 0 {
+			t.Fatalf("%v: exit %d: %s", a, code, h.err.String())
+		}
+		ev := h.event(events.EvAdminAction)
+		if ev == nil || strings.ContainsAny(ev.Fields["action"], " ") || strings.Contains(strings.ToLower(ev.Fields["action"]), "jsmith") || ev.Account != u.SAM {
+			t.Fatalf("%v: 1900 = %+v", a, ev)
+		}
+		// With names hidden the account must not appear anywhere.
+		for _, mode := range []string{"hashed", "none"} {
+			for _, e := range h.events {
+				hidden := events.ApplyNames(e, mode, []byte("0123456789abcdef"))
+				for k, v := range hidden.Fields {
+					if strings.Contains(strings.ToLower(k+v), "jsmith") {
+						t.Fatalf("%v (%s): %s=%q leaks the account", a, mode, k, v)
+					}
+				}
+				if strings.Contains(strings.ToLower(hidden.Account), "jsmith") {
+					t.Fatalf("%v (%s): account leaks", a, mode)
+				}
+			}
+		}
+		if a[0] == "exception" && a[1] == "add" {
+			if ex := h.event(events.EvAdminAction).Fields["reason"]; ex != "legacy" {
+				t.Fatalf("reason = %q", ex)
+			}
+		}
+	}
+}
+
+func TestReasonIsValidatedBeforeAnyChange(t *testing.T) {
+	h := newHarness(t)
+	h.newLedger().Close()
+	bad := strings.Repeat("ab", 20) // looks like hash material: events.New refuses it
+	if code := runEnforce(h.sargs("on", "-m", bad), h.e); code != 2 {
+		t.Fatalf("exit %d", code)
+	}
+	db, _ := state.OpenAudit(h.paths().AuditDB(), true)
+	defer db.Close()
+	if m, _, _ := db.Mode(); m != state.ModeReportOnly {
+		t.Fatalf("mode changed to %s although the reason was refused", m)
+	}
+	if len(h.events) != 0 {
+		t.Fatalf("events %v", h.ids())
+	}
+}
+
+func TestUnflagPartialEmits1900WithOutcome(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddGroupNamed("PSO-Rotate", testDomainDN)
+	u := h.addUser("alice", 1)
+	h.adm.AddMember("CN=PSO-Rotate,"+testDomainDN, u.GUID)
+	db := h.newLedger()
+	db.Flag(state.Flag{GUID: u.GUID, SAM: "alice", FlaggedAt: h.now, OrigPwdLastSet: 5, ExpiresAt: h.now.Add(time.Hour), Status: state.StatusFlagged})
+	db.Close()
+	// Make the ledger update fail after the group change succeeded.
+	raw, err := sql.Open("sqlite", h.paths().AuditDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TRIGGER no_close BEFORE UPDATE ON flags BEGIN SELECT RAISE(ABORT, 'locked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	if code := runUnflag(h.args("alice", "-m", "false positive"), h.e); code == 0 {
+		t.Fatal("a half-done unflag reported success")
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["outcome"] != "partial" || ev.Fields["action"] != "unflag" {
+		t.Fatalf("1900 = %+v (events %v)", ev, h.ids())
+	}
+	if h.event(events.EvCleared) != nil {
+		t.Fatal("1101 emitted although the ledger was not updated")
+	}
+}
+
+func TestApplyFailurePartialEmits1900WithOutcome(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	h.adm.FailOn("CreatePSO", os.ErrPermission)
+	if code := runApply(h.args("-m", "first install"), h.e); code == 0 {
+		t.Fatal("apply with a failing step reported success")
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["action"] != "apply" || ev.Fields["outcome"] != "partial" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+}
+
+func TestInitWarnsFunctionalLevelAndLocalAdmins(t *testing.T) {
+	h := newHarness(t)
+	h.adm.SetDomainFunctionality(4) // Windows Server 2008 R2
+	h.host.Admins = []string{`CORP\Domain Admins`, `CORP\Administrator`, `CORP\bob-helpdesk`}
+	if code := runInit(initArgs(h), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	out := h.out.String()
+	if !strings.Contains(out, "WARN: domain functional level") || !strings.Contains(out, "2016") {
+		t.Fatalf("no functional level warning:\n%s", out)
+	}
+	if !strings.Contains(out, "WARN: the local Administrators group has extra members") || !strings.Contains(out, `CORP\bob-helpdesk`) || strings.Contains(out, `Domain Admins`) {
+		t.Fatalf("local admin warning wrong:\n%s", out)
+	}
+	h2 := newHarness(t)
+	h2.adm.SetDomainFunctionality(7)
+	h2.host.Admins = []string{`CORP\Domain Admins`}
+	runInit(initArgs(h2), h2.e)
+	if strings.Contains(h2.out.String(), "WARN: domain functional") || strings.Contains(h2.out.String(), "extra members") {
+		t.Fatalf("false warnings:\n%s", h2.out.String())
+	}
+}
+
+func TestCoverageMatchesOUsOnABoundary(t *testing.T) {
+	h := newHarness(t)
+	h.addUser("alice", 1)
+	// A DN that merely ends with the same characters is not under the OU.
+	h.adm.AddUser(ad.User{GUID: ad.GUID{0xC0, 2}, SAM: "mallory", DN: "CN=mallory,XOU=Staff," + testDomainDN, Enabled: true})
+	if code := runInit(initArgs(h), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.out.String(), "1 of 2 enabled users are in scope; 1 are not covered") {
+		t.Fatalf("coverage:\n%s", h.out.String())
+	}
+}
+
+func TestWizardBadGraceIsAnError(t *testing.T) {
+	o := defaultInitOptions()
+	f := o.fields()
+	for i := range f {
+		if f[i].Key == "grace" {
+			f[i].Value = "two weeks"
+		}
+	}
+	if err := o.setFields(f); err == nil || !strings.Contains(err.Error(), "grace") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPipeServerTrust(t *testing.T) {
+	const gmsa = "S-1-5-21-1-2-3-1105"
+	allowed := []string{gmsa, sidSystem}
+	for sid, ok := range map[string]bool{
+		gmsa: true, sidSystem: true,
+		"S-1-5-21-1-2-3-1106": false, // another account that created the pipe first
+		"S-1-5-32-544":        false,
+		"":                    false,
+	} {
+		err := checkPipeServer(sid, allowed)
+		if (err == nil) != ok {
+			t.Errorf("server %q: err %v, want ok=%v", sid, err, ok)
+		}
+	}
+	if err := checkPipeServer(gmsa, nil); err == nil {
+		t.Error("an empty allow list trusted a server")
 	}
 }

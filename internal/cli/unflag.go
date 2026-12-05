@@ -65,12 +65,13 @@ func runUnflag(args []string, e *env) int {
 		return e.finish("unflag", fmt.Errorf("remove %s from %s: %w", u.SAM, cfg.Domain().Policies.Rotate.Group, err))
 	}
 	if err := db.CloseFlag(u.GUID, "admin_unflag"); err != nil {
+		e.adminAction("unflag", reason, "user", u.SAM, "outcome", "partial")
 		return e.finish("unflag", fmt.Errorf("%s was removed from the rotate group but the ledger could not be updated: %w", u.SAM, err))
 	}
 	e.send(events.EvCleared, map[string]string{
 		"user": u.SAM, "pwdLastSet_original": strconv.FormatInt(fl.OrigPwdLastSet, 10), "reason": "admin_unflag",
 	})
-	e.adminAction("unflag "+u.SAM, reason)
+	e.adminAction("unflag", reason, "user", u.SAM)
 	fmt.Fprintf(e.out, "%s unflagged\n", u.SAM)
 	return 0
 }

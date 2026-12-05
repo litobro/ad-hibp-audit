@@ -19,6 +19,7 @@ const (
 	OpStatus    = "status"
 	OpUser      = "user"
 	OpSecretSet = "secret-set"
+	OpRunJob    = "run-job"
 )
 
 // SecretSMTP is the only secret name secret-set accepts.
@@ -38,6 +39,10 @@ type Request struct {
 	// Name and Secret are for OpSecretSet; Name must be "smtp".
 	Name   string `json:"name,omitempty"`
 	Secret string `json:"secret,omitempty"`
+	// Job is sync or hashes (run-job). AllowUnreadableCurrent lets a hashes
+	// update proceed although the current store cannot be read.
+	Job                    string `json:"job,omitempty"`
+	AllowUnreadableCurrent bool   `json:"allow_unreadable_current,omitempty"`
 	// Reason is recorded with state-changing operations (event 1900).
 	Reason string `json:"reason,omitempty"`
 }
@@ -153,6 +158,9 @@ type Handler struct {
 	Status    func(ctx context.Context) Status
 	User      func(ctx context.Context, sam string) (UserStatus, error)
 	SetSecret func(caller Caller, name, value, reason string) error
+	// RunJob starts a job under the service's own identity and returns once it
+	// has started. The server, not the client, records the caller.
+	RunJob func(caller Caller, job string, allowUnreadableCurrent bool, reason string) error
 }
 
 // Handle serves one request. Only an admin caller may set secrets.
@@ -192,6 +200,26 @@ func (h *Handler) Handle(ctx context.Context, req Request, caller Caller) Respon
 		}
 		if err := h.SetSecret(caller, req.Name, req.Secret, req.Reason); err != nil {
 			return fail(fmt.Errorf("secret-set: %w", err))
+		}
+		return Response{OK: true}
+	case OpRunJob:
+		if !caller.Admin {
+			return fail(ErrAccessDenied)
+		}
+		if req.Job != "sync" && req.Job != "hashes" {
+			return fail(fmt.Errorf("run-job: unknown job %q", req.Job))
+		}
+		if req.Reason == "" {
+			return fail(errors.New("run-job: a reason is required"))
+		}
+		if req.AllowUnreadableCurrent && req.Job != "hashes" {
+			return fail(errors.New("run-job: allow_unreadable_current applies to hashes only"))
+		}
+		if h.RunJob == nil {
+			return fail(errors.New("run-job unavailable"))
+		}
+		if err := h.RunJob(caller, req.Job, req.AllowUnreadableCurrent, req.Reason); err != nil {
+			return fail(err)
 		}
 		return Response{OK: true}
 	default:

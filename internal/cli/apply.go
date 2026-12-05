@@ -2,31 +2,12 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 
-	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 )
-
-// pendingAdoptionsFile is written next to the config by import-v1 and
-// consumed by apply. import-v1 must not touch apply.db: it lives in admin\,
-// which apply creates and which has to pass the trust check first.
-const pendingAdoptionsFile = "pending-adoptions.json"
-
-type pendingAdoption struct {
-	Kind string `json:"kind"`
-	Name string `json:"name"`
-	GUID string `json:"guid"`
-}
-
-func pendingPath(c *common) string {
-	return filepath.Join(filepath.Dir(c.configPath()), pendingAdoptionsFile)
-}
 
 // hintRegistry adds the next step to the registry errors.
 func hintRegistry(err error) error {
@@ -98,48 +79,16 @@ func runApply(args []string, e *env) int {
 		return 0
 	}
 	if err := plan.ApplyWith(ctx, p, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force}); err != nil {
+		if !errors.Is(err, plan.ErrStalePlan) && !errors.Is(err, plan.ErrUntrustedRegistry) && !errors.Is(err, plan.ErrRegistryUnusable) {
+			// Changes may already have been made before the failure.
+			e.adminAction("apply", reason, "outcome", "partial")
+		}
 		if errors.Is(err, plan.ErrStalePlan) {
 			fmt.Fprintln(e.errOut, "hint: the directory, host or config changed since the plan was made. If the services are already running, the sync service can change group whenChanged between plan and apply; run plan again, then apply.")
 		}
 		return e.finish("apply", hintRegistry(err))
 	}
-	// admin\ now exists and has passed the trust check: register what
-	// import-v1 asked us to adopt.
-	if err := registerPending(&c, reg); err != nil {
-		return e.finish("apply", fmt.Errorf("applied, but registering the import-v1 adoptions failed: %w (apply again to retry)", err))
-	}
 	e.adminAction("apply", reason)
 	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
 	return 0
-}
-
-// registerPending records the adoptions import-v1 left, deduplicated by
-// object GUID, then removes the file.
-func registerPending(c *common, reg plan.Registry) error {
-	b, err := os.ReadFile(pendingPath(c))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var list []pendingAdoption
-	if err := json.Unmarshal(b, &list); err != nil {
-		return fmt.Errorf("%s: %w", pendingPath(c), err)
-	}
-	seen := map[string]bool{}
-	for _, a := range list {
-		g, err := ad.ParseGUIDString(a.GUID)
-		if err != nil {
-			return fmt.Errorf("%s: %w", pendingPath(c), err)
-		}
-		if seen[g.String()] {
-			continue
-		}
-		seen[g.String()] = true
-		if err := reg.Register(a.Kind, a.Name, g, true); err != nil {
-			return err
-		}
-	}
-	return os.Remove(pendingPath(c))
 }

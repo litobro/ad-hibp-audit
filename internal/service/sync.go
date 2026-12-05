@@ -65,11 +65,20 @@ type SyncService struct {
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
 	SyncRun     func(ctx context.Context, d ad.Directory, dom *config.Domain, reg syncer.Registry, ledger syncer.FlagReader, bus syncer.Emitter, dryRun bool) (syncer.Result, error)
 	UpdateStore func(ctx context.Context, root string, fetch func(ctx context.Context, w *hashstore.Writer) error, free func(path string) (uint64, error)) (hashstore.Manifest, error)
-	Fetch       func(ctx context.Context, w *hashstore.Writer, o hibp.Options) error
-	FreeSpace   func(path string) (uint64, error)
+	// UpdateStoreWith is UpdateStore with options (an administrator's
+	// allow-unreadable-current override).
+	UpdateStoreWith func(ctx context.Context, root string, o hashstore.UpdateOptions, fetch func(ctx context.Context, w *hashstore.Writer) error, free func(path string) (uint64, error)) (hashstore.Manifest, error)
+	Fetch           func(ctx context.Context, w *hashstore.Writer, o hibp.Options) error
+	FreeSpace       func(path string) (uint64, error)
 
 	hashesMu sync.Mutex // one store update per root at a time
-	auditMu  sync.Mutex // serialises query-then-start of the audit service
+	syncMu   sync.Mutex // one sync at a time, scheduled or requested
+
+	jobMu   sync.Mutex
+	running map[string]bool // jobs started over the pipe
+	jobWG   sync.WaitGroup
+	runCtx  context.Context // set by Serve; jobs started over the pipe stop with it
+	auditMu sync.Mutex      // serialises query-then-start of the audit service
 
 	mu         sync.Mutex
 	gaps       *int
@@ -82,7 +91,7 @@ func NewSyncService(cfg *config.Config, p Paths, bus Bus, starter Starter, loc *
 	return &SyncService{
 		Cfg: cfg, Paths: p, Bus: bus, Starter: starter, Loc: loc, Logf: logf, Now: time.Now, Tracker: NewTracker(),
 		PickDC: ad.PickDC, OpenDir: ad.Open, SyncRun: syncer.Run,
-		UpdateStore: hashstore.Update, Fetch: hibp.Fetch, FreeSpace: hashstore.FreeSpace,
+		UpdateStore: hashstore.Update, UpdateStoreWith: hashstore.UpdateWithOptions, Fetch: hibp.Fetch, FreeSpace: hashstore.FreeSpace,
 	}
 }
 
@@ -126,6 +135,9 @@ func (s *SyncService) Jobs() []Job {
 
 // Serve runs the scheduler until ctx is done.
 func (s *SyncService) Serve(ctx context.Context, clock Clock) {
+	s.jobMu.Lock()
+	s.runCtx = ctx
+	s.jobMu.Unlock()
 	Loop(ctx, clock, s.Jobs(), WithEmitter(s), WithTracker(s.Tracker), WithLogf(s.logf), WithVersions(s.versions))
 }
 
@@ -165,6 +177,8 @@ func (s *SyncService) snapshot() (*state.Snapshot, error) {
 // syncJob runs one sync against one DC and, if a flagged account changed
 // its password, starts an early re-check while the audit window is open.
 func (s *SyncService) syncJob(ctx context.Context) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	dom := s.Cfg.Domain()
 	started := s.Now()
 	dc, err := s.PickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
@@ -254,15 +268,22 @@ func (s *SyncService) startAudit(why string) error {
 }
 
 // hashesJob downloads a new hash store version (design section 6.2).
-func (s *SyncService) hashesJob(ctx context.Context) error {
+func (s *SyncService) hashesJob(ctx context.Context) error { return s.hashesJobWith(ctx, false) }
+
+func (s *SyncService) hashesJobWith(ctx context.Context, allowUnreadable bool) error {
 	s.hashesMu.Lock()
 	defer s.hashesMu.Unlock()
 	start := s.Now()
 	emit(s, s.logf, events.EvJobStart, map[string]string{"job": "hashes"})
 	opts := hibp.Options{Concurrency: s.Cfg.Hashes.Concurrency, UserAgent: "adhibp/" + version.Version}
-	m, err := s.UpdateStore(ctx, s.Paths.Root, func(ctx context.Context, w *hashstore.Writer) error {
-		return s.Fetch(ctx, w, opts)
-	}, s.FreeSpace)
+	fetch := func(ctx context.Context, w *hashstore.Writer) error { return s.Fetch(ctx, w, opts) }
+	var m hashstore.Manifest
+	var err error
+	if allowUnreadable {
+		m, err = s.UpdateStoreWith(ctx, s.Paths.Root, hashstore.UpdateOptions{AllowUnreadableCurrent: true}, fetch, s.FreeSpace)
+	} else {
+		m, err = s.UpdateStore(ctx, s.Paths.Root, fetch, s.FreeSpace)
+	}
 	end := map[string]string{"job": "hashes", "duration": s.Now().Sub(start).Round(time.Second).String()}
 	switch {
 	case err == nil:
@@ -477,13 +498,13 @@ func filetimeToTime(ft int64) time.Time {
 
 // Handler returns the pipe handler backed by this service.
 func (s *SyncService) Handler(secrets SecretStore) *Handler {
-	h := &Handler{Status: s.StatusInfo, User: s.UserInfo}
+	h := &Handler{Status: s.StatusInfo, User: s.UserInfo, RunJob: s.runJobRequest}
 	if secrets != nil {
 		h.SetSecret = func(caller Caller, name, value, reason string) error {
 			if err := secrets.SetSMTPPassword(value); err != nil {
 				return err
 			}
-			f := map[string]string{"action": "secrets set " + name, "caller": caller.Name}
+			f := map[string]string{"action": "secrets_set_" + name, "caller": caller.Name}
 			if reason != "" {
 				f["reason"] = reason
 			}
@@ -499,3 +520,54 @@ type SecretStore interface {
 	outputs.SecretSource
 	SetSMTPPassword(pw string) error
 }
+
+// runJobRequest starts a job asked for over the pipe. It runs under this
+// service's identity, not the administrator's, and records the pipe caller in
+// event 1900 before starting. It returns once the job has started.
+func (s *SyncService) runJobRequest(caller Caller, job string, allowUnreadable bool, reason string) error {
+	action := "run_sync"
+	if job == "hashes" {
+		action = "hashes_update"
+	}
+	f := map[string]string{"caller": caller.Name, "action": action, "reason": reason}
+	if allowUnreadable {
+		f["detail"] = "allow_unreadable_current"
+	}
+	ev, err := events.New(events.EvAdminAction, f)
+	if err != nil {
+		return fmt.Errorf("refused: %w", err)
+	}
+	s.jobMu.Lock()
+	if s.running[job] {
+		s.jobMu.Unlock()
+		return fmt.Errorf("%s is already running", job)
+	}
+	if s.running == nil {
+		s.running = map[string]bool{}
+	}
+	s.running[job] = true
+	ctx := s.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.jobWG.Add(1)
+	s.jobMu.Unlock()
+	s.Emit(ev)
+	go func() {
+		defer s.jobWG.Done()
+		defer func() { s.jobMu.Lock(); delete(s.running, job); s.jobMu.Unlock() }()
+		var err error
+		if job == "hashes" {
+			err = s.hashesJobWith(ctx, allowUnreadable)
+		} else {
+			err = s.syncJob(ctx)
+		}
+		if err != nil {
+			s.logf("run %s: %v", job, err)
+		}
+	}()
+	return nil
+}
+
+// WaitJobs waits for jobs started over the pipe to finish.
+func (s *SyncService) WaitJobs() { s.jobWG.Wait() }

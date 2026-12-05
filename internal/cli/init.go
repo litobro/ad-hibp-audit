@@ -74,7 +74,7 @@ func splitList(s, sep string) []string {
 // fields are the wizard's questions, prefilled from the flags.
 func (o *initOptions) fields() []wizard.Field {
 	return []wizard.Field{
-		{Key: "domain", Label: "AD domain DNS name", Help: "for example corp.example.com", Value: o.Domain, Required: true},
+		{Key: "domain", Label: "AD domain DNS name", Help: "for example corp.contoso.com", Value: o.Domain, Required: true},
 		{Key: "timezone", Label: "Schedule time zone", Help: "IANA name, for example America/Vancouver", Value: o.Timezone, Required: true},
 		{Key: "include", Label: "OUs to keep in the baseline group", Help: "distinguished names separated by ;", Value: strings.Join(o.IncludeOUs, ouSep), Required: true},
 		{Key: "exclude", Label: "OUs to exclude", Help: "distinguished names separated by ; (optional)", Value: strings.Join(o.ExcludeOUs, ouSep)},
@@ -85,12 +85,12 @@ func (o *initOptions) fields() []wizard.Field {
 		{Key: "smtp", Label: "SMTP relay host:port (optional)", Value: o.SMTP},
 		{Key: "mailfrom", Label: "Mail from address (optional)", Value: o.MailFrom},
 		{Key: "mailto", Label: "Admin mail address(es), comma separated (optional)", Value: o.MailTo},
-		{Key: "syslog", Label: "Syslog target (optional)", Help: "for example tls://siem.corp.example.com:6514", Value: o.Syslog},
+		{Key: "syslog", Label: "Syslog target (optional)", Help: "for example tls://siem.corp.contoso.com:6514", Value: o.Syslog},
 		{Key: "reason", Label: "Reason (recorded in the audit event)", Value: o.Reason, Required: true},
 	}
 }
 
-func (o *initOptions) setFields(fs []wizard.Field) {
+func (o *initOptions) setFields(fs []wizard.Field) error {
 	for _, f := range fs {
 		switch f.Key {
 		case "domain":
@@ -108,9 +108,11 @@ func (o *initOptions) setFields(fs []wizard.Field) {
 		case "rotate":
 			o.RotateGroup = f.Value
 		case "grace":
-			if n, err := strconv.Atoi(f.Value); err == nil {
-				o.GraceDays = n
+			n, err := strconv.Atoi(f.Value)
+			if err != nil || n < 1 {
+				return fmt.Errorf("grace days: %q is not a whole number of days (1 or more)", f.Value)
 			}
+			o.GraceDays = n
 		case "smtp":
 			o.SMTP = f.Value
 		case "mailfrom":
@@ -123,6 +125,7 @@ func (o *initOptions) setFields(fs []wizard.Field) {
 			o.Reason = f.Value
 		}
 	}
+	return nil
 }
 
 // buildConfig turns the options into a config in report-only mode. The preset
@@ -227,7 +230,7 @@ func runInit(args []string, e *env) int {
 	o := defaultInitOptions()
 	fs := e.newFlags("init")
 	c.add(fs, true)
-	fs.StringVar(&o.Domain, "domain", "", "AD domain DNS name, for example corp.example.com")
+	fs.StringVar(&o.Domain, "domain", "", "AD domain DNS name, for example corp.contoso.com")
 	fs.StringVar(&o.Server, "server", "", "domain controller to check against (default: the PDC emulator)")
 	fs.StringVar(&o.Timezone, "timezone", "", "IANA time zone for the schedules, for example America/Vancouver")
 	fs.StringVar(&o.Host, "host", o.Host, "this host's computer account, with the trailing $")
@@ -243,7 +246,7 @@ func runInit(args []string, e *env) int {
 	fs.StringVar(&o.SMTP, "smtp", "", "SMTP relay host:port (optional)")
 	fs.StringVar(&o.MailFrom, "mail-from", "", "sender address")
 	fs.StringVar(&o.MailTo, "mail-to", "", "admin address(es), comma separated")
-	fs.StringVar(&o.Syslog, "syslog", "", "syslog target, for example tls://siem.corp.example.com:6514")
+	fs.StringVar(&o.Syslog, "syslog", "", "syslog target, for example tls://siem.corp.contoso.com:6514")
 	fs.StringVar(&o.Preset, "preset", o.Preset, "policy preset: nist (15+ characters, no expiry, no composition rules)")
 	fs.BoolVar(&o.NoChecks, "no-checks", false, "skip the prerequisite checks (writes the config without reading the directory)")
 	fs.BoolVar(&o.Force, "force", false, "replace an existing config file")
@@ -283,6 +286,7 @@ func runInit(args []string, e *env) int {
 		return e.finish("init", err)
 	}
 	if _, err := config.Load(c.configPath()); err != nil { // what we wrote must load
+		e.adminAction("init", reason, "outcome", "partial")
 		return e.finish("init", fmt.Errorf("wrote %s but it does not load: %w", c.configPath(), err))
 	}
 	e.adminAction("init", reason)
@@ -321,11 +325,23 @@ func (e *env) preflight(ctx context.Context, cfg *config.Config, o *initOptions,
 	}
 	defer adm.Close()
 
+	e.checkFunctionalLevel(ctx, adm, warn, okf)
 	e.checkKDS(ctx, adm, warn, okf)
 	e.checkEntraConnect(ctx, adm, warn, okf)
 	if host, err := e.newHost(root); err == nil {
 		if others, err := host.OtherServices(); err == nil && len(others) > 0 {
 			warn("this host runs other services (%s); it is tier 0 once apply grants it the gMSAs", strings.Join(others, ", "))
+		}
+		if admins, err := host.LocalAdministrators(); err == nil {
+			var extra []string
+			for _, a := range admins {
+				if !expectedLocalAdmin(a) {
+					extra = append(extra, a)
+				}
+			}
+			if len(extra) > 0 {
+				warn("the local Administrators group has extra members (%s); this host is tier 0, so keep it to the people who must administer it", strings.Join(extra, ", "))
+			}
 		}
 	}
 	return e.coverage(ctx, adm, dom)
@@ -395,7 +411,9 @@ func (e *env) coverage(ctx context.Context, adm ad.Admin, dom *config.Domain) er
 	}
 	under := func(dn string, ous []config.OURef) bool {
 		for _, ou := range ous {
-			if strings.HasSuffix(strings.ToLower(dn), strings.ToLower(ou.OU)) {
+			d, o := strings.ToLower(dn), strings.ToLower(ou.OU)
+			// The OU itself or an object under it: a "," must precede the OU's DN.
+			if d == o || strings.HasSuffix(d, ","+o) {
 				return true
 			}
 		}
@@ -409,4 +427,30 @@ func (e *env) coverage(ctx context.Context, adm ad.Admin, dom *config.Domain) er
 	}
 	fmt.Fprintf(e.out, "coverage: %d of %d enabled users are in scope; %d are not covered by any rule\n", covered, len(all), len(all)-covered)
 	return nil
+}
+
+// expectedLocalAdmin reports whether a local Administrators member is one
+// every domain-joined host has: the built-in Administrator and Domain Admins.
+func expectedLocalAdmin(name string) bool {
+	n := strings.ToLower(name)
+	if i := strings.LastIndex(n, `\`); i >= 0 {
+		n = n[i+1:]
+	}
+	return n == "administrator" || n == "domain admins"
+}
+
+// minFunctionalLevel is Windows Server 2016, the oldest platform the design
+// supports (section 3).
+const minFunctionalLevel = 7
+
+func (e *env) checkFunctionalLevel(ctx context.Context, adm ad.Admin, warn, okf func(string, ...any)) {
+	n, err := adm.DomainFunctionality(ctx)
+	switch {
+	case err != nil:
+		warn("could not read the domain functional level: %v", err)
+	case n < minFunctionalLevel:
+		warn("domain functional level %d is below Windows Server 2016 (7): the design supports 2016 or later", n)
+	default:
+		okf("domain functional level %d", n)
+	}
 }

@@ -27,6 +27,9 @@ type Admin interface {
 	SIDOf(ctx context.Context, sam string) (string, error)
 	// KDSRootKeys lists the forest's KDS root keys.
 	KDSRootKeys(ctx context.Context) ([]KDSKey, error)
+	// DomainFunctionality returns the rootDSE domainFunctionality level
+	// (7 is Windows Server 2016).
+	DomainFunctionality(ctx context.Context) (int, error)
 	// FindGMSA looks a gMSA up by sAMAccountName (with the trailing $).
 	FindGMSA(ctx context.Context, sam string) (GMSAInfo, error)
 	CreateGMSA(ctx context.Context, s GMSASpec) (GUID, error)

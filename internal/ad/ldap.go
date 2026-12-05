@@ -29,11 +29,12 @@ const (
 var userAttrs = strings.Split(userAttrList, ",")
 
 type ldapDir struct {
-	conn     *ldap.Conn
-	baseDN   string // defaultNamingContext
-	configNC string // configurationNamingContext
-	server   string // DC dnsHostName from rootDSE (dialled host if absent)
-	closeFn  func()
+	conn      *ldap.Conn
+	baseDN    string // defaultNamingContext
+	configNC  string // configurationNamingContext
+	funcLevel string // domainFunctionality
+	server    string // DC dnsHostName from rootDSE (dialled host if absent)
+	closeFn   func()
 }
 
 var _ Directory = (*ldapDir)(nil)
@@ -96,6 +97,7 @@ func open(ctx context.Context, server, realm string) (*ldapDir, error) {
 		dir.baseDN = realmToDN(realm)
 	}
 	dir.configNC = root.GetAttributeValue("configurationNamingContext")
+	dir.funcLevel = root.GetAttributeValue("domainFunctionality")
 	// Record the DC by its own name (rootDSE dnsHostName), not the string
 	// dialled, which may be an alias or address.
 	if h := root.GetAttributeValue("dnsHostName"); h != "" {
@@ -114,7 +116,7 @@ func realmToDN(realm string) string {
 
 func (d *ldapDir) rootDSE() (*ldap.Entry, error) {
 	res, err := d.conn.Search(ldap.NewSearchRequest("", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
-		"(objectClass=*)", []string{"defaultNamingContext", "configurationNamingContext", "dnsHostName"}, nil))
+		"(objectClass=*)", []string{"defaultNamingContext", "configurationNamingContext", "dnsHostName", "domainFunctionality"}, nil))
 	if err != nil {
 		return nil, mapErr(err)
 	}

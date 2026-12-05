@@ -85,6 +85,9 @@ func runException(args []string, e *env) int {
 		if len(missing) > 0 {
 			return e.finish("exception", usagef("%s required", strings.Join(sortStrings(missing), ", ")))
 		}
+		if _, err := needReason(why); err != nil {
+			return e.finish("exception", err)
+		}
 		now := e.now()
 		exp, err := parseExpiry(expires, now)
 		if err != nil {
@@ -102,7 +105,7 @@ func runException(args []string, e *env) int {
 		if err := db.AddException(state.Exception{GUID: g, Owner: strings.TrimSpace(owner), Reason: strings.TrimSpace(why), Created: now, Expires: exp}); err != nil {
 			return e.finish("exception", err)
 		}
-		e.adminAction("exception add "+pos[0], strings.TrimSpace(why))
+		e.adminAction("exception_add", strings.TrimSpace(why), "user", pos[0])
 		fmt.Fprintf(e.out, "exception for %s until %s (owner %s)\n", pos[0], exp.Format(time.RFC3339), owner)
 	case "list":
 		db, err := c.openLedger(true)
@@ -145,7 +148,7 @@ func runException(args []string, e *env) int {
 		if err := db.RemoveException(g); err != nil {
 			return e.finish("exception", err)
 		}
-		e.adminAction("exception remove "+pos[0], reason)
+		e.adminAction("exception_remove", reason, "user", pos[0])
 		fmt.Fprintf(e.out, "exception for %s removed\n", pos[0])
 	default:
 		return e.finish("exception", usagef("unknown subcommand %q (add, list or remove)", sub))

@@ -281,3 +281,12 @@ func TestOutputsNewKeys(t *testing.T) {
 	}
 	wantErr(t, "  account_names: plain", "  jsonl: { dir: events }\n  account_names: plain", "outputs.jsonl.dir")
 }
+
+func TestRejectMorePrivilegedTargets(t *testing.T) {
+	for _, g := range []string{"Key Admins", "Enterprise Key Admins", "Cert Publishers", "Domain Controllers",
+		"Read-only Domain Controllers", "Enterprise Read-only Domain Controllers", "Replicator", "key admins"} {
+		wantErr(t, `- group: PSO-Baseline
+        include`, `- group: "`+g+`"
+        include`, "privileged group")
+	}
+}

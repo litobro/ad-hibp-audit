@@ -64,6 +64,15 @@ func (d *ldapDir) SIDOf(ctx context.Context, sam string) (string, error) {
 	return sidOf(e)
 }
 
+// DomainFunctionality returns the domain functional level from the rootDSE.
+func (d *ldapDir) DomainFunctionality(context.Context) (int, error) {
+	n, err := strconv.Atoi(d.funcLevel)
+	if err != nil {
+		return 0, fmt.Errorf("ad: rootDSE domainFunctionality %q: %w", d.funcLevel, err)
+	}
+	return n, nil
+}
+
 func (d *ldapDir) KDSRootKeys(ctx context.Context) ([]KDSKey, error) {
 	if d.configNC == "" {
 		return nil, errors.New("ad: rootDSE has no configurationNamingContext")

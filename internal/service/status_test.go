@@ -139,3 +139,34 @@ func TestHandlerOps(t *testing.T) {
 		t.Fatalf("serve: %v %+v", err, resp)
 	}
 }
+
+func TestHandlerRunJob(t *testing.T) {
+	var got []string
+	h := &Handler{RunJob: func(c Caller, job string, allow bool, reason string) error {
+		got = append(got, c.Name+"|"+job+"|"+reason)
+		if allow {
+			got = append(got, "allow")
+		}
+		return nil
+	}}
+	ctx := context.Background()
+	req := Request{Op: OpRunJob, Job: "hashes", AllowUnreadableCurrent: true, Reason: "restored store"}
+	if r := h.Handle(ctx, req, Caller{Name: `CORP\helpdesk1`}); r.OK || r.Error != ErrAccessDenied.Error() || len(got) != 0 {
+		t.Fatalf("non-admin: %+v %v", r, got)
+	}
+	if r := h.Handle(ctx, req, Caller{Name: `CORP\admin1`, Admin: true}); !r.OK || len(got) != 2 || got[0] != `CORP\admin1|hashes|restored store` {
+		t.Fatalf("admin: %+v %v", r, got)
+	}
+	for name, bad := range map[string]Request{
+		"unknown job":   {Op: OpRunJob, Job: "audit", Reason: "r"},
+		"no reason":     {Op: OpRunJob, Job: "sync"},
+		"allow on sync": {Op: OpRunJob, Job: "sync", Reason: "r", AllowUnreadableCurrent: true},
+	} {
+		if r := h.Handle(ctx, bad, Caller{Admin: true}); r.OK {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if r := (&Handler{}).Handle(ctx, req, Caller{Admin: true}); r.OK {
+		t.Fatal("run-job without a handler accepted")
+	}
+}

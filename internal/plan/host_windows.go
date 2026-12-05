@@ -660,3 +660,44 @@ func runQuiet(name string, args ...string) ([]byte, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.CombinedOutput()
 }
+
+var (
+	netapi32                    = windows.NewLazySystemDLL("netapi32.dll")
+	procNetLocalGroupGetMembers = netapi32.NewProc("NetLocalGroupGetMembers")
+	procNetApiBufferFree        = netapi32.NewProc("NetApiBufferFree")
+)
+
+// LocalAdministrators lists the members of the local Administrators group
+// (found by its well-known SID, so a renamed or localized group works).
+func (h *winHost) LocalAdministrators() ([]string, error) {
+	sid, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return nil, err
+	}
+	group, _, _, err := sid.LookupAccount("")
+	if err != nil {
+		return nil, err
+	}
+	gp, err := windows.UTF16PtrFromString(group)
+	if err != nil {
+		return nil, err
+	}
+	var buf *byte
+	var read, total uint32
+	var resume uintptr
+	// Level 3: LOCALGROUP_MEMBERS_INFO_3 holds one DOMAIN\name string.
+	r, _, _ := procNetLocalGroupGetMembers.Call(0, uintptr(unsafe.Pointer(gp)), 3,
+		uintptr(unsafe.Pointer(&buf)), 0xFFFFFFFF, uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)), uintptr(unsafe.Pointer(&resume)))
+	if r != 0 {
+		return nil, fmt.Errorf("NetLocalGroupGetMembers: status %d", r)
+	}
+	defer procNetApiBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	var out []string
+	if read > 0 {
+		for _, p := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
+			out = append(out, windows.UTF16PtrToString(p))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}

@@ -230,6 +230,9 @@ var privilegedGroups = map[string]bool{
 	"administrators": true, "account operators": true, "server operators": true,
 	"print operators": true, "backup operators": true,
 	"group policy creator owners": true, "dnsadmins": true,
+	"key admins": true, "enterprise key admins": true, "cert publishers": true,
+	"domain controllers": true, "read-only domain controllers": true,
+	"enterprise read-only domain controllers": true, "replicator": true,
 }
 
 // checkGroup validates one configured group name. target marks groups the tool

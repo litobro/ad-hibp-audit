@@ -16,13 +16,6 @@ import (
 	"golang.org/x/term"
 
 	"github.com/litobro/ad-hibp-audit/internal/cli/wizard"
-	"github.com/litobro/ad-hibp-audit/internal/config"
-	"github.com/litobro/ad-hibp-audit/internal/events"
-	"github.com/litobro/ad-hibp-audit/internal/hashstore"
-	"github.com/litobro/ad-hibp-audit/internal/hibp"
-	"github.com/litobro/ad-hibp-audit/internal/outputs"
-	"github.com/litobro/ad-hibp-audit/internal/service"
-	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
 func escapeFilter(s string) string { return ldap.EscapeFilter(s) }
@@ -74,57 +67,5 @@ func runWizard(o *initOptions, in io.Reader, out io.Writer) error {
 	if err := wizard.Run(fields, in, out); err != nil {
 		return err
 	}
-	o.setFields(fields)
-	return nil
-}
-
-// runJobInProcess runs a sync-service job with the administrator's own
-// identity. sync uses the sync service's code; hashes calls the store update
-// directly so the unreadable-current override can be passed.
-func runJobInProcess(ctx context.Context, e *env, cfg *config.Config, root, job string, o jobOptions) error {
-	p := service.Paths{Root: root}
-	switch job {
-	case "hashes":
-		return runHashes(ctx, e, cfg, p.Root, o)
-	case "sync":
-		loc, err := service.Location(cfg)
-		if err != nil {
-			return err
-		}
-		logf := func(f string, a ...any) { fmt.Fprintf(e.errOut, "adhibp: "+f+"\n", a...) }
-		s := service.NewSyncService(cfg, p, cliBus{e}, nil, loc, logf)
-		for _, j := range s.Jobs() {
-			if j.Name == "sync" {
-				return j.Run(ctx)
-			}
-		}
-		return errors.New("sync job not found")
-	}
-	return fmt.Errorf("unknown job %q", job)
-}
-
-// cliBus adapts the CLI's emitter to the sync service's Bus.
-type cliBus struct{ e *env }
-
-func (b cliBus) Emit(ev events.Event) { b.e.emit(ev) }
-
-// Digest is not sent from the CLI: only the sync service sends email.
-func (cliBus) Digest(time.Time, outputs.DigestData) error { return nil }
-
-func runHashes(ctx context.Context, e *env, cfg *config.Config, root string, o jobOptions) error {
-	opts := hibp.Options{Concurrency: cfg.Hashes.Concurrency, UserAgent: "adhibp/" + version.Version}
-	m, err := hashstore.UpdateWithOptions(ctx, root, hashstore.UpdateOptions{AllowUnreadableCurrent: o.AllowUnreadableCurrent},
-		func(ctx context.Context, w *hashstore.Writer) error { return hibp.Fetch(ctx, w, opts) }, hashstore.FreeSpace)
-	switch {
-	case err == nil:
-		fmt.Fprintf(e.out, "hash store %s: %d hashes\n", m.Version, m.Count)
-	case errors.Is(err, hashstore.ErrNoSpace):
-		e.send(events.EvStoreInvalid, map[string]string{"detail": "no_space"})
-	case errors.Is(err, hashstore.ErrCurrentUnreadable), errors.Is(err, hashstore.ErrPreviousUnreadable):
-		e.send(events.EvStoreInvalid, map[string]string{"detail": "current_unreadable"})
-		fmt.Fprintln(e.errOut, "hashes: the current store is unreadable; check it, then retry with --allow-unreadable-current")
-	default:
-		e.send(events.EvDownloadFailed, map[string]string{"detail": "update_failed"})
-	}
-	return err
+	return o.setFields(fields)
 }

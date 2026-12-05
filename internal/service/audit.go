@@ -92,9 +92,18 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	dom := a.Cfg.Domain()
 	now := a.Now()
 	w := AuditWindow(dom, a.Loc)
+	// override.json is always read and deleted, so it is used at most once.
+	ov := a.takeOverride(now)
+	forced := false
 	if !w.Contains(now) {
-		emit(a.Bus, a.logf, events.EvRunMissedWindow, map[string]string{"job": "audit", "detail": detailOutsideWindow})
-		return ErrOutsideWindow
+		if ov == nil || !a.announceOverride(ov) {
+			emit(a.Bus, a.logf, events.EvRunMissedWindow, map[string]string{"job": "audit", "detail": detailOutsideWindow})
+			return ErrOutsideWindow
+		}
+		// Replace the window by one that holds this run, so audit.Run does
+		// not stop at its first account.
+		w = overrideWindow(now, ov.Expires, a.Loc)
+		forced = true
 	}
 
 	ledger, err := a.OpenLedger(a.Paths.AuditDB())
@@ -107,6 +116,9 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 		return a.setupFailed("ledger", fmt.Errorf("read last nightly: %w", err))
 	}
 	kind, _ := decideKind(w, schedule.Daily(a.Cfg.Schedule.Audit, a.Loc), now, last)
+	if forced {
+		kind = audit.Nightly // an administrator asked for a full audit now
+	}
 	a.logf("audit: %s run", kind)
 
 	dc, err := a.PickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
@@ -253,4 +265,29 @@ func resolveGroups(ctx context.Context, dir ad.Directory, dom *config.Domain) (s
 		scope = append(scope, dn)
 	}
 	return rotate, scope, nil
+}
+
+// announceOverride emits event 1900 (action outside_window) naming the
+// administrator who asked for the run. It reports false if the event cannot
+// be built, in which case the override is refused: no run goes unrecorded.
+func (a *AuditService) announceOverride(o *Override) bool {
+	ev, err := events.New(events.EvAdminAction, map[string]string{"caller": o.Caller, "action": "outside_window", "reason": o.Reason})
+	if err != nil {
+		a.logf("audit: override ignored: %v", err)
+		return false
+	}
+	a.Bus.Emit(ev)
+	return true
+}
+
+// overrideWindow is a window from the current minute to the override's expiry.
+func overrideWindow(now, expires time.Time, loc *time.Location) schedule.Window {
+	if loc == nil {
+		loc = time.UTC
+	}
+	end := expires.In(loc)
+	if end.Format("15:04") == now.In(loc).Format("15:04") {
+		end = end.Add(time.Minute)
+	}
+	return schedule.Window{Start: now.In(loc).Format("15:04"), End: end.Format("15:04"), Loc: loc}
 }

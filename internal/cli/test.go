@@ -26,7 +26,7 @@ func Test(args []string, out, errOut io.Writer) int { return runTest(args, defau
 
 func runTest(args []string, e *env) int {
 	if len(args) == 0 || (args[0] != "email" && args[0] != "syslog") {
-		return e.finish("test", usagef("usage: adhibp test email|syslog"))
+		return e.finish("test", usagef("usage: adhibp test email|syslog\n\ntest email sends a sample digest and works from the CLI only with outputs.email.auth: none; with plain or login the password is held by the sync service, which the CLI cannot read."))
 	}
 	var c common
 	fs := e.newFlags("test " + args[0])

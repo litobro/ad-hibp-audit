@@ -16,6 +16,7 @@ import (
 type FakeAdmin struct {
 	*Fake
 	mu        sync.Mutex
+	funcLevel int
 	domainDN  string
 	sids      map[string]string // lower sAMAccountName → SID
 	gmsas     map[string]*GMSAInfo
@@ -121,6 +122,19 @@ func (f *FakeAdmin) addPSO(name string, s PSOSettings, appliesTo []string) GUID 
 	p := &PSOInfo{GUID: f.newGUID(), DN: dn, Name: name, Settings: s, AppliesTo: slices.Clone(appliesTo)}
 	f.psos[strings.ToLower(dn)] = p
 	return p.GUID
+}
+
+// SetDomainFunctionality sets the level DomainFunctionality reports (default 7).
+func (f *FakeAdmin) SetDomainFunctionality(n int) { f.mu.Lock(); f.funcLevel = n; f.mu.Unlock() }
+
+// DomainFunctionality returns the configured level.
+func (f *FakeAdmin) DomainFunctionality(context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.funcLevel == 0 {
+		return 7, nil
+	}
+	return f.funcLevel, nil
 }
 
 // SetKDSKeys replaces the KDS root keys.

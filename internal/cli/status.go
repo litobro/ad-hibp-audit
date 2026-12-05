@@ -16,7 +16,7 @@ import (
 func (e *env) ask(req service.Request) (service.Response, error) {
 	conn, err := e.dialPipe()
 	if err != nil {
-		return service.Response{}, err
+		return service.Response{}, errPipeDown{err}
 	}
 	defer conn.Close()
 	if err := service.WriteMessage(conn, req); err != nil {

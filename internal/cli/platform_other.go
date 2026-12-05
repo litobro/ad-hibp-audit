@@ -3,12 +3,12 @@
 package cli
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 
-	"context"
-	"fmt"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 )
 
@@ -27,6 +27,8 @@ func domainJoined() (string, error) { return "", errWindowsOnly }
 func dialStatusPipe() (io.ReadWriteCloser, error) { return nil, errWindowsOnly }
 
 func startAuditService(context.Context) error { return errWindowsOnly }
+
+func startSyncService(context.Context) error { return errWindowsOnly }
 
 // defaultEmitter has no Event Log off Windows: events go to stderr as CEF.
 func defaultEmitter(errOut io.Writer) func(events.Event) {

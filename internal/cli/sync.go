@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -54,6 +55,10 @@ func runSync(args []string, e *env) int {
 	if err != nil {
 		return e.finish("sync", fmt.Errorf("resolve %s: %w", dn, err))
 	}
+	// state.db is created by apply, never by the CLI.
+	if _, err := os.Stat(c.paths().StateDB()); err != nil {
+		return e.finish("sync", fmt.Errorf("state.db not found at %s: has apply been run? (%w)", c.paths().StateDB(), err))
+	}
 	db, err := state.OpenState(c.paths().StateDB())
 	if err != nil {
 		return e.finish("sync", err)
@@ -62,7 +67,7 @@ func runSync(args []string, e *env) int {
 	if err := db.Register(syncer.KindOU, dn, g, false); err != nil { // dn is spelled as in the config
 		return e.finish("sync", err)
 	}
-	e.adminAction("sync reregister-ou", reason)
+	e.adminAction("sync_reregister_ou", reason)
 	fmt.Fprintf(e.out, "OU %s registered with objectGUID %s\n", dn, g)
 	return 0
 }

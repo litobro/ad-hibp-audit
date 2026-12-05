@@ -52,21 +52,86 @@ func domainJoined() (string, error) {
 	return "", fmt.Errorf("this host has no DNS domain name: it is not domain-joined")
 }
 
-// dialStatusPipe connects to the sync service's pipe.
+// dialStatusPipe connects to the sync service's pipe, then checks who serves
+// it before anything is written: the server process's token user must be the
+// sync service's account or SYSTEM.
 func dialStatusPipe() (io.ReadWriteCloser, error) {
-	return os.OpenFile(service.PipeName, os.O_RDWR, 0)
+	f, err := os.OpenFile(service.PipeName, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	sid, err := pipeServerSID(windows.Handle(f.Fd()))
+	if err == nil {
+		err = checkPipeServer(sid, allowedPipeServers())
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
-// startAuditService asks the SCM to start adhibp-audit.
-func startAuditService(ctx context.Context) error {
+// pipeServerSID returns the token user of the process serving the pipe.
+func pipeServerSID(pipe windows.Handle) (string, error) {
+	var pid uint32
+	if err := windows.GetNamedPipeServerProcessId(pipe, &pid); err != nil {
+		return "", fmt.Errorf("pipe server process: %w", err)
+	}
+	p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", fmt.Errorf("open pipe server process %d: %w", pid, err)
+	}
+	defer windows.CloseHandle(p)
+	var tok windows.Token
+	if err := windows.OpenProcessToken(p, windows.TOKEN_QUERY, &tok); err != nil {
+		return "", fmt.Errorf("pipe server token: %w", err)
+	}
+	defer tok.Close()
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return tu.User.Sid.String(), nil
+}
+
+// allowedPipeServers are the accounts that may serve the pipe: SYSTEM and the
+// account adhibp-sync is configured to run as (the sync gMSA).
+func allowedPipeServers() []string {
+	allowed := []string{sidSystem}
+	m, err := mgr.Connect()
+	if err != nil {
+		return allowed
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(service.SyncServiceName)
+	if err != nil {
+		return allowed
+	}
+	defer s.Close()
+	c, err := s.Config()
+	if err != nil || c.ServiceStartName == "" {
+		return allowed
+	}
+	if sid, _, _, err := windows.LookupSID("", c.ServiceStartName); err == nil {
+		allowed = append(allowed, sid.String())
+	}
+	return allowed
+}
+
+func startAuditService(ctx context.Context) error { return startService(ctx, service.AuditServiceName) }
+
+func startSyncService(ctx context.Context) error { return startService(ctx, service.SyncServiceName) }
+
+// startService asks the SCM to start a stopped service.
+func startService(ctx context.Context, name string) error {
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
-	s, err := m.OpenService(service.AuditServiceName)
+	s, err := m.OpenService(name)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", service.AuditServiceName, err)
+		return fmt.Errorf("open %s: %w", name, err)
 	}
 	defer s.Close()
 	st, err := s.Query()
@@ -74,7 +139,7 @@ func startAuditService(ctx context.Context) error {
 		return err
 	}
 	if st.State != svc.Stopped {
-		return fmt.Errorf("%s is already running", service.AuditServiceName)
+		return fmt.Errorf("%s is already running", name)
 	}
 	if err := s.Start(); err != nil {
 		return err

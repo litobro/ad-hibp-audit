@@ -32,6 +32,10 @@ func (p Paths) SyncDir() string  { return filepath.Join(p.Root, "state", "sync")
 func (p Paths) AuditDir() string { return filepath.Join(p.Root, "state", "audit") }
 func (p Paths) StateDB() string  { return filepath.Join(p.SyncDir(), "state.db") }
 func (p Paths) AuditDB() string  { return filepath.Join(p.AuditDir(), "audit.db") }
+
+// Override is the one-shot permission to run the audit outside its window.
+func (p Paths) Override() string { return filepath.Join(p.AuditDir(), "override.json") }
+
 func (p Paths) Snapshot() string { return filepath.Join(p.AuditDir(), "snapshot.json") }
 
 // AdminDir holds apply.db, apply's registry: SYSTEM and Administrators

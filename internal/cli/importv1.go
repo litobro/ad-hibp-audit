@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -149,15 +148,13 @@ func runImportV1(args []string, e *env) int {
 		return e.finish("import-v1", err)
 	}
 	if _, err := config.Load(c.configPath()); err != nil {
+		e.adminAction("import_v1", reason, "outcome", "partial")
 		return e.finish("import-v1", fmt.Errorf("wrote %s but it does not load: %w", c.configPath(), err))
 	}
 	adopts := dedupeAdopts(r.Adopt)
-	if err := writePending(&c, adopts); err != nil {
-		return e.finish("import-v1", err)
-	}
-	e.adminAction("import-v1", reason)
+	e.adminAction("import_v1", reason)
 
-	fmt.Fprintf(e.out, "wrote %s (report-only); %d objects will be adopted by apply\n", c.configPath(), len(adopts))
+	fmt.Fprintf(e.out, "wrote %s (report-only); apply will adopt %d existing objects by name (nothing is registered until then):\n", c.configPath(), len(adopts))
 	for _, a := range adopts {
 		fmt.Fprintf(e.out, "  adopt %s %s\n", a.Kind, a.Name)
 	}
@@ -209,18 +206,6 @@ func dedupeAdopts(in []importv1.Adopt) []importv1.Adopt {
 		out = append(out, a)
 	}
 	return out
-}
-
-func writePending(c *common, adopts []importv1.Adopt) error {
-	list := make([]pendingAdoption, 0, len(adopts))
-	for _, a := range adopts {
-		list = append(list, pendingAdoption{Kind: a.Kind, Name: a.Name, GUID: a.GUID.String()})
-	}
-	b, err := json.MarshalIndent(list, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(pendingPath(c), b, 0o640)
 }
 
 func printList(w io.Writer, title string, l []string) {
