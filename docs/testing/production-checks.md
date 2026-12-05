@@ -153,7 +153,8 @@ Requirements:
 - Both test users are members of the audit scope group (for example
   `PSO-Test-Baseline`), added **by hand**. In report-only mode the sync is a
   dry run: it reports the adds it would make and writes nothing, so it never
-  puts them in the group.
+  puts them in the group. (The audit also checks the users the shadow rules
+  would put there, so test users in the test OU are audited either way.)
 - Test user A has a known-breached password of at least 15 characters that the
   baseline PSO accepts. If the PSO rejects every breached password you try,
   temporarily relax the **test** PSO, not a production one. Test user B has a
@@ -189,13 +190,40 @@ Requirements:
    unexpected `no_password`. If a test user does, its `unicodePwd` was not
    replicated; stop.
 
+6. Confirm the audit gMSA holds *Replicating Directory Changes All* on the
+   domain head. Without it a DC replicates accounts **without** their
+   password hashes, which the audit sees as "no password":
+
+   ```powershell
+   $sid = (Get-ADServiceAccount gmsa-hibp-tsta).SID
+   (Get-Acl "AD:\DC=corp,DC=contoso,DC=com").Access |
+     Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) -eq $sid -and
+                    $_.ObjectType -eq '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' }
+   ```
+
+   One Allow entry must come back (`1131f6ad-…` is
+   *DS-Replication-Get-Changes-All*; `1131f6aa-…`, *Get-Changes*, must be
+   there too).
+7. Prove the `secrets_missing` alert, against these test accounts only and
+   still in report-only (or in a lab). With your change approval and a Domain
+   Admin, remove that one Allow entry for the test audit gMSA, wait for AD
+   replication, and run `adhibp run audit --outside-window -m "check 2,
+   secrets_missing"`. Expect event 1300 with `detail=secrets_missing` at
+   severity 7 (and the alert email, if email is configured), the run marked
+   partial and not clean in the report summary, and `no_password` on both
+   test users. Then put the right back with `adhibp plan` and `adhibp apply
+   -m "check 2, restore replication right"` (plan lists the missing ACE) and
+   run step 1 again: no `no_password`, no 1300. A replication *error* instead
+   of `no_password` also shows the right is enforced; record it and report it.
+
 ### Pass and fail
 
 - Pass: user A has a `breached:true` report line and a 1100 event with
   `mode=report-only`, with no group change; user B is not reported as
   breached; each `run audit --outside-window` produced one 1900 event with
   `detail=outside_window`, and both runs ended with 1001 and no replication
-  error; no `no_password` for in-scope accounts.
+  error; no `no_password` for in-scope accounts; the replication right is
+  present, and removing it raised 1300 `secrets_missing`.
 - Fail: A not reported as breached (the hash did not match, or the password is
   not in the store), a replication or authentication error, a `no_password` on
   a test user, a group change, or a second run that fails. Stop and report
@@ -341,9 +369,10 @@ Requirements:
 - One enabled, dedicated test user in the test OU, with a password you know is
   in HIBP (a well-known breached password). The user must not be privileged,
   must not have an SPN and must not have *password never expires*.
-- `enforcement.mode: enforced` scoped to the test OU only: the include list in
-  the config is the test OU and nothing else. Check `adhibp plan` and the sync
-  coverage in `adhibp status` before you switch it on.
+- The include list in the config is the test OU and nothing else. Check
+  `adhibp plan` and the sync coverage in `adhibp status` before you switch
+  enforcement on in step 2 (`adhibp enforce on`; editing `enforcement.mode` in
+  the config has no effect on an installed system).
 - The "prompt user to change password before expiration" Windows policy set
   to at least `grace_days` on the test workstation (see the README).
 
@@ -351,15 +380,12 @@ Requirements:
 
 1. Run a hash update (`adhibp run hashes -m "check 5"`) if the store is not
    current.
-2. `adhibp enforce on -m "check 5"` **before** the sync. The sync is a dry run
-   in report-only mode (it also writes nothing when the mode is `report-only`,
-   even through `run sync`), so it only adds the user to the baseline group
-   once enforcement is on. Then `adhibp run sync -m "check 5"` and confirm the
-   user is in the baseline group. (Alternatively, add the user to the group by
-   hand and skip the sync.) Only then
-   `adhibp run audit --outside-window -m "check 5"`. Enforcement is
-   mode-wide, so do this only while the config's include list and the
-   baseline group hold nothing but test users.
+2. `adhibp enforce on -m "check 5"`. The sync follows the audit ledger's
+   mode, so this also takes it out of dry-run. Then
+   `adhibp run sync -m "check 5"` and confirm the user is in the baseline
+   group. Only then `adhibp run audit --outside-window -m "check 5"`.
+   Enforcement is mode-wide, so do this only while the config's include list
+   and the baseline group hold nothing but test users.
 3. Confirm the account is flagged: `adhibp status <test user>` reports it
    flagged with a deadline, and event 1100 is in the Application log.
 4. Check the directory:
@@ -373,7 +399,8 @@ Requirements:
    one not in HIBP.
 6. Run `adhibp run audit --outside-window -m "check 5"` again. The account is
    cleared, event 1101 is logged and the user leaves the rotate group.
-7. `adhibp enforce off -m "check 5 done"`.
+7. `adhibp enforce off -m "check 5 done"`. The sync is dry again from its next
+   run.
 8. Teardown for checks 2 to 5. Confirm the test user left the rotate group,
    then disable or delete it. Run `adhibp uninstall --plan`, remove what it
    lists by hand (in the order shown), and delete the config and state folder,
@@ -399,6 +426,10 @@ Requirements:
   against the real scope with enforcement **`report-only`**. The audit scope
   is the adopted v1 group, which v1 keeps populated. Check 6 is the first
   night of the side-by-side run in Cutover step 2.
+- A current hash store: the check 5 teardown removed the state folder and the
+  store with it, so run `adhibp run hashes -m "check 6"` after the apply in
+  Cutover step 1 and wait for it to finish (the audit refuses to run without a
+  valid store).
 - v1 still runs on its schedule. Neither tool may touch the other's groups:
   while v2 is in report-only mode, its sync is a dry run and writes nothing.
 - The same HIBP hash file for both runs, or hash files from the same night.
@@ -443,15 +474,23 @@ Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
    running, so for the 7 side-by-side nights it also affects v1's rotate-group
    users. While v2 is in report-only mode, neither tool touches the other's
    groups. The v1 tasks are disabled in step 3, in the same change. Take the
-   usual change approval first.
+   usual change approval first. Then run `adhibp run hashes -m "cutover"`:
+   the check 5 teardown removed the hash store, and the first night's audit
+   needs a current one. The new `audit.db` is seeded with the config's
+   `enforcement.mode`, so keep it `report-only` in the imported config.
 2. Run v1 and v2 side by side for **7 nights**. v2 stays in `report-only`.
    Each night, compare the flagged sets as in check 6 and read the events and
    the daily digest.
 3. After 7 clean nights, disable the v1 scheduled tasks that `import-v1` listed
    ("disable these v1 scheduled tasks once v2 runs"). Disable them; do not
    delete them yet.
-4. `adhibp enforce on -m "cutover"`. The first enforced run follows the
-   configured backlog (`all`, or `waves` with `per_day`).
+4. `adhibp enforce on -m "cutover"`. This also takes the sync out of dry-run:
+   from its next hourly run it writes baseline group membership (adds and
+   removes, within its safety limits). The first enforced audit follows the
+   configured backlog (`all`, or `waves` with `per_day`). The backlog is
+   one-shot: if you later turn enforcement off and on again, every flag that
+   accumulated meanwhile counts as new and the circuit breaker holds them
+   until you raise `max_new_per_run`.
 5. Watch the first enforced nights: events 1100 and 1200, the daily digest,
    and the rotate group size. If anything looks wrong, `adhibp enforce off -m
    "<why>"` returns to report-only without removing existing flags.
