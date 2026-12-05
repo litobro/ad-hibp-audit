@@ -136,8 +136,8 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
 | Path | Writer | Reader | Notes |
 |---|---|---|---|
 | `adhibp.yaml` | Admins (via CLI) | Both services | ACL: Administrators write, both gMSAs read. |
-| `state/state.db` | Sync, except audit-owned tables | Both | SQLite, pure-Go driver, WAL mode. Tables: object registry (objectGUIDs of everything `apply` created or adopted), runs, flags ledger, exceptions. See below for ownership. |
-| `state/audit.db` | Audit only | Audit, CLI (read) | Flags ledger: objectGUID, sam, flagged_at, original_pwdLastSet, expires_at, offences, status. Kept separate so the sync identity can't edit enforcement state. |
+| `state/state.db` | Sync | Both, CLI | SQLite, pure-Go driver, WAL mode. Tables: object registry (objectGUIDs of everything `apply` created or adopted), sync runs, coverage. |
+| `state/audit.db` | Audit service, and admins through the CLI | Audit, CLI, sync (read-only) | Everything that decides enforcement: flags ledger (objectGUID, sam, flagged_at, original_pwdLastSet, expires_at, offences, status), backlog queue, exceptions, enforcement mode and its clean-run counter. ACL: audit gMSA and Administrators write, sync gMSA read. The sync identity can't flag, unflag, exempt or switch modes. *[designer]* |
 | `hashes/<version>/` | Sync | Audit | Store plus `manifest.json`. A `current` pointer file. Previous version kept. |
 | `reports/` | Audit | Admin group | JSON lines per run. Account names only. |
 | `spool/` | Sync | Sync | Outbound syslog and SMTP buffer. |
@@ -160,7 +160,9 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
    - any include or exclude OU that no longer resolves aborts the whole sync, because a vanished exclusion would put accounts in scope.
 4. Apply adds and removes in batches. Emit 1600 with counts.
 5. Emit coverage gaps: enabled users in the domain that no rule covers, excluding built-in and well-known accounts. This is a count, plus names in the report.
-6. Check whether any flagged account's `pwdLastSet` changed since its flag. If so, start the audit service for an early re-check (section 6.3).
+6. Read `audit.db` (read-only) and check whether any flagged account's `pwdLastSet` changed since its flag. If so, start the audit service for an early re-check (section 6.3).
+
+**Sync in report-only mode.** While `enforcement.mode` is `report-only`, sync also runs dry. It computes and reports adds and removes (event 1600 with `dry_run: true`) but writes nothing, so a side-by-side with v1 never fights over the same adopted groups. *[designer]*
 
 ### 6.2 Hash update (nightly, sync service, before the audit)
 
@@ -195,12 +197,21 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
 | Covered by a valid exception (owner, reason, expiry) | Report only (event 1105). | Nothing |
 | Flagged, password not changed since the flag | Stays flagged | (impossible) |
 | Flagged, password changed since the flag | **Repeat:** stays in the group, `offences++`, event 1106. The user's own change already started a new grace period. | **Clear:** remove from the group, event 1101 with the original `pwdLastSet`. |
+| In the rotate group with **no ledger row** (adopted from v1, or added by hand) | **Adopt as flagged:** ledger row with `flagged_at` = now and original `pwdLastSet` = its current value. No `-1` write. Event 1100 with `adopted: true`. | **Clear** (complete runs only) |
+
+Further rules *[designer]*:
+
+- **The `pwdLastSet = -1` write fails** (denied, AdminSDHolder, blocked inheritance): do **not** add the account to the rotate group, because that would expire an old password with no warning. Record it as `enforce_failed`, emit 1107 (severity 7) and retry next run. `plan` lists in-scope accounts the inherited `pwdLastSet` ACE doesn't reach, worked out from the scope members' parent OUs.
+- **Never write `-1` over `pwdLastSet = 0`** (already must-change): only add the account to the group.
+- **A flagged account leaves scope** (moved, excluded, or removed from the baseline group): it stays flagged and in the rotate group. The audit replicates every ledger account as well as the scope, until a clean hash clears it. Disabled or deleted accounts are closed in the ledger (event 1101, reason `disabled` or `deleted`) and removed from the group.
+- **Several report-only rows match** (for example a privileged account with an SPN): report-only wins, and the privileged severity is kept.
+- **A run overruns `audit.window`:** stop and mark the run partial.
 
 ### 6.5 Enforcement mode and the first run
 
 - `enforcement.mode`:
   - `report-only` (the default after `init`);
-  - `auto`: switches to enforced after `report_only_runs` clean runs, then emits 1910;
+  - `auto`: switches to enforced after `report_only_runs` consecutive clean runs, then emits 1910. A **clean run** is complete (not partial), used a store that passed validation, had no replication or LDAP errors, and wouldn't have tripped the circuit breaker. It does not need zero breached accounts. Any run that isn't clean resets the counter. *[designer]*
   - `enforced`: set by `adhibp enforce on`, which emits 1910 with the admin's identity.
 - **The first enforced run** (backlog): `enforcement.backlog` is either `all`, or `waves` with `per_day: N`. Waves flag the oldest-password accounts first. The rest stay in a ledger queue and are reported.
 - **Circuit breaker** after the backlog: if new flags in one run exceed `max_new_per_run` (default 200), nothing new is enforced and event 1200 (critical) fires. Clears still apply on a complete run.
@@ -228,7 +239,7 @@ Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLas
 | `import-v1` | Reads v1 scheduled tasks (`ShadowUsers.ps1` actions, `Audit-Passwords.ps1` arguments, task principals). It writes an equivalent config that **adopts** the existing groups, PSOs and gMSAs by objectGUID rather than creating new ones. `plan` then shows only the differences, for example the rotate PSO max age changing to `grace_days`. It also lists the tasks to disable once v2 runs. |
 | `status [user]` | Live state from the sync service's named pipe (ACL: Administrators plus a configured help-desk group): next runs, last result per job, store age and count, coverage gaps, flagged and queued counts. With a user: flagged or not, deadline, offences, and whether a later password passed. |
 | `enforce on` / `enforce off` | Switches enforcement mode (section 6.5). |
-| `exception add\|list\|remove` | Exceptions need `--owner`, `--reason` and `--expires`, with at most 365 days. Expired exceptions lapse automatically and emit an event. |
+| `exception add\|list\|remove` (writes `audit.db`) | Exceptions need `--owner`, `--reason` and `--expires`, with at most 365 days. Expired exceptions lapse automatically and emit an event. |
 | `unflag <user> -m <reason>` | Removes the account from the rotate group and records it in the ledger and event 1101. |
 | `run sync\|hashes\|audit` | Runs a job now. Audit runs respect the window unless `--outside-window -m <reason>` is given, which emits 1900. |
 | `secrets set smtp` | Prompts for the password and sends it over the admin-only pipe. The sync service stores it with DPAPI under its own identity. |
@@ -265,7 +276,6 @@ domains:
       window: "01:00-05:00"
     enforcement: { mode: report-only, report_only_runs: 7, backlog: { mode: waves, per_day: 100 },
                    max_new_per_run: 200 }
-    exceptions: []
 schedule: { timezone: America/Vancouver, sync: hourly, hashes: "00:15", audit: "01:30" }
 hashes: { mode: full, max_age: 7d }
 outputs:
@@ -353,3 +363,4 @@ All 19 decisions recorded on 2026-12-04, plus the grace-period method (4.4) and 
 - *[designer]* XOAUTH2 SMTP deferred to project 4.
 - *[designer]* The privileged definition in 6.4.
 - *[designer]* Early re-checks triggered by the sync service, with the audit reading its own ledger.
+- *[designer]* Answers to the reviewer's questions in 5.2, 6.1, 6.4 and 6.5: who owns `audit.db`, dry-run sync in report-only mode, adopting v1 members, failed `-1` writes, flagged accounts that leave scope, and what counts as a clean run.
