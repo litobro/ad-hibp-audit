@@ -30,7 +30,16 @@ Licence: GPLv3.
    severe events.
 
 It starts in **report-only** mode: it computes and reports everything and
-changes nothing until you run `adhibp enforce on`.
+changes nothing, the hourly sync included, until you run `adhibp enforce on`
+(or `enforce auto`).
+
+**Where the mode lives.** The audit ledger (`audit.db`) holds the enforcement
+mode, and it is the only authority. `enforcement.mode` in the config is only a
+seed: `apply` writes it into a newly created `audit.db` and never again, and
+`plan` warns when the two disagree. Change the mode with
+`adhibp enforce on|off|auto -m "<reason>"`. The sync follows the ledger: in
+`report-only` (or when it cannot read the audit's snapshot) it runs dry and
+writes no group membership; in `auto` and `enforced` it writes.
 
 Why not expire passwords on a schedule? NIST SP 800-63B says verifiers
 *should not* require periodic changes but *shall* force a change when there is
@@ -111,7 +120,10 @@ adhibp apply first.plan -m "initial setup"
    since you saved the plan, it refuses (see "Operating notes").
 4. Start the services (`adhibp-sync` runs the hourly and nightly jobs; it starts
    `adhibp-audit` itself). Watch `adhibp status` and the Application log.
-5. After the report-only period, `adhibp enforce on -m "<reason>"`.
+5. After the report-only period, `adhibp enforce on -m "<reason>"` (or
+   `enforce auto` to switch after `report_only_runs` clean runs). Editing
+   `enforcement.mode` in the config does not change the mode of an installed
+   system.
 
 A sample config produced by `init` is in
 [`docs/adhibp.example.yaml`](docs/adhibp.example.yaml). Group names in the
@@ -149,7 +161,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` as for `plan`. |
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
 | `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since. |
-| `enforce on\|off` | Switches enforcement between `enforced` and `report-only`. |
+| `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. |
 | `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception list` and `exception remove <user>` too. Expired exceptions lapse by themselves. |
 | `unflag <user>` | Removes the account from the rotate group and records it in the ledger. |
 | `run sync\|hashes\|audit` | Runs a job now. `hashes update` is the same as `run hashes`. |
@@ -192,12 +204,12 @@ are likely to change:
 | `domains[].shadow[].max_removed_per_run` | Sync safety limit (default 50, or 5% of the group if larger). |
 | `domains[].audit.scope` | Groups (sAMAccountNames) whose transitive members are audited. |
 | `domains[].audit.grace_days` | Days a flagged user has to change the password. |
-| `domains[].audit.window` | When replication is allowed, `HH:MM-HH:MM` in `schedule.timezone`. |
-| `domains[].enforcement.mode` | `report-only`, `auto` (switches to enforced after `report_only_runs` clean runs) or `enforced`. |
-| `domains[].enforcement.backlog` | First enforced run: `all`, or `waves` with `per_day`. |
+| `domains[].audit.window` | Required. When replication is allowed, `HH:MM-HH:MM` in `schedule.timezone`. |
+| `domains[].enforcement.mode` | Seed for a new `audit.db` only: `report-only`, `auto` (switches to enforced after `report_only_runs` clean runs) or `enforced`. After `apply`, use `adhibp enforce`. |
+| `domains[].enforcement.backlog` | First enforced run: `all`, or `waves` with `per_day`. One-shot: see "Backlog" below. |
 | `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
 | `domains[].status_group` | Optional help-desk group allowed to read the status pipe. |
-| `schedule` | `timezone` (required, IANA), `sync` (`hourly`), `hashes` and `audit` times. |
+| `schedule` | `timezone` (required, IANA), `sync` (`hourly`), `hashes` and `audit` (required, inside `audit.window`) times. |
 | `hashes` | `mode: full`, `max_age`, `concurrency` (default 32). |
 | `outputs` | `eventlog`, `syslog` targets (format `cef` or `json`), `email`, `jsonl.dir`, `account_names`. |
 
@@ -245,12 +257,49 @@ Other rules worth knowing:
   it. Disabled or deleted accounts are closed.
 - A **partial** run (any account failed to replicate, or the window ran out)
   can add flags but never clears them.
+- **No password, no clear.** An account whose replication returns no
+  password hash is never cleared or closed as clean: a flagged or adopted
+  account stays as it is and is reported. If more than 1% of the replicated
+  accounts, or more than 10 (whichever is smaller), come back with no
+  password, the run is partial and not clean and event 1300
+  `detail=secrets_missing` fires at severity 7. That almost always means the
+  audit gMSA lost *Replicating Directory Changes All*.
+- **Rotate-group members outside the scope** are audited too, so an adopted
+  member is adopted or cleared. A nested group or computer in the rotate group
+  is left alone.
+- **Report-only covers the would-be scope.** The sync is dry in report-only,
+  so on a fresh install the scope groups are empty; the audit then also checks
+  the users the shadow rules would put there, with its own LDAP reads.
+
+**Backlog.** The backlog is one-shot: the first enforced nightly that selects
+flags uses it up. After `enforce off` and then `on` again, or after a thin
+backlog run, every flag that accumulated meanwhile counts as new, and the
+circuit breaker (`max_new_per_run`) holds them all (event 1200) until you
+raise `max_new_per_run` for a run.
 
 ## Events
 
 Events go to the Windows Application log, source `adhibp`. The same records
 go to syslog (RFC 5424 over UDP, TCP or TLS) as CEF or JSON, and to a JSON
 lines file if `outputs.jsonl.dir` is set.
+
+**CLI events reach the SIEM too.** Admin actions (1900, 1910, 1101 from
+`unflag` ...) go to the Event Log, the configured syslog targets and the CLI's
+own `events\cli` folder as JSON lines. Delivery is best effort and bounded (a
+few seconds): it never blocks the action, and syslog frames not yet sent wait
+in `spool\cli` for the next command. The CLI never writes into
+`outputs.jsonl.dir` or a service's events folder; before each write it checks
+that `events\cli` has a trusted owner, no other writers and no reparse point,
+and skips JSON lines (with a note on stderr) if not.
+
+**Failures are loud.** Every audit setup failure (ledger, DC, LDAP, groups,
+replication) raises 1300 at severity 7, which the sync relays by email: the
+`detail` is `setup_<stage>`, or `group_not_found` when a scope or rotate group
+was renamed (the audit stops until the config names it again), or
+`traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
+raises 1302 at severity 7 (`nightly_stale`, or `nightly_unknown` when none is
+recorded) when the last nightly audit is older than 24 hours plus the window
+length, at most once a day per condition.
 
 | ID | Event | Severity |
 |---|---|---|
@@ -262,7 +311,7 @@ lines file if `outputs.jsonl.dir` is set.
 | 1106 | Repeat offence | 6 |
 | 1107 | Enforcement write failed (retried next run) | 7 |
 | 1200 | Circuit breaker tripped | 8 |
-| 1300 / 1301 / 1302 | Store invalid or stale / download failed / run missed its window | 6 |
+| 1300 / 1301 / 1302 | Store invalid or stale / download failed / run missed its window | 6 (7 for the alerts above) |
 | 1303 | Privileged lookup failed, enforcement suppressed | 7 |
 | 1304 | Status pipe unavailable | 6 |
 | 1305 | Audit alert relay behind | 7 |
@@ -278,7 +327,8 @@ text), and where relevant `user` (the target account), `outcome` (`partial` or
 field follows `outputs.account_names`, so it is hashed or dropped when those
 modes become selectable.
 
-The email digest (counts, report-only lists, coverage gaps, store age) goes out
+The email digest (counts, report-only lists, coverage gaps, store age, age of
+the last nightly audit) goes out
 daily, and alerts go out immediately at the configured severity or above.
 
 ## State on the host
@@ -288,13 +338,17 @@ Under `C:\ProgramData\adhibp\`:
 | Path | Contents |
 |---|---|
 | `adhibp.yaml` | The config. Administrators write; both gMSAs read. |
-| `state\sync\state.db` | Object registry, sync runs, coverage (sync service writes). |
-| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode (audit gMSA and Administrators write; the sync gMSA can only read). |
-| `state\audit\snapshot.json` | Open flags, for `status` when the pipe is down. |
+| `state\sync\state.db` | Sync runs, coverage, the OUs the sync follows (sync only). |
+| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode (audit gMSA and Administrators; the sync gMSA has no access). |
+| `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
+| `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
+| `state\names.key` | Reserved for hashed account names (not selectable yet). |
 | `admin\apply.db` | What `apply` created, for `uninstall --plan`. Administrators and SYSTEM only. |
 | `hashes\<version>\` | `ntlm.bin`, `index.bin`, `manifest.json`; `hashes\current` points at the live one and the previous version is kept. |
 | `reports\` | One JSON lines file per audit run. Account names only. |
-| `spool\` | Outbound syslog and SMTP buffer. |
+| `events\audit\` | The audit's events as JSON lines; the sync relays alerts from it by email. |
+| `events\cli\` | CLI admin events as JSON lines. SYSTEM and Administrators only. |
+| `spool\sync\`, `spool\audit\`, `spool\cli\` | Outbound syslog buffer, one per process; `spool\cli` is SYSTEM and Administrators only. |
 
 Nothing the sync identity can write is trusted by the audit service. Before it
 acts, the audit validates the config and the store (sorted entries, a count at
@@ -312,12 +366,15 @@ it aborts with event 1300 and enforces nothing new; existing flags stay.
   so a copy may exist for a while after the buffer is zeroed. `adhibp` does not
   lock memory. Treat the memory of the audit service as sensitive for as long
   as it runs.
-- **Crash dumps and hibernation.** Anyone who can take a memory dump of the
-  audit process, or read the pagefile or a crash dump, may recover hashes or key
-  material. This version does not disable Windows Error Reporting dumps for
-  the process. Configure that yourself: disable or restrict crash dumps and WER
-  local dumps on the host, keep the pagefile on an encrypted volume, and do not
-  hibernate.
+- **Crash dumps and hibernation.** The Go runtime hands a crash to Windows
+  Error Reporting only when `GOTRACEBACK` is `crash` or `wer`; otherwise it
+  prints a traceback and exits. The audit service refuses to run under those
+  settings (1300 `traceback_unsafe`) and turns off the fault dialogs with
+  `SetErrorMode` at start. That is the whole guarantee. Anyone who can take a
+  memory dump of the running audit process (an administrator, ProcDump, an
+  EDR), or read the pagefile or a hibernation file, may still recover hashes or
+  key material. Restrict crash dumps and WER local dumps on the host, keep the
+  pagefile on an encrypted volume, and do not hibernate.
 - **Key material.** The audit gMSA's key is derived in memory from its own
   managed password, and the key slice is cleared once the replication session
   has opened. A new session is opened for each run.
