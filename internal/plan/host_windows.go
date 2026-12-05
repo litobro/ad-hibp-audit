@@ -302,14 +302,10 @@ func (h *winHost) observeInit(path string) (initObservation, error) {
 // SQLite's own making); on a mismatch the database is closed and apply
 // stops without recording it, so the next plan moves it aside.
 func (h *winHost) InitDatabase(path string, kind DBKind) error {
-	p, err := windows.UTF16PtrFromString(path)
+	// Owner set explicitly at creation, not left to the token's default.
+	guard, err := createGuarded(path, windows.GENERIC_WRITE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		return err
-	}
-	guard, err := windows.CreateFile(p, windows.GENERIC_WRITE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", path, err)
 	}
 	defer windows.CloseHandle(guard)
 	before, err := h.observeInit(path)

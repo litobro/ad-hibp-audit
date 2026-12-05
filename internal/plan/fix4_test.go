@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -101,11 +100,19 @@ func TestNormalizeSDKeepsNullDACLDistinct(t *testing.T) {
 }
 
 func TestApplyRegistryFlushGuards(t *testing.T) {
+	setup := func(t *testing.T) (*FakeHost, *ApplyRegistry, string) {
+		h := NewFakeHost()
+		root := realRoot(t, h)
+		h.Paths[adminDir(root)] = FakePath{Dir: true, SDDL: adminSDDL}
+		r, err := NewApplyRegistry(applyDBPath(root), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h, r, applyDBPath(root)
+	}
 	t.Run("side file blocks create", func(t *testing.T) {
-		dir := t.TempDir()
-		p := filepath.Join(dir, "apply.db")
+		_, r, p := setup(t)
 		os.WriteFile(p+"-journal", []byte("planted"), 0o600)
-		r := NewApplyRegistry(p, NewFakeHost())
 		if err := r.Register(KindGMSA, "a$", ad.GUID{1}, false); !errors.Is(err, ErrUntrustedRegistry) {
 			t.Fatalf("err = %v", err)
 		}
@@ -113,18 +120,36 @@ func TestApplyRegistryFlushGuards(t *testing.T) {
 			t.Fatal("apply.db created next to a planted journal")
 		}
 	})
+	t.Run("untrusted admin folder blocks create", func(t *testing.T) {
+		for name, dir := range map[string]FakePath{
+			"owner":    {Dir: true, Owner: gmsaSID, SDDL: adminSDDL},
+			"ACL":      {Dir: true, SDDL: adminSDDL + "(A;OICI;FA;;;AU)"},
+			"writer":   {Dir: true, SDDL: adminSDDL, Writers: []string{"S-1-5-11"}},
+			"NULL":     {Dir: true, SDDL: "O:S-1-5-32-544", NullDACL: true},
+			"unprotec": {Dir: true, SDDL: "O:BAD:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"},
+		} {
+			h, r, p := setup(t)
+			h.Paths[adminDir(h.Root())] = dir
+			if err := r.Register(KindGMSA, "a$", ad.GUID{1}, false); !errors.Is(err, ErrUntrustedRegistry) {
+				t.Errorf("%s: err = %v", name, err)
+			}
+			if _, err := os.Stat(p); err == nil {
+				t.Errorf("%s: apply.db created", name)
+			}
+		}
+		h, r, _ := setup(t)
+		h.Paths[adminDir(h.Root())] = FakePath{Dir: true, Reparse: true}
+		if err := r.Register(KindGMSA, "a$", ad.GUID{1}, false); !errors.Is(err, ErrUntrustedPath) {
+			t.Errorf("reparse: err = %v", err)
+		}
+	})
 	t.Run("existing file re-verified before open", func(t *testing.T) {
-		dir := t.TempDir()
-		p := filepath.Join(dir, "apply.db")
-		h := NewFakeHost()
-		r := NewApplyRegistry(p, h)
+		h, r, p := setup(t)
 		if err := r.Register(KindGMSA, "a$", ad.GUID{1}, false); err != nil {
 			t.Fatal(err)
 		}
 		before, _ := os.ReadFile(p)
-		// The host now reports admin\ as widened: neither read nor write may open it.
 		h.Paths[adminDir(h.Root())] = FakePath{Dir: true, SDDL: adminSDDL + "(A;OICI;FA;;;AU)"}
-		h.Paths[applyDBPath(h.Root())] = FakePath{SDDL: "O:S-1-5-32-544D:"}
 		if err := r.Register(KindGMSA, "b$", ad.GUID{2}, false); !errors.Is(err, ErrUntrustedRegistry) {
 			t.Fatalf("write: err = %v", err)
 		}

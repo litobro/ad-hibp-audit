@@ -78,15 +78,18 @@ func TestDistrustedApplyDBMovedAsideUnread(t *testing.T) {
 	for name, mk := range cases {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
-			root := e.host.Root()
-			real := filepath.Join(t.TempDir(), "apply.db")
+			root := realRoot(t, e.host)
+			real := applyDBPath(root)
 			mk(t, real)
 			before, _ := os.ReadFile(real)
 			sum := sha256.Sum256(before)
 			h := &movingHost{FakeHost: e.host, virt: applyDBPath(root), real: real}
 			e.host.Paths[adminDir(root)] = FakePath{Dir: true, SDDL: adminSDDL + "(A;OICI;FA;;;AU)"} // not admin-only
 			e.host.Paths[applyDBPath(root)] = FakePath{SDDL: "O:S-1-5-32-544D:"}
-			reg := NewApplyRegistry(real, h)
+			reg, err := NewApplyRegistry(real, h)
+			if err != nil {
+				t.Fatal(err)
+			}
 			ctx := context.Background()
 
 			p, err := Build(ctx, e.cfg, e.hash, e.ad, reg, h)
@@ -104,7 +107,14 @@ func TestDistrustedApplyDBMovedAsideUnread(t *testing.T) {
 			if err := ApplyWith(ctx, p, e.cfg, e.hash, e.ad, reg, h, Options{}); err != nil {
 				t.Fatalf("apply: %v", err)
 			}
-			matches, _ := filepath.Glob(real + ".preexisting-*")
+			// Not filepath.Glob: the name holds backslashes, which Glob escapes.
+			var matches []string
+			ents, _ := os.ReadDir(filepath.Dir(real))
+			for _, de := range ents {
+				if strings.HasPrefix(de.Name(), filepath.Base(real)+".preexisting-") {
+					matches = append(matches, filepath.Join(filepath.Dir(real), de.Name()))
+				}
+			}
 			if len(matches) != 1 {
 				t.Fatalf("moved-aside files %v", matches)
 			}

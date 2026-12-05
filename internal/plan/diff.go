@@ -228,11 +228,21 @@ func (df *differ) run() error {
 		return err
 	}
 	if trust.trusted {
-		if df.objs, err = df.reg.Registry(); err != nil {
+		df.objs, err = df.reg.Registry()
+		switch {
+		case errors.Is(err, ErrRegistryUnusable):
+			// A trusted file that cannot be recovered or read is set aside,
+			// not left to block every plan.
+			trust.trusted, trust.reason, trust.dbPresent = false, err.Error(), true
+			df.objs = nil
+		case err != nil:
 			return fmt.Errorf("plan: read registry: %w", err)
 		}
-	} else if err := df.distrust(trust); err != nil {
-		return err
+	}
+	if !trust.trusted {
+		if err := df.distrust(trust); err != nil {
+			return err
+		}
 	}
 	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.eventSource, df.logonRights, df.services}
 	for _, s := range steps {

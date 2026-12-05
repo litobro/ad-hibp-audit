@@ -5,28 +5,39 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
+// ErrRegistryUnusable means a trusted apply.db could not be recovered or
+// read. Plan then moves it (and its side files) aside like an untrusted one.
+var ErrRegistryUnusable = errors.New("plan: apply.db is unusable")
+
 // ApplyRegistry is the Registry the CLI passes to plan, apply and
 // uninstall: admin\apply.db, readable and writable only by SYSTEM and
-// Administrators. apply creates the admin folder (with its ACL) itself, so
-// on a first install the database cannot be opened until that step has
-// run; until then registrations are held in memory and written, in order,
-// by the first Register after the folder exists. The database is opened
-// for each call and closed again, so apply can move a distrusted one aside.
+// Administrators.
+//
+//   - Every open of an existing apply.db is preceded by checkRegistry, and
+//     the create of a new one by the same check of admin\.
+//   - apply creates admin\ (with its ACL) itself, so on a first install the
+//     registry cannot be opened until that step has run; until then
+//     registrations are held in memory and written, in order, by the first
+//     Register after the folder exists.
+//   - The database is opened for each call and closed again, so apply can
+//     move a distrusted one aside.
+//   - A side file left by an interrupted write (a hot -journal) is
+//     recovered by a read-write open as the administrator before anything
+//     else reads the file.
 type ApplyRegistry struct {
-	Path string
-	// Host re-checks apply.db (checkRegistry) immediately before any open
-	// of an existing file. Its Root must be the folder above admin\.
+	Path    string
 	Host    Host
 	pending []state.Object
 	held    bool
 }
+
+var _ Registry = (*ApplyRegistry)(nil)
 
 // Holder is implemented by registries that can defer every write. apply
 // holds the registry while a distrusted apply.db is still in place, so it
@@ -48,19 +59,21 @@ func (r *ApplyRegistry) Release() error {
 	return r.flush()
 }
 
-var _ Registry = (*ApplyRegistry)(nil)
-
-// NewApplyRegistry returns the registry stored at path (…\admin\apply.db),
-// checked through host before every open of an existing file.
-func NewApplyRegistry(path string, host Host) *ApplyRegistry {
-	return &ApplyRegistry{Path: path, Host: host}
+// NewApplyRegistry returns the registry at path, which must be
+// applyDBPath(host.Root()) so that the file opened is the one checkRegistry
+// examines.
+func NewApplyRegistry(path string, host Host) (*ApplyRegistry, error) {
+	if host == nil {
+		return nil, errors.New("plan: apply registry needs a host")
+	}
+	if want := applyDBPath(host.Root()); path != want {
+		return nil, fmt.Errorf("plan: apply registry path %s is not %s", path, want)
+	}
+	return &ApplyRegistry{Path: path, Host: host}, nil
 }
 
-// verify re-runs checkRegistry just before an existing apply.db is opened.
+// verify runs checkRegistry; anything but trusted is an error.
 func (r *ApplyRegistry) verify() error {
-	if r.Host == nil {
-		return errors.New("plan: apply registry has no host to verify apply.db with")
-	}
 	t, err := checkRegistry(r.Host)
 	if err != nil {
 		return err
@@ -71,14 +84,47 @@ func (r *ApplyRegistry) verify() error {
 	return nil
 }
 
+func exists(p string) (bool, error) {
+	_, err := os.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // sidesPresent reports an existing -wal, -shm or -journal next to apply.db.
-func (r *ApplyRegistry) sidesPresent() error {
+func (r *ApplyRegistry) sidesPresent() (bool, error) {
 	for _, sfx := range sideFiles {
-		if _, err := os.Lstat(r.Path + sfx); err == nil {
-			return fmt.Errorf("%w: %s exists; refusing to open apply.db (plan again to move it aside)", ErrUntrustedRegistry, r.Path+sfx)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+		ok, err := exists(r.Path + sfx)
+		if err != nil || ok {
+			return ok, err
 		}
+	}
+	return false, nil
+}
+
+// recover rolls back a hot journal (or folds in any side file) by opening
+// apply.db read-write as the administrator, inside the verified admin\,
+// then re-verifies. The caller has verified the registry.
+func (r *ApplyRegistry) recover() error {
+	sides, err := r.sidesPresent()
+	if err != nil || !sides {
+		return err
+	}
+	db, err := state.OpenApply(r.Path)
+	if err != nil {
+		return fmt.Errorf("%w: recover %s: %v", ErrRegistryUnusable, r.Path, err)
+	}
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("%w: recover %s: %v", ErrRegistryUnusable, r.Path, err)
+	}
+	if err := r.verify(); err != nil {
+		return err
+	}
+	if sides, err := r.sidesPresent(); err != nil {
+		return err
+	} else if sides {
+		return fmt.Errorf("%w: %s still has side files after recovery", ErrRegistryUnusable, r.Path)
 	}
 	return nil
 }
@@ -86,26 +132,32 @@ func (r *ApplyRegistry) sidesPresent() error {
 // Registry lists the stored objects, then any still pending.
 func (r *ApplyRegistry) Registry() ([]state.Object, error) {
 	var out []state.Object
-	if _, err := os.Stat(r.Path); err == nil {
+	ok, err := exists(r.Path)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
 		if err := r.verify(); err != nil {
+			return nil, err
+		}
+		if err := r.recover(); err != nil {
 			return nil, err
 		}
 		db, err := state.OpenApplyReadOnly(r.Path)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrRegistryUnusable, err)
 		}
 		out, err = db.Registry()
 		db.Close()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrRegistryUnusable, err)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
 	}
 	return append(out, r.pending...), nil
 }
 
-// Register stores the object, or queues it while the folder is missing.
+// Register stores the object, or queues it while the folder is missing or
+// the registry is held.
 func (r *ApplyRegistry) Register(kind, name string, g ad.GUID, adopted bool) error {
 	r.pending = append(r.pending, state.Object{Kind: kind, Name: name, GUID: g, Adopted: adopted})
 	if r.held {
@@ -114,30 +166,43 @@ func (r *ApplyRegistry) Register(kind, name string, g ad.GUID, adopted bool) err
 	return r.flush()
 }
 
-// flush writes the queue. A missing apply.db is created with O_EXCL
-// (CREATE_NEW): an existing file is only ever one plan found trusted.
+// flush writes the queue once admin\ exists. Both branches first run
+// checkRegistry: before a create it vets admin\ (trusted owner, admin-only
+// protected DACL, no untrusted writer, no reparse point); before an open
+// it vets admin\ and apply.db, then recovers any side file. A side file
+// next to a missing apply.db is refused. A new apply.db is created with
+// CREATE_NEW and owner BUILTIN\Administrators.
 func (r *ApplyRegistry) flush() error {
 	if len(r.pending) == 0 {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Dir(r.Path)); errors.Is(err, fs.ErrNotExist) {
+	dir, err := r.Host.PathInfo(adminDir(r.Host.Root()))
+	if err != nil {
+		return err
+	}
+	if !dir.Exists {
 		return nil
-	} else if err != nil {
+	}
+	if err := r.verify(); err != nil {
 		return err
 	}
-	if err := r.sidesPresent(); err != nil {
+	ok, err := exists(r.Path)
+	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(r.Path); errors.Is(err, fs.ErrNotExist) {
-		f, err := os.OpenFile(r.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
+	if ok {
+		if err := r.recover(); err != nil {
+			return err
+		}
+	} else {
+		if sides, err := r.sidesPresent(); err != nil {
+			return err
+		} else if sides {
+			return fmt.Errorf("%w: side files of %s exist without it (plan again to move them aside)", ErrUntrustedRegistry, r.Path)
+		}
+		if err := createAdminOwned(r.Path); err != nil {
 			return fmt.Errorf("create %s: %w", r.Path, err)
 		}
-		f.Close()
-	} else if err != nil {
-		return err
-	} else if err := r.verify(); err != nil {
-		return err
 	}
 	db, err := state.OpenApply(r.Path)
 	if err != nil {

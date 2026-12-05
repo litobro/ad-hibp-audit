@@ -330,24 +330,44 @@ func TestLayoutSeparatesWriters(t *testing.T) {
 	}
 }
 
+// realRoot points h at a root under a temporary directory, so that
+// applyDBPath(root) is a real file the registry can create (on Linux the
+// Windows-style name is one file in that directory).
+func realRoot(t *testing.T, h *FakeHost) string {
+	h.RootDir = filepath.Join(t.TempDir(), "r")
+	return h.RootDir
+}
+
 func TestApplyRegistryQueuesUntilFolderExists(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "admin")
-	r := NewApplyRegistry(filepath.Join(dir, "apply.db"), NewFakeHost())
+	h := NewFakeHost()
+	root := realRoot(t, h)
+	r, err := NewApplyRegistry(applyDBPath(root), h)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := r.Register(KindGMSA, "a$", ad.GUID{1}, false); err != nil {
 		t.Fatal(err)
 	}
 	if objs, _ := r.Registry(); len(objs) != 1 || len(r.Pending()) != 1 {
 		t.Fatalf("queued: %v", objs)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Register(KindPath, dir, ad.GUID{}, false); err != nil {
+	h.Paths[adminDir(root)] = FakePath{Dir: true, SDDL: adminSDDL} // apply created admin\
+	if err := r.Register(KindPath, adminDir(root), ad.GUID{}, false); err != nil {
 		t.Fatal(err)
 	}
 	objs, err := r.Registry()
 	if err != nil || len(objs) != 2 || objs[0].Name != "a$" || len(r.Pending()) != 0 {
 		t.Fatalf("flushed: %v %v", objs, err)
+	}
+}
+
+func TestNewApplyRegistryRequiresMatchingPath(t *testing.T) {
+	h := NewFakeHost()
+	if _, err := NewApplyRegistry(filepath.Join(t.TempDir(), "apply.db"), h); err == nil {
+		t.Fatal("mismatched path accepted")
+	}
+	if _, err := NewApplyRegistry(applyDBPath(h.Root()), nil); err == nil {
+		t.Fatal("nil host accepted")
 	}
 }
 
