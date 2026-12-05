@@ -101,8 +101,12 @@ func TestRejectLongGMSA(t *testing.T) {
 	wantErr(t, "gmsa-hibp-sync", "gmsa-hibp-sync-1", "16 characters")
 }
 
-func TestRejectWindowWithoutAudit(t *testing.T) {
-	wantErr(t, `, audit: "01:30"`, "", "schedule.audit is empty")
+// TestRequireWindowAndAuditTime: without audit.window the window is empty
+// (no audit ever runs) and without schedule.audit no nightly is scheduled.
+// Both are required; init writes both.
+func TestRequireWindowAndAuditTime(t *testing.T) {
+	wantErr(t, `      window: "01:00-05:00"`+"\n", "", "audit.window: required")
+	wantErr(t, `, audit: "01:30"`, "", "schedule.audit: required")
 }
 
 func TestRejectAuditTimeOutsideWindow(t *testing.T) {

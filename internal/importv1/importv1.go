@@ -419,7 +419,7 @@ func Convert(ctx context.Context, v *V1, d ad.Directory, host string, o Options)
 			Rotate: config.Rotate{Group: au.Group, Precedence: 10, Inherit: "baseline", MaxAge: "grace_days"},
 		},
 		Shadow:      shadows,
-		Audit:       config.Audit{Scope: []string{scope}, GraceDays: 14},
+		Audit:       config.Audit{Scope: []string{scope}, GraceDays: 14, Window: config.DefaultAuditWindow},
 		Enforcement: config.Enforcement{Mode: "report-only", ReportOnlyRuns: config.DefaultReportOnlyRuns, Backlog: config.Backlog{Mode: "all"}, MaxNewPerRun: config.DefaultMaxNewPerRun},
 	}
 	for i := range dom.Shadow {
@@ -435,7 +435,7 @@ func Convert(ctx context.Context, v *V1, d ad.Directory, host string, o Options)
 	res.Config = &config.Config{
 		Version:  2,
 		Domains:  []config.Domain{dom},
-		Schedule: config.Schedule{Timezone: "UTC", Sync: "hourly", Hashes: "00:15", Audit: "01:30"},
+		Schedule: config.Schedule{Timezone: "UTC", Sync: "hourly", Hashes: "00:15", Audit: config.DefaultAuditTime},
 		Hashes:   config.Hashes{Mode: config.DefaultHashesMode, Concurrency: config.DefaultConcurrency},
 		Outputs:  config.Outputs{EventLog: true, AccountNames: "plain"},
 	}

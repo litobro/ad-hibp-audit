@@ -44,7 +44,7 @@ func defaultInitOptions() initOptions {
 	return initOptions{
 		Host: host, BaselineGroup: "PSO-Baseline", RotateGroup: "PSO-Rotate",
 		SyncGMSA: "gmsa-hibp-sync", AuditGMSA: "gmsa-hibp-aud",
-		GraceDays: 14, Window: "01:00-05:00", AuditTime: "01:30", Preset: "nist",
+		GraceDays: 14, Window: config.DefaultAuditWindow, AuditTime: config.DefaultAuditTime, Preset: "nist",
 	}
 }
 

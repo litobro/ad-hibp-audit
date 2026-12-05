@@ -21,6 +21,10 @@ const (
 	DefaultConcurrency      = 32
 	DefaultReportOnlyRuns   = 7
 	DefaultHashesMode       = "full"
+	// DefaultAuditWindow and DefaultAuditTime are what init and import-v1
+	// write; both keys are required.
+	DefaultAuditWindow = "01:00-05:00"
+	DefaultAuditTime   = "01:30"
 )
 
 // Duration is a time.Duration that also accepts a "d" suffix (24h) and a bare 0.

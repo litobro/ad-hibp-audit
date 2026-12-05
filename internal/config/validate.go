@@ -154,6 +154,14 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 	if a.GraceDays < 1 {
 		add("%s.audit.grace_days: must be at least 1", p)
 	}
+	// Both are required: an empty window contains no time, so no audit
+	// would ever run, and without schedule.audit no nightly is started.
+	if a.Window == "" {
+		add("%s.audit.window: required (HH:MM-HH:MM, for example 01:00-05:00)", p)
+	}
+	if sch.Audit == "" {
+		add("schedule.audit: required (HH:MM inside audit.window, for example 01:30)")
+	}
 	if a.Window != "" {
 		ws, we, err := ParseWindow(a.Window)
 		if err != nil {
@@ -161,9 +169,7 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 		} else if ws == we {
 			add("%s.audit.window: start and end are equal, so the window is empty", p)
 		}
-		if sch.Audit == "" {
-			add("%s.audit.window: set but schedule.audit is empty; the window needs an audit time", p)
-		} else if err == nil && ws != we && hhmm.MatchString(sch.Audit) && !inWindow(minutes(sch.Audit), ws, we) {
+		if sch.Audit != "" && err == nil && ws != we && hhmm.MatchString(sch.Audit) && !inWindow(minutes(sch.Audit), ws, we) {
 			// The nightly audit starts at schedule.audit and only runs inside
 			// the window: outside it the nightly would never run.
 			add("%s.audit.window: schedule.audit %s falls outside the window %s", p, sch.Audit, a.Window)
