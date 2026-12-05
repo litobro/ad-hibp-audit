@@ -129,15 +129,24 @@ func infoOf(hd windows.Handle) (PathInfo, error) {
 		return PathInfo{}, err
 	}
 	info := PathInfo{Exists: true, Dir: fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0,
-		Reparse: fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0}
+		Reparse: fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0,
+		ID:      fmt.Sprintf("%08x-%08x%08x", fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow)}
 	sd, err := windows.GetSecurityInfo(hd, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return info, err
 	}
+	raw := sdBytes(sd)
 	if o, _, err := sd.Owner(); err == nil && o != nil {
 		info.Owner = o.String()
 	}
-	n, err := normalizeSD(sdBytes(sd), true)
+	if info.NullDACL, err = isNullDACL(raw); err != nil {
+		return info, err
+	}
+	// Every effective entry, inherited ones included.
+	if info.Writers, err = untrustedWriters(raw, info.Dir); err != nil {
+		return info, err
+	}
+	n, err := normalizeSD(raw, true)
 	if err != nil {
 		return info, err
 	}
@@ -265,42 +274,76 @@ func (h *winHost) EnsurePath(op PathOp, sddl string) error {
 	return windows.SetSecurityInfo(hd, windows.SE_FILE_OBJECT, info2, owner, nil, dacl, nil)
 }
 
-// InitDatabase creates a new database. The folder is writable by a gMSA,
-// so it refuses if any SQLite side file is already there (it would be
-// replayed into the new database), and creates the main file itself with
-// CREATE_NEW so an existing file is never adopted.
-func (h *winHost) InitDatabase(path string, kind DBKind) error {
+// observeInit describes a database file and its side files for checkInit.
+func (h *winHost) observeInit(path string) (initObservation, error) {
+	info, err := h.PathInfo(path)
+	if err != nil {
+		return initObservation{}, err
+	}
+	o := initObservation{Exists: info.Exists, ID: info.ID, Owner: info.Owner}
 	for _, sfx := range sideFiles {
-		if _, err := os.Lstat(path + sfx); err == nil {
-			return fmt.Errorf("%s exists: refusing to create %s next to it (plan again to move it aside)", path+sfx, path)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+		si, err := h.PathInfo(path + sfx)
+		if err != nil {
+			return o, err
+		}
+		if si.Exists {
+			o.Sides = append(o.Sides, si)
 		}
 	}
+	return o, nil
+}
+
+// InitDatabase creates a new database in a folder a gMSA can write. It
+// creates the file with CREATE_NEW and keeps that handle open without
+// FILE_SHARE_DELETE, so the file cannot be renamed or replaced, until
+// SQLite has opened and migrated it. checkInit compares what it saw right
+// after the create (no side file may exist yet) with what it sees after
+// SQLite's open (the same file ID, a trusted owner, side files only of
+// SQLite's own making); on a mismatch the database is closed and apply
+// stops without recording it, so the next plan moves it aside.
+func (h *winHost) InitDatabase(path string, kind DBKind) error {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
 	}
-	hd, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	guard, err := windows.CreateFile(p, windows.GENERIC_WRITE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", path, err)
 	}
-	windows.CloseHandle(hd)
+	defer windows.CloseHandle(guard)
+	before, err := h.observeInit(path)
+	if err != nil {
+		return err
+	}
+	if len(before.Sides) > 0 {
+		return checkInit(path, before, before)
+	}
+	var closeDB func() error
 	switch kind {
 	case DBState:
 		db, err := state.OpenState(path)
 		if err != nil {
 			return err
 		}
-		return db.Close()
+		closeDB = db.Close
 	case DBAudit:
 		db, err := state.OpenAudit(path, false)
 		if err != nil {
 			return err
 		}
-		return db.Close()
+		closeDB = db.Close
+	default:
+		return fmt.Errorf("unknown database kind %q", kind)
 	}
-	return fmt.Errorf("unknown database kind %q", kind)
+	after, err := h.observeInit(path)
+	if cerr := closeDB(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return checkInit(path, before, after)
 }
 
 func (h *winHost) MoveAside(path, suffix string) error {

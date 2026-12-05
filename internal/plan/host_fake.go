@@ -3,6 +3,7 @@ package plan
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -23,6 +24,10 @@ type FakeHost struct {
 	Sources    map[string]bool
 	Others     []string
 	FailOn     map[string]error
+	// InitRace, when set, runs inside InitDatabase between creating the
+	// file and SQLite opening it (to simulate a gMSA racing apply).
+	InitRace func(h *FakeHost, path string)
+	nextID   int
 	// Calls records state-changing calls in order.
 	Calls []string
 }
@@ -35,6 +40,9 @@ type FakePath struct {
 	SDDL    string
 	// Generation counts writes of random contents.
 	Generation int
+	NullDACL   bool
+	Writers    []string
+	ID         int
 }
 
 var _ Host = (*FakeHost)(nil)
@@ -68,7 +76,8 @@ func (h *FakeHost) PathInfo(path string) (PathInfo, error) {
 	if !ok {
 		return PathInfo{}, nil
 	}
-	return PathInfo{Exists: true, Dir: p.Dir, Reparse: p.Reparse, Owner: p.owner(), SDDL: p.SDDL}, nil
+	return PathInfo{Exists: true, Dir: p.Dir, Reparse: p.Reparse, Owner: p.owner(), SDDL: p.SDDL, NullDACL: p.NullDACL,
+		Writers: slices.Clone(p.Writers), ID: strconv.Itoa(p.ID)}, nil
 }
 
 func (h *FakeHost) EnsurePath(op PathOp, sddl string) error {
@@ -117,18 +126,39 @@ func (h *FakeHost) MoveAside(path, suffix string) error {
 	return nil
 }
 
-func (h *FakeHost) InitDatabase(path string, kind DBKind) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, ok := h.Paths[path]; ok {
-		return errors.New("fake host: database exists")
-	}
+func (h *FakeHost) observe(path string) initObservation {
+	p, ok := h.Paths[path]
+	o := initObservation{Exists: ok, ID: strconv.Itoa(p.ID), Owner: p.owner()}
 	for _, sfx := range sideFiles {
-		if _, ok := h.Paths[path+sfx]; ok {
-			return errors.New("fake host: " + path + sfx + " exists; refusing to create the database next to it")
+		if sp, ok := h.Paths[path+sfx]; ok {
+			o.Sides = append(o.Sides, PathInfo{Exists: true, Reparse: sp.Reparse, Owner: sp.owner()})
 		}
 	}
-	h.Paths[path] = FakePath{}
+	return o
+}
+
+// InitDatabase follows the Windows sequence: create with CREATE_NEW,
+// observe, let SQLite open (InitRace runs here), observe again, and apply
+// checkInit to both observations.
+func (h *FakeHost) InitDatabase(path string, kind DBKind) error {
+	h.mu.Lock()
+	if _, ok := h.Paths[path]; ok {
+		h.mu.Unlock()
+		return errors.New("fake host: database exists")
+	}
+	h.nextID++
+	h.Paths[path] = FakePath{ID: h.nextID}
+	before := h.observe(path)
+	race := h.InitRace
+	h.mu.Unlock()
+	if race != nil {
+		race(h, path)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := checkInit(path, before, h.observe(path)); err != nil {
+		return err
+	}
 	h.Calls = append(h.Calls, "init-db:"+path)
 	return nil
 }

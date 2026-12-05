@@ -332,7 +332,7 @@ func TestMigrationV2BackfillsBacklogDone(t *testing.T) {
 	}
 }
 
-func TestDatabasesUseWAL(t *testing.T) {
+func TestJournalModes(t *testing.T) {
 	dir := t.TempDir()
 	s, err := OpenState(filepath.Join(dir, "state.db"))
 	if err != nil {
@@ -344,10 +344,10 @@ func TestDatabasesUseWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	for _, db := range []interface{ QueryRow(string, ...any) *sql.Row }{s.db, a.db} {
+	for db, want := range map[interface{ QueryRow(string, ...any) *sql.Row }]string{s.db: "wal", a.db: "delete"} {
 		var m string
-		if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&m); err != nil || m != "wal" {
-			t.Fatalf("journal_mode = %q, %v", m, err)
+		if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&m); err != nil || m != want {
+			t.Fatalf("journal_mode = %q, want %q, %v", m, want, err)
 		}
 	}
 }

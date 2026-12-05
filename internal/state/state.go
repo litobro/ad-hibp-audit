@@ -48,6 +48,11 @@ func dsn(path string, readOnly bool) string {
 
 // open opens path and, unless readOnly, enables WAL and applies migrations.
 func open(path string, readOnly bool, migrations []string) (*sql.DB, error) {
+	return openMode(path, readOnly, migrations, "WAL")
+}
+
+// openMode is open with an explicit journal mode.
+func openMode(path string, readOnly bool, migrations []string, journal string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dsn(path, readOnly))
 	if err != nil {
 		return nil, err
@@ -63,7 +68,7 @@ func open(path string, readOnly bool, migrations []string) (*sql.DB, error) {
 		}
 		return db, nil
 	}
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+	if _, err := db.Exec(`PRAGMA journal_mode=` + journal); err != nil {
 		return fail(err)
 	}
 	if err := migrate(db, migrations); err != nil {

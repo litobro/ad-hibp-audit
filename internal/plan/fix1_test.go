@@ -332,7 +332,7 @@ func TestLayoutSeparatesWriters(t *testing.T) {
 
 func TestApplyRegistryQueuesUntilFolderExists(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "admin")
-	r := NewApplyRegistry(filepath.Join(dir, "apply.db"))
+	r := NewApplyRegistry(filepath.Join(dir, "apply.db"), NewFakeHost())
 	if err := r.Register(KindGMSA, "a$", ad.GUID{1}, false); err != nil {
 		t.Fatal(err)
 	}

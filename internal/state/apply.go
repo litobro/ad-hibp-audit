@@ -25,9 +25,11 @@ CREATE TABLE registry (
 );
 `}
 
-// OpenApply opens (creating and migrating if needed) apply.db.
+// OpenApply opens (creating and migrating if needed) apply.db. It uses a
+// rollback journal, not WAL: no -wal or -shm file outlives a connection,
+// so any side file next to apply.db is suspect (plan treats one as such).
 func OpenApply(path string) (*ApplyDB, error) {
-	db, err := open(path, false, applyMigrations)
+	db, err := openMode(path, false, applyMigrations, "DELETE")
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +38,7 @@ func OpenApply(path string) (*ApplyDB, error) {
 
 // OpenApplyReadOnly opens an existing apply.db without creating or migrating it.
 func OpenApplyReadOnly(path string) (*ApplyDB, error) {
-	db, err := open(path, true, applyMigrations)
+	db, err := openMode(path, true, applyMigrations, "DELETE")
 	if err != nil {
 		return nil, err
 	}

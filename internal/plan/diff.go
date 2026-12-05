@@ -252,11 +252,16 @@ type registryTrust struct {
 }
 
 // checkRegistry decides, from metadata only (nothing is opened or parsed),
-// whether apply.db can be believed: admin\ must exist (or neither it nor
-// apply.db), not be a reparse point, have a trusted owner and exactly the
-// admin-only ACL; apply.db must have a trusted owner, not be a reparse
-// point, and carry no explicit ACL entries (only what it inherits from
-// admin\). A reparse point is an error.
+// whether apply.db can be believed:
+//   - admin\ must exist (or neither it nor apply.db), have a trusted owner,
+//     exactly the admin-only ACL, a real DACL and no untrusted writer;
+//   - apply.db and each existing side file (-wal, -shm, -journal) must have
+//     a trusted owner, a real DACL, no explicit entries (only what admin\
+//     passes down) and no untrusted writer, inherited entries included.
+//
+// A reparse point anywhere is an error. Any other failure makes the
+// registry untrusted, so the main file and all side files are moved aside
+// unread.
 func checkRegistry(host Host) (registryTrust, error) {
 	root := host.Root()
 	dir, db := adminDir(root), applyDBPath(root)
@@ -265,12 +270,15 @@ func checkRegistry(host Host) (registryTrust, error) {
 	if t.dir, err = host.PathInfo(dir); err != nil {
 		return t, fmt.Errorf("plan: %s: %w", dir, err)
 	}
-	file, err := host.PathInfo(db)
-	if err != nil {
-		return t, fmt.Errorf("plan: %s: %w", db, err)
+	if t.dir.Reparse {
+		return t, fmt.Errorf("%w: %s is a reparse point; remove it", ErrUntrustedPath, dir)
 	}
-	t.dbPresent = file.Exists
-	for _, sfx := range sideFiles {
+	type file struct {
+		path string
+		info PathInfo
+	}
+	var files []file
+	for _, sfx := range append([]string{""}, sideFiles...) {
 		fi, err := host.PathInfo(db + sfx)
 		if err != nil {
 			return t, fmt.Errorf("plan: %s: %w", db+sfx, err)
@@ -278,10 +286,10 @@ func checkRegistry(host Host) (registryTrust, error) {
 		if fi.Reparse {
 			return t, fmt.Errorf("%w: %s is a reparse point; remove it", ErrUntrustedPath, db+sfx)
 		}
-		t.dbPresent = t.dbPresent || fi.Exists
-	}
-	if t.dir.Reparse || file.Reparse {
-		return t, fmt.Errorf("%w: %s or %s is a reparse point; remove it", ErrUntrustedPath, dir, db)
+		if fi.Exists {
+			files = append(files, file{db + sfx, fi})
+			t.dbPresent = true
+		}
 	}
 	if !t.dir.Exists && !t.dbPresent {
 		t.trusted = true
@@ -294,25 +302,43 @@ func checkRegistry(host Host) (registryTrust, error) {
 	switch {
 	case !t.dir.Exists:
 		t.reason = "admin folder missing"
+		return t, nil
 	case !trustedOwner(t.dir.Owner):
 		t.reason = "admin folder owned by " + t.dir.Owner
+		return t, nil
+	case t.dir.NullDACL:
+		t.reason = "admin folder has a NULL DACL"
+		return t, nil
 	case t.dir.SDDL != wantDir:
 		t.reason = "admin folder ACL is not administrators-only"
-	case file.Exists && !trustedOwner(file.Owner):
-		t.reason = "apply.db owned by " + file.Owner
-	default:
-		if file.Exists {
-			wantFile, err := host.NormalizeSDDL("O:" + file.Owner + "D:")
+		return t, nil
+	case len(t.dir.Writers) > 0:
+		t.reason = "admin folder is writable by " + strings.Join(t.dir.Writers, ", ")
+		return t, nil
+	}
+	for _, f := range files {
+		name := f.path[strings.LastIndex(f.path, `\`)+1:]
+		switch {
+		case !trustedOwner(f.info.Owner):
+			t.reason = name + " owned by " + f.info.Owner
+		case f.info.NullDACL:
+			t.reason = name + " has a NULL DACL"
+		case len(f.info.Writers) > 0:
+			t.reason = name + " is writable by " + strings.Join(f.info.Writers, ", ")
+		default:
+			wantFile, err := host.NormalizeSDDL("O:" + f.info.Owner + "D:")
 			if err != nil {
 				return t, err
 			}
-			if file.SDDL != wantFile {
-				t.reason = "apply.db has explicit ACL entries"
-				return t, nil
+			if f.info.SDDL != wantFile {
+				t.reason = name + " has explicit ACL entries"
 			}
 		}
-		t.trusted = true
+		if t.reason != "" {
+			return t, nil
+		}
 	}
+	t.trusted = true
 	return t, nil
 }
 

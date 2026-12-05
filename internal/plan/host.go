@@ -69,6 +69,14 @@ type PathInfo struct {
 	Reparse bool   // a symlink, junction or other reparse point
 	Owner   string // owner SID
 	SDDL    string // owner and explicit DACL, normalized
+	// NullDACL: the DACL is NULL or absent (everyone has full access).
+	NullDACL bool
+	// Writers lists principals other than SYSTEM, Administrators and
+	// TrustedInstaller that can change or replace the path, from every
+	// effective entry, inherited ones included (untrustedWriters).
+	Writers []string
+	// ID identifies the file (volume serial and file index on Windows).
+	ID string
 }
 
 // PathOp is one path change.
@@ -163,3 +171,38 @@ const (
 	StartAutoDelayed StartType = "auto-delayed"
 	StartDemand      StartType = "demand"
 )
+
+// initObservation is what InitDatabase sees of a new database file.
+type initObservation struct {
+	Exists bool
+	ID     string // file identity
+	Owner  string
+	Sides  []PathInfo // existing -wal, -shm, -journal
+}
+
+// checkInit decides whether a database InitDatabase created can be kept.
+// before is taken right after the CREATE_NEW create, after right after
+// SQLite opened and migrated it. No side file may exist before SQLite opens
+// the file (one would be replayed into it); afterwards the file must be the
+// same one, with a trusted owner, and any side file must be SQLite's own
+// (trusted owner, not a reparse point).
+func checkInit(path string, before, after initObservation) error {
+	if !before.Exists {
+		return fmt.Errorf("%s vanished after it was created", path)
+	}
+	if len(before.Sides) > 0 {
+		return fmt.Errorf("%w: a side file of %s exists; refusing to open it (plan again to move it aside)", ErrUntrustedPath, path)
+	}
+	if !after.Exists || after.ID != before.ID {
+		return fmt.Errorf("%w: %s was replaced while SQLite opened it", ErrUntrustedPath, path)
+	}
+	if !trustedOwner(after.Owner) {
+		return fmt.Errorf("%w: %s is owned by %s after creation", ErrUntrustedPath, path, after.Owner)
+	}
+	for _, s := range after.Sides {
+		if s.Reparse || !trustedOwner(s.Owner) {
+			return fmt.Errorf("%w: a side file of %s appeared with owner %s while it was created", ErrUntrustedPath, path, s.Owner)
+		}
+	}
+	return nil
+}

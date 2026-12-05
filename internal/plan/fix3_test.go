@@ -86,7 +86,7 @@ func TestDistrustedApplyDBMovedAsideUnread(t *testing.T) {
 			h := &movingHost{FakeHost: e.host, virt: applyDBPath(root), real: real}
 			e.host.Paths[adminDir(root)] = FakePath{Dir: true, SDDL: adminSDDL + "(A;OICI;FA;;;AU)"} // not admin-only
 			e.host.Paths[applyDBPath(root)] = FakePath{SDDL: "O:S-1-5-32-544D:"}
-			reg := NewApplyRegistry(real)
+			reg := NewApplyRegistry(real, h)
 			ctx := context.Background()
 
 			p, err := Build(ctx, e.cfg, e.hash, e.ad, reg, h)
