@@ -1,0 +1,66 @@
+package state
+
+// Schema migrations. Index i holds the statements for version i+1. Time values
+// are stored as int64 Unix nanoseconds (UTC); pwdLastSet as int64 FILETIME;
+// GUIDs as 16-byte BLOBs. No NT hashes are stored in either database.
+
+var stateMigrations = []string{`
+CREATE TABLE registry (
+	kind    TEXT NOT NULL,
+	name    TEXT NOT NULL,
+	guid    BLOB NOT NULL CHECK (length(guid) = 16),
+	adopted INTEGER NOT NULL DEFAULT 0,
+	created INTEGER NOT NULL,
+	PRIMARY KEY (kind, name)
+);
+CREATE TABLE sync_runs (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	started    INTEGER NOT NULL,
+	finished   INTEGER NOT NULL,
+	version    TEXT NOT NULL,
+	added      INTEGER NOT NULL,
+	removed    INTEGER NOT NULL,
+	gaps       INTEGER NOT NULL,
+	aborted    INTEGER NOT NULL,
+	detail     TEXT NOT NULL
+);
+`}
+
+var auditMigrations = []string{`
+CREATE TABLE flags (
+	guid             BLOB PRIMARY KEY CHECK (length(guid) = 16),
+	sam              TEXT NOT NULL,
+	flagged_at       INTEGER NOT NULL,
+	orig_pwd_last_set INTEGER NOT NULL,
+	expires_at       INTEGER NOT NULL,
+	offences         INTEGER NOT NULL DEFAULT 0,
+	status           TEXT NOT NULL CHECK (status IN ('flagged','enforce_failed','closed')),
+	close_reason     TEXT NOT NULL DEFAULT '',
+	closed_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE queue (
+	guid         BLOB PRIMARY KEY CHECK (length(guid) = 16),
+	pwd_last_set INTEGER NOT NULL
+);
+CREATE INDEX queue_order ON queue (pwd_last_set, guid);
+CREATE TABLE exceptions (
+	guid    BLOB PRIMARY KEY CHECK (length(guid) = 16),
+	owner   TEXT NOT NULL,
+	reason  TEXT NOT NULL,
+	created INTEGER NOT NULL,
+	expires INTEGER NOT NULL
+);
+CREATE TABLE mode (
+	id         INTEGER PRIMARY KEY CHECK (id = 1),
+	mode       TEXT NOT NULL,
+	clean_runs INTEGER NOT NULL
+);
+INSERT INTO mode (id, mode, clean_runs) VALUES (1, 'report-only', 0);
+CREATE TABLE mode_history (
+	id      INTEGER PRIMARY KEY AUTOINCREMENT,
+	at      INTEGER NOT NULL,
+	mode    TEXT NOT NULL,
+	by      TEXT NOT NULL,
+	reason  TEXT NOT NULL
+);
+`}
