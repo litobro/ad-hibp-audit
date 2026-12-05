@@ -29,6 +29,7 @@ const (
 	EvStoreInvalid    = 1300
 	EvDownloadFailed  = 1301
 	EvRunMissedWindow = 1302
+	EvPrivLookupFail  = 1303
 	EvSyncSummary     = 1600
 	EvSyncAborted     = 1601
 	EvHeartbeat       = 1700
@@ -56,6 +57,7 @@ var table = map[int]def{
 	EvStoreInvalid:    {"Store invalid or stale", 6},
 	EvDownloadFailed:  {"Hash download failed", 6},
 	EvRunMissedWindow: {"Run missed its window", 6},
+	EvPrivLookupFail:  {"Privileged lookup failed, enforcement suppressed", 7},
 	EvSyncSummary:     {"Sync summary", 1},
 	EvSyncAborted:     {"Sync aborted by safety limit", 7},
 	EvHeartbeat:       {"Heartbeat", 0},
@@ -157,5 +159,5 @@ var safeFields = map[string]bool{
 	"reason": true, "counts": true, "job": true, "mode": true, "adopted": true, "offences": true,
 	"limit": true, "new_flags": true, "added": true, "removed": true, "gaps": true, "dry_run": true,
 	"partial": true, "duration": true, "from": true, "to": true, "versions": true, "next_runs": true,
-	"action": true, "domain": true, "outcome": true,
+	"action": true, "domain": true, "outcome": true, "errors": true,
 }

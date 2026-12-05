@@ -1,0 +1,81 @@
+package service
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/schedule"
+)
+
+// Service names.
+const (
+	SyncServiceName  = "adhibp-sync"
+	AuditServiceName = "adhibp-audit"
+)
+
+// DefaultRoot is the state directory on the host (design section 5.2).
+const DefaultRoot = `C:\ProgramData\adhibp`
+
+// Paths locates the files under the state directory.
+type Paths struct{ Root string }
+
+func (p Paths) Config() string  { return filepath.Join(p.Root, "adhibp.yaml") }
+func (p Paths) StateDB() string { return filepath.Join(p.Root, "state", "state.db") }
+func (p Paths) AuditDB() string { return filepath.Join(p.Root, "state", "audit.db") }
+func (p Paths) Secret() string  { return filepath.Join(p.Root, "state", "smtp.secret") }
+func (p Paths) Reports() string { return filepath.Join(p.Root, "reports") }
+
+// Spool is the syslog spool of one service. Each service gets its own
+// directory so the two processes never share a spool file.
+func (p Paths) Spool(svc string) string { return filepath.Join(p.Root, "spool", svc) }
+
+// Location loads schedule.timezone.
+func Location(cfg *config.Config) (*time.Location, error) {
+	loc, err := time.LoadLocation(cfg.Schedule.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("schedule.timezone: %w", err)
+	}
+	return loc, nil
+}
+
+// AuditWindow parses audit.window ("HH:MM-HH:MM") in loc. A malformed value
+// gives an empty window, which contains no time (fail closed).
+func AuditWindow(dom *config.Domain, loc *time.Location) schedule.Window {
+	start, end, _ := strings.Cut(strings.TrimSpace(dom.Audit.Window), "-")
+	return schedule.Window{Start: strings.TrimSpace(start), End: strings.TrimSpace(end), Loc: loc}
+}
+
+// windowStart returns the start of the window occurrence containing t, and
+// false if t is outside the window. A window crossing midnight that is
+// entered before its end belongs to the previous day's occurrence.
+func windowStart(w schedule.Window, t time.Time) (time.Time, bool) {
+	if !w.Contains(t) {
+		return time.Time{}, false
+	}
+	s, err := time.Parse("15:04", w.Start)
+	if err != nil {
+		return time.Time{}, false
+	}
+	loc := w.Loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	l := t.In(loc)
+	y, mo, d := l.Date()
+	if l.Hour()*60+l.Minute() < s.Hour()*60+s.Minute() {
+		d-- // after midnight in a window that started yesterday
+	}
+	return time.Date(y, mo, d, s.Hour(), s.Minute(), 0, 0, loc), true
+}
+
+// domainDN turns corp.contoso.com into DC=corp,DC=contoso,DC=com.
+func domainDN(realm string) string {
+	parts := strings.Split(strings.Trim(realm, "."), ".")
+	for i, p := range parts {
+		parts[i] = "DC=" + p
+	}
+	return strings.Join(parts, ",")
+}

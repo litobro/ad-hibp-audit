@@ -1,0 +1,327 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/hashstore"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/syncer"
+)
+
+type fakeStarter struct {
+	mu       sync.Mutex
+	running  bool
+	startErr error
+	starts   int
+}
+
+func (f *fakeStarter) Running(string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running, nil
+}
+
+func (f *fakeStarter) Start(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name != AuditServiceName {
+		return fmt.Errorf("unexpected service %q", name)
+	}
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.starts++
+	f.running = true
+	return nil
+}
+
+type fakeBus struct {
+	recEmitter
+	digests []outputs.DigestData
+}
+
+func (b *fakeBus) Digest(_ time.Time, d outputs.DigestData) error {
+	b.digests = append(b.digests, d)
+	return nil
+}
+
+type syncEnv struct {
+	svc     *SyncService
+	bus     *fakeBus
+	starter *fakeStarter
+	now     time.Time
+	picks   int
+	result  syncer.Result
+	err     error
+}
+
+func newSyncEnv(t *testing.T) *syncEnv {
+	t.Helper()
+	root := t.TempDir()
+	mkdirs(t, root)
+	e := &syncEnv{bus: &fakeBus{}, starter: &fakeStarter{}, now: at(2, 0)}
+	s := NewSyncService(testConfig(), Paths{Root: root}, e.bus, e.starter, time.UTC, t.Logf)
+	s.Now = func() time.Time { return e.now }
+	s.PickDC = func(_ context.Context, realm, prefer string, fb []string) (string, error) {
+		e.picks++
+		if realm != testRealm || prefer != "pdc" || len(fb) != 1 {
+			t.Errorf("PickDC(%q, %q, %v)", realm, prefer, fb)
+		}
+		return "dc1.corp.contoso.com", nil
+	}
+	s.OpenDir = func(_ context.Context, server, _ string) (ad.Directory, error) {
+		if server != "dc1.corp.contoso.com" {
+			t.Errorf("OpenDir(%q): not the picked DC", server)
+		}
+		return ad.NewFake(), nil
+	}
+	s.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, bus syncer.Emitter, dry bool) (syncer.Result, error) {
+		if dry {
+			t.Error("sync job asked for a dry run")
+		}
+		ev, _ := events.New(events.EvSyncSummary, map[string]string{"added": "1"})
+		bus.Emit(ev)
+		return e.result, e.err
+	}
+	e.svc = s
+	return e
+}
+
+func TestSyncJobsWiring(t *testing.T) {
+	e := newSyncEnv(t)
+	names := map[string]Job{}
+	for _, j := range e.svc.Jobs() {
+		names[j.Name] = j
+	}
+	if len(names) != 3 || names["sync"].Window != nil || names["start-audit"].Window == nil || names["hashes"].LastRun == nil || names["start-audit"].LastRun == nil {
+		t.Fatalf("jobs: %+v", names)
+	}
+	if got := names["start-audit"].Spec.Next(at(0, 0)); !got.Equal(at(1, 30)) {
+		t.Fatalf("start-audit next %v", got)
+	}
+	e.svc.Cfg.Outputs.Email = &config.Email{Digest: "daily"}
+	var digest *Job
+	for _, j := range e.svc.Jobs() {
+		if j.Name == "digest" {
+			digest = &j
+		}
+	}
+	if digest == nil || !digest.Spec.Next(at(0, 0)).Equal(at(5, 0)) {
+		t.Fatalf("digest job: %+v", digest)
+	}
+}
+
+func TestSyncJobRecheckOnlyInWindow(t *testing.T) {
+	e := newSyncEnv(t)
+	e.result = syncer.Result{RecheckNeeded: true, Gaps: []ad.User{{SAM: "a"}}}
+	e.now = at(12, 0) // outside 01:00-05:00
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.starter.starts != 0 {
+		t.Fatal("re-check started outside the window")
+	}
+	e.now = at(2, 0)
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.starter.starts != 1 {
+		t.Fatalf("%d starts, want 1", e.starter.starts)
+	}
+	// Audit still running: the next trigger does not start a second one.
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.starter.starts != 1 {
+		t.Fatalf("%d starts while running, want 1", e.starter.starts)
+	}
+	if e.picks != 3 {
+		t.Fatalf("PickDC called %d times for 3 runs", e.picks)
+	}
+	st := e.svc.StatusInfo(context.Background())
+	if st.CoverageGaps == nil || *st.CoverageGaps != 1 {
+		t.Fatalf("gaps: %+v", st.CoverageGaps)
+	}
+}
+
+func TestSyncJobAbortedIsNotACrash(t *testing.T) {
+	e := newSyncEnv(t)
+	e.err = fmt.Errorf("%w: ou_vanished", syncer.ErrAborted)
+	err := e.svc.syncJob(context.Background())
+	if !errors.Is(err, ErrSkipped) {
+		t.Fatalf("err %v, want ErrSkipped", err)
+	}
+	tr := NewTracker()
+	tr.finish("sync", at(2, 0), err)
+	if r := tr.Snapshot()[0].LastResult; r != "skipped: sync aborted" {
+		t.Fatalf("result %q", r)
+	}
+	e.err = errors.New("registry broken")
+	if err := e.svc.syncJob(context.Background()); err == nil || errors.Is(err, ErrSkipped) {
+		t.Fatalf("real failure reported as %v", err)
+	}
+}
+
+func TestStartAuditSequencing(t *testing.T) {
+	e := newSyncEnv(t)
+	if err := e.svc.startAudit("nightly"); err != nil || e.starter.starts != 1 {
+		t.Fatalf("start: %v, %d starts", err, e.starter.starts)
+	}
+	if err := e.svc.startAudit("nightly"); !errors.Is(err, ErrSkipped) || e.starter.starts != 1 {
+		t.Fatalf("second start while running: %v, %d starts", err, e.starter.starts)
+	}
+	e.starter.running, e.starter.startErr = false, ErrAlreadyRunning // raced with another start
+	if err := e.svc.startAudit("recheck"); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("race: %v", err)
+	}
+	e.starter.startErr = errors.New("access denied")
+	if err := e.svc.startAudit("recheck"); err == nil || errors.Is(err, ErrSkipped) {
+		t.Fatalf("start failure: %v", err)
+	}
+}
+
+func TestHashesJobEvents(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+		return hashstore.Manifest{}, hashstore.ErrNoSpace
+	}
+	if err := e.svc.hashesJob(context.Background()); !errors.Is(err, hashstore.ErrNoSpace) {
+		t.Fatalf("err %v", err)
+	}
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 1 || ev[0].Fields["detail"] != "no_space" {
+		t.Fatalf("1300: %+v", ev)
+	}
+	e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+		return hashstore.Manifest{}, errors.New("range 0x00042: 503")
+	}
+	_ = e.svc.hashesJob(context.Background())
+	if ev := e.bus.byID(events.EvDownloadFailed); len(ev) != 1 {
+		t.Fatalf("1301: %+v", ev)
+	}
+	e.svc.UpdateStore = func(_ context.Context, root string, _ func(context.Context, *hashstore.Writer) error, _ func(string) (uint64, error)) (hashstore.Manifest, error) {
+		if root != e.svc.Paths.Root {
+			t.Errorf("root %q", root)
+		}
+		return hashstore.Manifest{Version: "20261204T001500Z", Count: 42}, nil
+	}
+	if err := e.svc.hashesJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	end := e.bus.byID(events.EvJobEnd)
+	if len(end) != 3 || end[2].Fields["store_version"] != "20261204T001500Z" || end[2].Fields["outcome"] != "ok" {
+		t.Fatalf("1001: %+v", end)
+	}
+	if n := len(e.bus.byID(events.EvJobStart)); n != 3 {
+		t.Fatalf("%d 1000 events", n)
+	}
+}
+
+func TestLastNightlyFromLedger(t *testing.T) {
+	e := newSyncEnv(t)
+	if last, err := e.svc.lastNightly(); err != nil || !last.IsZero() {
+		t.Fatalf("no audit.db: %v %v", last, err)
+	}
+	adb, err := state.OpenAudit(e.svc.Paths.AuditDB(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.SetLastNightly(at(1, 31)); err != nil {
+		t.Fatal(err)
+	}
+	adb.Close()
+	if last, err := e.svc.lastNightly(); err != nil || !last.Equal(at(1, 31)) {
+		t.Fatalf("got %v %v", last, err)
+	}
+}
+
+func TestDigestCountsEventsAndReports(t *testing.T) {
+	e := newSyncEnv(t)
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	report := `{"type":"account","user":"jdoe","action":"flag","event":1100,"breached":true}
+{"type":"account","user":"svc1","action":"report","event":1104,"breached":true}
+{"type":"account","user":"ok1","action":"none","breached":false}
+{"type":"summary","run_id":"x"}
+`
+	if err := os.WriteFile(filepath.Join(e.svc.Paths.Reports(), "20261204T013000Z-abcd.jsonl"), []byte(report), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.now = time.Now()
+	if err := e.svc.digestJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.bus.digests) != 1 {
+		t.Fatal("no digest sent")
+	}
+	d := e.bus.digests[0]
+	if d.Counts[events.EvSyncSummary] != 1 || d.Counts[events.EvFlagged] != 1 || d.Counts[1104] != 1 || len(d.Accounts[events.EvFlagged]) != 1 || d.Accounts[events.EvFlagged][0] != "jdoe" {
+		t.Fatalf("digest: %+v", d)
+	}
+	// Counts reset after a digest.
+	e.now = e.now.Add(time.Minute)
+	if err := e.svc.digestJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.bus.digests[1]; len(d.Counts) != 0 {
+		t.Fatalf("second digest counts: %v", d.Counts)
+	}
+}
+
+func TestUserStatus(t *testing.T) {
+	flaggedAt := at(1, 30)
+	ft := func(t time.Time) int64 { return t.UnixNano()/100 + 116444736000000000 }
+	u := ad.User{SAM: "jdoe", PwdLastSet: ft(flaggedAt.Add(time.Hour))}
+	if us := userStatus(u, nil); us.Flagged || us.Status != "" || us.User != "jdoe" {
+		t.Fatalf("never flagged: %+v", us)
+	}
+	open := &state.Flag{SAM: "jdoe", FlaggedAt: flaggedAt, ExpiresAt: flaggedAt.Add(14 * 24 * time.Hour), Offences: 1, Status: state.StatusFlagged}
+	us := userStatus(u, open)
+	if !us.Flagged || !us.PasswordChanged || !us.Deadline.Equal(open.ExpiresAt) || us.Offences != 1 {
+		t.Fatalf("open flag: %+v", us)
+	}
+	u.PwdLastSet = ft(flaggedAt.Add(2 * time.Second)) // the tool's own write
+	if us := userStatus(u, open); us.PasswordChanged {
+		t.Fatal("own pwdLastSet write counted as a change")
+	}
+	closed := *open
+	closed.Status, closed.CloseReason = state.StatusClosed, "password_passed"
+	if us := userStatus(u, &closed); us.Flagged || !us.Cleared || us.CloseReason != "password_passed" {
+		t.Fatalf("closed: %+v", us)
+	}
+}
+
+func TestSecretSetEmitsAdminAction(t *testing.T) {
+	e := newSyncEnv(t)
+	store := &memSecrets{}
+	h := e.svc.Handler(store)
+	resp := h.Handle(context.Background(), Request{Op: OpSecretSet, Name: SecretSMTP, Secret: "pw", Reason: "new relay"}, Caller{Name: `CORP\admin1`, Admin: true})
+	if !resp.OK || store.pw != "pw" {
+		t.Fatalf("resp %+v stored %q", resp, store.pw)
+	}
+	ev := e.bus.byID(events.EvAdminAction)
+	if len(ev) != 1 || ev[0].Fields["caller"] != `CORP\admin1` || ev[0].Fields["reason"] != "new relay" || ev[0].Fields["action"] != "secrets set smtp" {
+		t.Fatalf("1900: %+v", ev)
+	}
+	for _, f := range ev[0].Fields {
+		if f == "pw" {
+			t.Fatal("secret in event")
+		}
+	}
+}
+
+type memSecrets struct{ pw string }
+
+func (m *memSecrets) SMTPPassword() (string, error)   { return m.pw, nil }
+func (m *memSecrets) SetSMTPPassword(pw string) error { m.pw = pw; return nil }

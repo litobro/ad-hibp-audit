@@ -69,4 +69,9 @@ ALTER TABLE mode ADD COLUMN last_breached_count INTEGER;
 -- An existing database that already enforces (or has ever flagged) has had
 -- its backlog run: never make its next run a breaker-exempt backlog run.
 UPDATE mode SET backlog_done = 1 WHERE mode = 'enforced' OR EXISTS (SELECT 1 FROM flags);
+`, `
+-- Start time of the last completed nightly audit (Unix ns, 0 = never). The
+-- audit service uses it to pick Nightly or Recheck; the sync service reads it
+-- to detect a missed nightly start.
+ALTER TABLE mode ADD COLUMN last_nightly INTEGER NOT NULL DEFAULT 0;
 `}

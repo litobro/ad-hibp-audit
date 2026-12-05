@@ -354,3 +354,19 @@ func (a *AuditDB) SetLastBreachedCount(n int) error {
 	_, err := a.db.Exec(`UPDATE mode SET last_breached_count = ? WHERE id = 1`, n)
 	return err
 }
+
+// LastNightly returns the start time of the last completed nightly audit, or
+// the zero time if none has been recorded.
+func (a *AuditDB) LastNightly() (time.Time, error) {
+	var n int64
+	if err := a.db.QueryRow(`SELECT last_nightly FROM mode WHERE id = 1`).Scan(&n); err != nil {
+		return time.Time{}, err
+	}
+	return fromTS(n), nil
+}
+
+// SetLastNightly records the start time of a completed nightly audit.
+func (a *AuditDB) SetLastNightly(t time.Time) error {
+	_, err := a.db.Exec(`UPDATE mode SET last_nightly = ? WHERE id = 1`, ts(t))
+	return err
+}

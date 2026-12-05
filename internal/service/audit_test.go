@@ -1,0 +1,289 @@
+package service
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/audit"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drsr"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/gmsa"
+	"github.com/litobro/ad-hibp-audit/internal/hashstore"
+	"github.com/litobro/ad-hibp-audit/internal/schedule"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/syncer"
+)
+
+const (
+	testRealm    = "corp.contoso.com"
+	testDomainDN = "DC=corp,DC=contoso,DC=com"
+	rotateDN     = "CN=PSO-Rotate,OU=Groups," + testDomainDN
+	baselineDN   = "CN=PSO-Baseline,OU=Groups," + testDomainDN
+)
+
+func testConfig() *config.Config {
+	return &config.Config{
+		Version: 2,
+		Domains: []config.Domain{{
+			Name:       testRealm,
+			DC:         config.DC{Prefer: "pdc", Fallbacks: []string{"dc02.corp.contoso.com"}},
+			Identities: config.Identities{Sync: config.Identity{GMSA: "gmsa-hibp-sync"}, Audit: config.Identity{GMSA: "gmsa-hibp-aud"}},
+			Policies:   config.Policies{Baseline: config.PSO{Group: "PSO-Baseline"}, Rotate: config.Rotate{Group: "PSO-Rotate"}},
+			Audit:      config.Audit{Scope: []string{"PSO-Baseline"}, GraceDays: 14, Window: "01:00-05:00"},
+		}},
+		Schedule: config.Schedule{Timezone: "UTC", Sync: "hourly", Hashes: "00:15", Audit: "01:30"},
+		Hashes:   config.Hashes{Mode: "full", MaxAge: config.Duration(7 * 24 * time.Hour), Concurrency: 32},
+	}
+}
+
+func TestDecideKind(t *testing.T) {
+	w := schedule.Window{Start: "01:00", End: "05:00", Loc: time.UTC}
+	night := schedule.Window{Start: "23:00", End: "03:00", Loc: time.UTC}
+	day := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.UTC) }
+	cases := []struct {
+		name      string
+		w         schedule.Window
+		now, last time.Time
+		ok        bool
+		kind      audit.RunKind
+	}{
+		{"first ever", w, day(4, 1, 30), time.Time{}, true, audit.Nightly},
+		{"nightly done tonight", w, day(4, 3, 0), day(4, 1, 31), true, audit.Recheck},
+		{"nightly done last night", w, day(4, 1, 30), day(3, 1, 31), true, audit.Nightly},
+		{"outside window", w, day(4, 6, 0), time.Time{}, false, 0},
+		{"crossing: after midnight, ran before midnight", night, day(4, 1, 0), day(3, 23, 30), true, audit.Recheck},
+		{"crossing: after midnight, ran previous night", night, day(4, 1, 0), day(2, 23, 30), true, audit.Nightly},
+		{"crossing: before midnight, ran yesterday night", night, day(4, 23, 10), day(4, 0, 30), true, audit.Nightly},
+	}
+	for _, c := range cases {
+		kind, ok := decideKind(c.w, c.now, c.last)
+		if ok != c.ok || (ok && kind != c.kind) {
+			t.Errorf("%s: got %v %v, want %v %v", c.name, kind, ok, c.kind, c.ok)
+		}
+	}
+}
+
+// auditEnv is an AuditService wired to fakes: a fake directory with the
+// rotate and scope groups registered in a real state.db, a real audit.db,
+// and a recording audit.Run.
+type auditEnv struct {
+	svc   *AuditService
+	dir   *ad.Fake
+	bus   *recEmitter
+	now   time.Time
+	kinds []audit.RunKind
+	deps  []audit.Deps
+	sum   audit.Summary
+	err   error
+	picks int
+}
+
+func newAuditEnv(t *testing.T) *auditEnv {
+	t.Helper()
+	root := t.TempDir()
+	p := Paths{Root: root}
+	mkdirs(t, root)
+	dir := ad.NewFake()
+	rg, bg := dir.AddGroup(rotateDN), dir.AddGroup(baselineDN)
+	st, err := state.OpenState(p.StateDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Register(syncer.KindGroup, "PSO-Rotate", rg, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Register(syncer.KindGroup, "PSO-Baseline", bg, false); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	e := &auditEnv{dir: dir, bus: &recEmitter{}, now: at(1, 35)}
+	s := NewAuditService(testConfig(), p, e.bus, time.UTC, t.Logf)
+	s.Now = func() time.Time { return e.now }
+	s.PickDC = func(context.Context, string, string, []string) (string, error) {
+		e.picks++
+		return "dc1.corp.contoso.com", nil
+	}
+	s.OpenDir = func(context.Context, string, string) (ad.Directory, error) { return dir, nil }
+	s.OpenStore = func(string) (*hashstore.Store, error) { return nil, errors.New("no store") }
+	s.PrevManifest = func(string) (*hashstore.Manifest, error) { return nil, nil }
+	s.OpenRepl = func(context.Context, string, string, string, [32]byte) (drsr.Replicator, error) {
+		t.Fatal("replicator opened without a store")
+		return nil, nil
+	}
+	s.Run = func(_ context.Context, d audit.Deps, k audit.RunKind) (audit.Summary, error) {
+		e.kinds = append(e.kinds, k)
+		e.deps = append(e.deps, d)
+		return e.sum, e.err
+	}
+	e.svc = s
+	return e
+}
+
+func TestAuditRunOnceNightlyThenRecheck(t *testing.T) {
+	e := newAuditEnv(t)
+	ctx := context.Background()
+	if err := e.svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.now = at(2, 30)
+	if err := e.svc.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.kinds) != 2 || e.kinds[0] != audit.Nightly || e.kinds[1] != audit.Recheck {
+		t.Fatalf("kinds %v, want [nightly recheck]", e.kinds)
+	}
+	d := e.deps[0]
+	if d.RotateGroupDN != rotateDN || len(d.ScopeGroupDNs) != 1 || d.ScopeGroupDNs[0] != baselineDN {
+		t.Fatalf("groups: %q %q", d.RotateGroupDN, d.ScopeGroupDNs)
+	}
+	if d.AllowTestStore || d.MaxStoreAge != 7*24*time.Hour || d.Store != nil || d.Repl != nil {
+		t.Fatalf("deps: %+v", d)
+	}
+	if d.ReportDir != filepath.Join(e.svc.Paths.Root, "reports") {
+		t.Fatalf("report dir %q", d.ReportDir)
+	}
+	if e.picks != 2 {
+		t.Fatalf("PickDC called %d times for 2 runs", e.picks)
+	}
+	adb, err := state.OpenAudit(e.svc.Paths.AuditDB(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adb.Close()
+	if last, err := adb.LastNightly(); err != nil || !last.Equal(at(1, 35)) {
+		t.Fatalf("last nightly %v %v", last, err)
+	}
+}
+
+func TestAuditFailedNightlyIsRetried(t *testing.T) {
+	e := newAuditEnv(t)
+	e.err = audit.ErrStoreInvalid
+	if err := e.svc.RunOnce(context.Background()); !errors.Is(err, audit.ErrStoreInvalid) {
+		t.Fatalf("err %v", err)
+	}
+	e.err, e.now = nil, at(2, 30)
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.kinds[1] != audit.Nightly {
+		t.Fatalf("second run %v, want nightly retry", e.kinds[1])
+	}
+}
+
+func TestAuditOutsideWindow(t *testing.T) {
+	e := newAuditEnv(t)
+	e.now = at(12, 0)
+	if err := e.svc.RunOnce(context.Background()); !errors.Is(err, ErrOutsideWindow) {
+		t.Fatalf("err %v", err)
+	}
+	if len(e.kinds) != 0 || e.picks != 0 {
+		t.Fatal("ran outside the window")
+	}
+	if ev := e.bus.byID(events.EvRunMissedWindow); len(ev) != 1 || ev[0].Fields["job"] != "audit" {
+		t.Fatalf("1302: %+v", ev)
+	}
+}
+
+func TestAuditPrivilegedLookupFailureAlertsEveryRun(t *testing.T) {
+	e := newAuditEnv(t)
+	e.sum = audit.Summary{Partial: true, PrivilegedLookupFailed: true, Errors: 2}
+	for i := 0; i < 2; i++ {
+		if err := e.svc.RunOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev := e.bus.byID(events.EvPrivLookupFail)
+	if len(ev) != 2 || ev[0].Severity != 7 || ev[0].Fields["errors"] != "2" {
+		t.Fatalf("1303: %+v", ev)
+	}
+	// Cleared: no more alerts.
+	e.sum = audit.Summary{Clean: true}
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.bus.byID(events.EvPrivLookupFail)); n != 2 {
+		t.Fatalf("%d 1303 events after the lookup recovered", n)
+	}
+	// The event survives hashed/none account-name modes.
+	if got := events.ApplyNames(ev[0], "none", nil); got.Fields["errors"] != "2" {
+		t.Fatalf("errors field dropped: %v", got.Fields)
+	}
+}
+
+func TestAuditUnregisteredGroupFails(t *testing.T) {
+	e := newAuditEnv(t)
+	e.svc.Cfg.Domains[0].Audit.Scope = []string{"PSO-Missing"}
+	if err := e.svc.RunOnce(context.Background()); err == nil {
+		t.Fatal("ran with an unregistered scope group")
+	}
+	if len(e.kinds) != 0 {
+		t.Fatal("audit.Run called")
+	}
+	if ev := e.bus.byID(events.EvJobEnd); len(ev) != 1 || ev[0].Fields["reason"] != "setup_groups" {
+		t.Fatalf("1001: %+v", ev)
+	}
+}
+
+// mkdirs creates the state layout that apply would create.
+func mkdirs(t *testing.T, root string) {
+	t.Helper()
+	for _, d := range []string{"state", "reports"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// managedBlob builds an MSDS-MANAGEDPASSWORD_BLOB holding pw as the current password.
+func managedBlob(pw []byte) []byte {
+	cur := 16
+	query := cur + len(pw) + 2
+	blob := make([]byte, query+16)
+	binary.LittleEndian.PutUint16(blob[0:], 1)
+	binary.LittleEndian.PutUint32(blob[4:], uint32(len(blob)))
+	binary.LittleEndian.PutUint16(blob[8:], uint16(cur))
+	binary.LittleEndian.PutUint16(blob[12:], uint16(query))
+	copy(blob[cur:], pw)
+	return blob
+}
+
+func TestOpenReplicatorUsesOwnGMSAKey(t *testing.T) {
+	e := newAuditEnv(t)
+	pw := make([]byte, 256)
+	for i := range pw {
+		pw[i] = byte(i*7 + 3)
+	}
+	e.dir.SetManagedPassword("gmsa-hibp-aud$", managedBlob(pw))
+	want, err := gmsa.DeriveKeys(pw, "gmsa-hibp-aud", testRealm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotPrincipal, gotServer string
+	var gotKey [32]byte
+	e.svc.OpenRepl = func(_ context.Context, server, realm, principal string, key [32]byte) (drsr.Replicator, error) {
+		gotServer, gotPrincipal, gotKey = server, principal, key
+		return drsr.NewFake(nil), nil
+	}
+	r, err := e.svc.openReplicator(context.Background(), e.dir, "dc1.corp.contoso.com", e.svc.Cfg.Domain())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	if gotServer != "dc1.corp.contoso.com" || gotPrincipal != "gmsa-hibp-aud$@CORP.CONTOSO.COM" || gotKey != want.AES256 {
+		t.Fatalf("server %q principal %q key match %v", gotServer, gotPrincipal, gotKey == want.AES256)
+	}
+
+	// An unusable blob fails closed.
+	e.dir.SetManagedPassword("gmsa-hibp-aud$", nil)
+	if _, err := e.svc.openReplicator(context.Background(), e.dir, "dc1", e.svc.Cfg.Domain()); err == nil {
+		t.Fatal("opened with an unreadable blob")
+	}
+}

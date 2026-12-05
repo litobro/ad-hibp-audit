@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/litobro/ad-hibp-audit/internal/cli"
+	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
@@ -16,6 +17,7 @@ type subcommand func(args []string, out, errOut io.Writer) int
 
 var commands = map[string]subcommand{
 	"doctor":  cli.Doctor,
+	"service": service.Main,
 	"version": cmdVersion,
 }
 

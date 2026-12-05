@@ -43,6 +43,9 @@ type Emitter interface {
 type Summary struct {
 	Scanned, Breached, Flagged, Cleared, Queued, Errors int
 	Partial, Clean, BreakerTripped                      bool
+	// PrivilegedLookupFailed means a privileged-group lookup failed, so the
+	// run was partial and all new enforcement was suppressed.
+	PrivilegedLookupFailed bool
 }
 
 // Deps is everything Run needs. The caller opens and closes Repl, Store and
@@ -194,6 +197,7 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 // finish writes the report, emits 1001 and returns the summary.
 func (r *runner) finish(err error) (Summary, error) {
 	r.sum.Partial = r.partial
+	r.sum.PrivilegedLookupFailed = r.privFailed
 	if err != nil {
 		r.sum.Clean = false
 	}

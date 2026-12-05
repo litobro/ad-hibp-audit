@@ -137,6 +137,16 @@ func OpenState(path string) (*StateDB, error) {
 	return &StateDB{db}, nil
 }
 
+// OpenStateReadOnly opens an existing state.db without creating or migrating
+// it; every write fails. The audit service uses it to read the registry.
+func OpenStateReadOnly(path string) (*StateDB, error) {
+	db, err := open(path, true, stateMigrations)
+	if err != nil {
+		return nil, err
+	}
+	return &StateDB{db}, nil
+}
+
 func (s *StateDB) Close() error { return s.db.Close() }
 
 // Register records (or updates) an object by kind and name.
