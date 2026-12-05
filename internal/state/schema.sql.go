@@ -65,4 +65,5 @@ CREATE TABLE mode_history (
 );
 `, `
 ALTER TABLE mode ADD COLUMN backlog_done INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mode ADD COLUMN last_breached_count INTEGER;
 `}

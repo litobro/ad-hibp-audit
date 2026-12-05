@@ -278,3 +278,16 @@ func TestRebaseFlag(t *testing.T) {
 		t.Fatalf("rebase closed row: %v", err)
 	}
 }
+
+func TestLastBreachedCount(t *testing.T) {
+	a, _ := newAudit(t)
+	if _, ok, err := a.LastBreachedCount(); err != nil || ok {
+		t.Fatalf("initial: %v %v", ok, err)
+	}
+	if err := a.SetLastBreachedCount(42); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok, _ := a.LastBreachedCount(); !ok || n != 42 {
+		t.Fatalf("got %d %v", n, ok)
+	}
+}

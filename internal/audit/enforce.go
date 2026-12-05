@@ -49,8 +49,8 @@ func (r *runner) apply() error {
 			if err := r.selectNewFlags(allowed); err != nil {
 				return err
 			}
-		} else {
-			r.hypotheticalBreaker()
+		} else if err := r.hypotheticalBreaker(); err != nil {
+			return err
 		}
 	}
 
@@ -184,24 +184,38 @@ func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
 }
 
 // hypotheticalBreaker evaluates the breaker outside enforced mode (section
-// 6.5: a clean run must not have tripped it). Every would-be new flag
-// counts. A trip emits 1200 with mode=report-only and makes the run unclean.
-func (r *runner) hypotheticalBreaker() {
+// 6.5: a clean run must not have tripped it). It compares the change, not
+// the total: the would-be new flags (breached, not flagged) against the
+// count stored by the last complete run, so a large but stable backlog can
+// still switch auto to enforced (waves pace it) while a sudden jump trips.
+// The first run, with no stored count, never trips. A trip emits 1200 with
+// mode=report-only and makes the run unclean. Complete runs store the count.
+func (r *runner) hypotheticalBreaker() error {
 	n := 0
 	for _, a := range r.accounts {
 		if isNewFlag(a) {
 			n++
 		}
 	}
+	last, ok, err := r.d.Ledger.LastBreachedCount()
+	if err != nil {
+		return err
+	}
+	if !r.partial {
+		if err := r.d.Ledger.SetLastBreachedCount(n); err != nil {
+			return err
+		}
+	}
 	maxNew := r.d.Dom.Enforcement.MaxNewPerRun
-	if n <= maxNew {
-		return
+	if !ok || n-last <= maxNew {
+		return nil
 	}
 	r.sum.BreakerTripped = true
 	r.emit(events.EvCircuitBreaker, 0, map[string]string{
-		"new_flags": strconv.Itoa(n), "limit": strconv.Itoa(maxNew),
+		"new_flags": strconv.Itoa(n - last), "limit": strconv.Itoa(maxNew),
 		"mode": r.eventMode(false), "run_id": r.runID,
 	})
+	return nil
 }
 
 // enforce performs one decision's writes in enforced mode (ruling 5).

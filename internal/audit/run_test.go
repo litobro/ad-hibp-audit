@@ -985,13 +985,42 @@ func TestRunRepeatCountedOnceNightlyThenRecheck(t *testing.T) {
 	}
 }
 
-func TestRunAutoHypotheticalBreaker(t *testing.T) {
+func TestRunAutoStableBacklogSwitches(t *testing.T) {
 	e := newEnv(t)
-	e.setMode(state.ModeAuto, 6)
+	e.setMode(state.ModeAuto, 0)
 	e.deps.Dom.Enforcement.MaxNewPerRun = 2
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 10; i++ { // backlog of 10, well over the limit, but stable
 		e.addUser(true, 90*24*time.Hour, nil)
 	}
+	for i := 1; i <= 7; i++ {
+		e.clock.now = runNow.Add(time.Duration(i-1) * 24 * time.Hour)
+		if s := e.mustRun(Nightly); !s.Clean || s.BreakerTripped {
+			t.Fatalf("run %d: %+v", i, s)
+		}
+	}
+	if m, _, _ := e.ledger.Mode(); m != state.ModeEnforced {
+		t.Fatalf("stable backlog did not switch: mode %s", m)
+	}
+	if n := len(e.bus.byID(events.EvCircuitBreaker)); n != 0 {
+		t.Fatalf("%d 1200 events", n)
+	}
+}
+
+func TestRunAutoHypotheticalBreaker(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 0)
+	e.deps.Dom.Enforcement.MaxNewPerRun = 2
+	e.addUser(true, 90*24*time.Hour, nil)
+	if s := e.mustRun(Nightly); !s.Clean { // first run: stores 1, never trips
+		t.Fatalf("first run: %+v", s)
+	}
+	if n, ok, _ := e.ledger.LastBreachedCount(); !ok || n != 1 {
+		t.Fatalf("stored count %d %v", n, ok)
+	}
+	for i := 0; i < 3; i++ { // +3 > limit 2
+		e.addUser(true, 90*24*time.Hour, nil)
+	}
+	e.clock.now = runNow.Add(24 * time.Hour)
 	s := e.mustRun(Nightly)
 	if s.Clean || !s.BreakerTripped {
 		t.Fatalf("summary = %+v", s)
@@ -1005,6 +1034,20 @@ func TestRunAutoHypotheticalBreaker(t *testing.T) {
 	}
 	if len(e.dir.Calls) != 0 {
 		t.Fatalf("writes: %v", e.dir.Calls)
+	}
+}
+
+func TestRunPartialKeepsBreachedCount(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 0)
+	e.addUser(true, 90*24*time.Hour, nil)
+	e.mustRun(Nightly)
+	e.addUser(true, 90*24*time.Hour, nil)
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	e.mustRun(Nightly)
+	if n, _, _ := e.ledger.LastBreachedCount(); n != 1 {
+		t.Fatalf("partial run updated the stored count to %d", n)
 	}
 }
 

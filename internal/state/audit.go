@@ -338,3 +338,19 @@ func (a *AuditDB) SetBacklogDone(done bool) error {
 	_, err := a.db.Exec(`UPDATE mode SET backlog_done = ? WHERE id = 1`, v)
 	return err
 }
+
+// LastBreachedCount returns the number of breached, unflagged accounts seen
+// by the last complete run; ok is false when none has been recorded.
+func (a *AuditDB) LastBreachedCount() (n int, ok bool, err error) {
+	var v sql.NullInt64
+	if err := a.db.QueryRow(`SELECT last_breached_count FROM mode WHERE id = 1`).Scan(&v); err != nil {
+		return 0, false, err
+	}
+	return int(v.Int64), v.Valid, nil
+}
+
+// SetLastBreachedCount records the breached, unflagged count of a complete run.
+func (a *AuditDB) SetLastBreachedCount(n int) error {
+	_, err := a.db.Exec(`UPDATE mode SET last_breached_count = ? WHERE id = 1`, n)
+	return err
+}
