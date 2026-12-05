@@ -76,6 +76,44 @@ func TestDecideKind(t *testing.T) {
 	}
 }
 
+func TestDecideKindDST(t *testing.T) {
+	for _, zone := range []string{"America/Toronto", "Europe/London"} {
+		loc, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Skip(err)
+		}
+		// Spring forward: window start 02:15 and audit time 02:45 are both in the gap.
+		w := schedule.Window{Start: "02:15", End: "05:00", Loc: loc}
+		auditAt := schedule.Daily("02:45", loc)
+		day := time.Date(2027, 3, 14, 0, 0, 0, 0, loc)
+		if zone == "Europe/London" {
+			day = time.Date(2027, 3, 28, 0, 0, 0, 0, loc)
+			w.Start, auditAt = "01:15", schedule.Daily("01:45", loc)
+		}
+		fire := auditAt.Next(day) // first valid instant after the gap
+		if h := fire.In(loc).Hour(); h != 3 && !(zone == "Europe/London" && h == 2) {
+			t.Fatalf("%s: audit fires at %v", zone, fire.In(loc))
+		}
+		last := day.AddDate(0, 0, -1).Add(3 * time.Hour)
+		if kind, ok := decideKind(w, auditAt, fire, last); !ok || kind != audit.Nightly {
+			t.Errorf("%s spring: got %v %v at %v, want Nightly", zone, kind, ok, fire.In(loc))
+		}
+	}
+	// Fall back (2027-11-07 in America/Toronto): the repeated 01:30 runs once.
+	loc, _ := time.LoadLocation("America/Toronto")
+	w := schedule.Window{Start: "01:00", End: "05:00", Loc: loc}
+	auditAt := schedule.Daily("01:30", loc)
+	first := time.Date(2027, 11, 7, 5, 31, 0, 0, time.UTC) // 01:31 EDT
+	second := first.Add(time.Hour)                         // 01:31 EST
+	prev := first.Add(-24 * time.Hour)
+	if kind, ok := decideKind(w, auditAt, first, prev); !ok || kind != audit.Nightly {
+		t.Errorf("fall first pass: %v %v", kind, ok)
+	}
+	if kind, ok := decideKind(w, auditAt, second, first); !ok || kind != audit.Recheck {
+		t.Errorf("fall repeated hour after a nightly: %v %v, want Recheck", kind, ok)
+	}
+}
+
 // auditEnv is an AuditService wired to fakes: a fake directory with the
 // rotate and scope groups registered in a real state.db, a real audit.db,
 // and a recording audit.Run.

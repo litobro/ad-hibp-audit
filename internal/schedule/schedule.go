@@ -123,6 +123,12 @@ func parseHHMM(s string) (h, m int, ok bool) {
 	return h, m, true
 }
 
+// Resolve maps a local wall time to an instant with the DST rules of the
+// package: the first valid instant after a gap, the earlier of a repeat.
+func Resolve(y int, mo time.Month, d, h, m int, loc *time.Location) time.Time {
+	return resolve(y, mo, d, h, m, loc)
+}
+
 // resolve maps a local wall time to an instant. If the wall time repeats it
 // returns the earlier instant; if it does not exist it steps forward a minute
 // at a time to the first wall time that does. Day overflow is normalised.

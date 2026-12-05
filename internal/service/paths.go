@@ -98,7 +98,9 @@ func windowStart(w schedule.Window, t time.Time) (time.Time, bool) {
 	if l.Hour()*60+l.Minute() < s.Hour()*60+s.Minute() {
 		d-- // after midnight in a window that started yesterday
 	}
-	return time.Date(y, mo, d, s.Hour(), s.Minute(), 0, 0, loc), true
+	// Resolve, not time.Date: a start inside the spring-forward gap must
+	// land where the audit schedule's own resolution puts it.
+	return schedule.Resolve(y, mo, d, s.Hour(), s.Minute(), loc), true
 }
 
 // domainDN turns corp.contoso.com into DC=corp,DC=contoso,DC=com.
