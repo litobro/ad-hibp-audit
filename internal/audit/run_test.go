@@ -1369,3 +1369,63 @@ func TestRunNoPasswordLimit(t *testing.T) {
 		t.Fatal("an empty run reported missing secrets")
 	}
 }
+
+// --- rotate-group members outside the scope (I1) ---
+
+// outsider adds an enabled user that is in the rotate group, with no ledger
+// row, and not in any scope group.
+func (e *env) outsider(breached bool) ad.User {
+	i := e.nUsers
+	e.nUsers++
+	u := ad.User{GUID: guidN(i), SAM: fmt.Sprintf("out%03d", i), DN: fmt.Sprintf("CN=out%03d,OU=Elsewhere,%s", i, testDomainDN),
+		Enabled: true, PwdLastSet: FileTime(runNow.Add(-90 * 24 * time.Hour))}
+	e.dir.AddUser(u)
+	e.dir.AddMember(rotateDN, u.GUID)
+	if breached {
+		e.repl.hashes[u.GUID] = breachedHash(i)
+	} else {
+		e.repl.hashes[u.GUID] = cleanHash(i)
+	}
+	return u
+}
+
+func TestRunRotateMembersOutsideScopeAreDecided(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(false, 90*24*time.Hour, nil)
+	bad := e.outsider(true)
+	good := e.outsider(false)
+
+	s := e.mustRun(Nightly)
+	if s.Partial || !s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+	if f := e.flagOf(bad.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[bad.GUID] {
+		t.Fatalf("breached outsider not adopted: %+v", f)
+	}
+	if e.members()[good.GUID] || s.Cleared != 1 {
+		t.Fatalf("clean outsider not cleared: members %v summary %+v", e.members(), s)
+	}
+}
+
+func TestRunNestedGroupInRotateGroupIsLeftAlone(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(false, 90*24*time.Hour, nil)
+	nested := e.dir.AddGroup("CN=Legacy-Rotate,OU=Groups," + testDomainDN)
+	e.dir.AddMember(rotateDN, nested)
+
+	s := e.mustRun(Nightly)
+	if s.Partial || !s.Clean || s.Errors != 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if !e.members()[nested] || callIndex(e.dir.Calls, "remove:") >= 0 {
+		t.Fatalf("nested group touched: %v", e.dir.Calls)
+	}
+	if f := e.flagOf(nested); f != nil {
+		t.Fatalf("ledger row for a group: %+v", f)
+	}
+	if ev := e.bus.byID(events.EvCleared); len(ev) != 0 {
+		t.Fatalf("1101 for a group: %+v", ev)
+	}
+}

@@ -425,8 +425,14 @@ func (d *ldapDir) SetPwdLastSetNow(ctx context.Context, user GUID) error {
 	return mapErr(d.conn.Modify(req))
 }
 
+// readUserFilter matches the user account with GUID g and nothing else: a
+// group, computer or gMSA with that GUID gives ErrNotFound.
+func readUserFilter(g GUID) string {
+	return "(&(objectCategory=person)(objectClass=user)(objectGUID=" + guidFilter(g) + "))"
+}
+
 func (d *ldapDir) ReadUser(ctx context.Context, user GUID) (User, error) {
-	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(objectGUID="+guidFilter(user)+")", userAttrs)
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, readUserFilter(user), userAttrs)
 	if err != nil {
 		return User{}, err
 	}

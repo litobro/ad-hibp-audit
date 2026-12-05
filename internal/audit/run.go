@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -92,9 +93,13 @@ const maxFutureSkew = 5 * time.Minute
 
 // account is what the scan learned about one account.
 type account struct {
-	user       ad.User
-	known      bool // user read and (if enabled) replicated without error
-	deleted    bool // ledger account whose ReadUser returned ErrNotFound
+	user    ad.User
+	known   bool // user read and (if enabled) replicated without error
+	deleted bool // ledger account whose ReadUser returned ErrNotFound
+	// rotateOnly marks a rotate-group member with no ledger row and outside
+	// the scope: if ReadUser cannot find it as a user (a nested group, a
+	// computer, a deleted object) it is skipped, never closed or removed.
+	rotateOnly bool
 	breached   bool
 	noPassword bool
 	privileged bool
@@ -399,9 +404,10 @@ func (r *runner) scan() {
 	}
 }
 
-// buildNightlyScope is the union of the scope groups' in-chain users and every
+// buildNightlyScope is the union of the scope groups' in-chain users, every
 // open ledger account (section 6.4: flagged accounts stay audited after they
-// leave scope).
+// leave scope) and every direct member of the rotate group, so an adopted
+// member outside the scope is adopted or cleared too.
 func (r *runner) buildNightlyScope() {
 	seen := map[ad.GUID]*account{}
 	if len(r.d.ScopeGroupDNs) != len(r.d.Dom.Audit.Scope) || len(r.d.ScopeGroupDNs) == 0 {
@@ -431,6 +437,16 @@ func (r *runner) buildNightlyScope() {
 		a := &account{user: ad.User{GUID: f.GUID, SAM: f.SAM}}
 		seen[f.GUID] = a
 		r.accounts = append(r.accounts, a)
+	}
+	var rest []ad.GUID
+	for g := range r.inGroup {
+		if _, ok := seen[g]; !ok {
+			rest = append(rest, g)
+		}
+	}
+	sort.Slice(rest, func(i, j int) bool { return bytes.Compare(rest[i][:], rest[j][:]) < 0 })
+	for _, g := range rest {
+		r.accounts = append(r.accounts, &account{user: ad.User{GUID: g}, rotateOnly: true})
 	}
 }
 
@@ -469,6 +485,10 @@ func (r *runner) check(a *account) bool {
 	if !a.known { // ledger account not found through scope: read it
 		u, err := r.d.Dir.ReadUser(r.ctx, g)
 		switch {
+		case errors.Is(err, ad.ErrNotFound) && a.rotateOnly:
+			// Not a user (a nested group or computer) or already gone:
+			// only ledger accounts take the deleted path.
+			return false
 		case errors.Is(err, ad.ErrNotFound):
 			a.deleted = true
 			return true

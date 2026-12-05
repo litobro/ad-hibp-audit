@@ -54,6 +54,8 @@ type Directory interface {
 	RemoveMembers(ctx context.Context, groupDN string, users []GUID) error
 	// SetPwdLastSetNow writes pwdLastSet = -1.
 	SetPwdLastSetNow(ctx context.Context, user GUID) error
+	// ReadUser reads a user account by GUID. Any other object (a group,
+	// computer or gMSA), or none, gives ErrNotFound.
 	ReadUser(ctx context.Context, user GUID) (User, error)
 	// ReadManagedPassword returns the raw msDS-ManagedPassword blob of a gMSA.
 	ReadManagedPassword(ctx context.Context, gmsaSAM string) ([]byte, error)

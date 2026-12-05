@@ -168,3 +168,14 @@ func TestSearchRequestCarriesDomainScope(t *testing.T) {
 		t.Fatalf("paging=%v domainScope=%v", paging, scope)
 	}
 }
+
+// TestReadUserFilterIsUsersOnly: ReadUser must not return a group, computer
+// or gMSA. The audit reads rotate-group members by GUID, and a nested group
+// read as a "user" with no enabled bit would be closed and removed.
+func TestReadUserFilterIsUsersOnly(t *testing.T) {
+	g := GUID{0x01, 0x02}
+	f := readUserFilter(g)
+	if !strings.Contains(f, "(objectCategory=person)(objectClass=user)") || !strings.Contains(f, "(objectGUID="+guidFilter(g)+")") {
+		t.Fatalf("filter %q", f)
+	}
+}
