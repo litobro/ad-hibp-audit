@@ -228,3 +228,56 @@ func TestRejectShadowGroupEqualToRotate(t *testing.T) {
 	}
 	wantErr(t, "- group: PSO-Baseline", "- group: pso-rotate", "must not be the rotate group")
 }
+
+func TestRejectEqualWindow(t *testing.T) {
+	wantErr(t, `window: "01:00-05:00"`, `window: "01:30-01:30"`, "window is empty")
+}
+
+func TestGroupNamesAreSAMAccountNames(t *testing.T) {
+	wantErr(t, `group: PSO-Rotate,`, `group: "CN=PSO-Rotate,OU=x,DC=corp,DC=contoso,DC=com",`, "sAMAccountName, not a distinguished name")
+	wantErr(t, `scope: [PSO-Baseline]`, `scope: ["   "]`, "must not be blank")
+	wantErr(t, `scope: [PSO-Baseline]`, `scope: [" PSO-Baseline"]`, "leading or trailing spaces")
+	wantErr(t, `- group: PSO-Baseline
+        include`, `- group: "a=b"
+        include`, "sAMAccountName")
+}
+
+func TestRejectPrivilegedTargets(t *testing.T) {
+	wantErr(t, `- group: PSO-Baseline
+        include`, `- group: DnsAdmins
+        include`, "privileged group")
+	wantErr(t, `group: PSO-Rotate,`, `group: "Domain Admins",`, "privileged group")
+	// A privileged group may be read as an audit scope; only targets are barred.
+	if _, err := loadMutated(t, `scope: [PSO-Baseline]`, `scope: [Domain Admins]`); err != nil {
+		t.Fatalf("scope read of a privileged group should load: %v", err)
+	}
+}
+
+func TestOutputsNewKeys(t *testing.T) {
+	c, err := loadMutated(t, `from: adhibp@corp.contoso.com,`, `from: adhibp@corp.contoso.com, username: svc-mail, ca_file: 'C:\certs\ca.pem',`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := c.Outputs.Email
+	if e.SMTPUsername() != "svc-mail" || e.CAFile != `C:\certs\ca.pem` {
+		t.Fatalf("username=%q ca=%q", e.SMTPUsername(), e.CAFile)
+	}
+	d, err := Load("testdata/example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Outputs.Email.SMTPUsername(); got != "adhibp@corp.contoso.com" {
+		t.Fatalf("username defaults to From, got %q", got)
+	}
+	wantErr(t, `from: adhibp@corp.contoso.com,`, `from: adhibp@corp.contoso.com, ca_file: relative.pem,`, "ca_file: must be an absolute path")
+	wantErr(t, `from: adhibp@corp.contoso.com,`, `from: adhibp@corp.contoso.com, username: " x",`, "outputs.email.username")
+
+	j, err := loadMutated(t, "  account_names: plain", "  jsonl: { dir: 'C:\\ProgramData\\adhibp\\events\\out' }\n  account_names: plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Outputs.JSONL == nil || j.Outputs.JSONL.Dir != `C:\ProgramData\adhibp\events\out` {
+		t.Fatalf("jsonl = %+v", j.Outputs.JSONL)
+	}
+	wantErr(t, "  account_names: plain", "  jsonl: { dir: events }\n  account_names: plain", "outputs.jsonl.dir")
+}

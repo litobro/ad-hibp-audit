@@ -84,8 +84,11 @@ func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Out
 	}
 	oc := cfg.Outputs
 	var extra []outputs.Option
+	if oc.JSONL != nil && oc.JSONL.Dir != "" {
+		extra = append(extra, outputs.WithJSONLDir(oc.JSONL.Dir))
+	}
 	if edit != nil {
-		extra = edit(&oc)
+		extra = append(extra, edit(&oc)...) // later options win
 	}
 	bus, err := outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
 	if err != nil && oc.EventLog {

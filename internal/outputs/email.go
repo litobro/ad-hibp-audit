@@ -2,8 +2,11 @@ package outputs
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +44,7 @@ type emailSink struct {
 	secrets SecretSource
 	host    string
 	port    int
+	roots   *x509.CertPool // system roots plus outputs.email.ca_file; nil: system roots
 	timeout time.Duration
 	ctx     context.Context
 }
@@ -68,12 +72,26 @@ func newEmailSink(c config.Email, mode string, secrets SecretSource, o options) 
 	default:
 		return nil, fmt.Errorf("outputs.email.auth: unsupported %q", c.Auth)
 	}
+	var roots *x509.CertPool
+	if c.CAFile != "" {
+		pem, err := os.ReadFile(c.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("outputs.email.ca_file: %w", err)
+		}
+		roots, err = x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("outputs.email.ca_file %s: no PEM certificates found", c.CAFile)
+		}
+	}
 	a := int(c.Alerts)
 	if a == 0 {
 		a = defaultAlertSeverity
 	}
 	return &emailSink{cfg: c, mode: mode, names: c.Names, alerts: a, secrets: secrets,
-		host: host, port: port, timeout: 30 * time.Second, ctx: o.ctx}, nil
+		host: host, port: port, roots: roots, timeout: 30 * time.Second, ctx: o.ctx}, nil
 }
 
 func (s *emailSink) client() (*mail.Client, error) {
@@ -86,6 +104,9 @@ func (s *emailSink) client() (*mail.Client, error) {
 	default:
 		opts = append(opts, mail.WithTLSPolicy(mail.TLSMandatory))
 	}
+	if s.roots != nil {
+		opts = append(opts, mail.WithTLSConfig(&tls.Config{ServerName: s.host, MinVersion: tls.VersionTLS12, RootCAs: s.roots}))
+	}
 	switch s.cfg.Auth {
 	case "plain", "login":
 		pw, err := s.secrets.SMTPPassword()
@@ -96,8 +117,8 @@ func (s *emailSink) client() (*mail.Client, error) {
 		if s.cfg.Auth == "login" {
 			t = mail.SMTPAuthLogin
 		}
-		// The config has no separate username; the From address is used.
-		opts = append(opts, mail.WithSMTPAuth(t), mail.WithUsername(s.cfg.From), mail.WithPassword(pw))
+		// outputs.email.username, defaulting to the From address.
+		opts = append(opts, mail.WithSMTPAuth(t), mail.WithUsername(s.cfg.SMTPUsername()), mail.WithPassword(pw))
 	}
 	return mail.NewClient(s.host, opts...)
 }

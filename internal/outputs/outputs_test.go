@@ -2,6 +2,7 @@ package outputs
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"net/textproto"
@@ -437,5 +438,25 @@ func TestCloseBoundedWithHungSMTP(t *testing.T) {
 	bus.Close()
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("Close took %v", d)
+	}
+}
+
+func TestEmailCAFileMustBeUsablePEM(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(bad, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := config.Email{SMTP: "smtp.corp.contoso.com:587", TLS: "starttls", From: "a@corp.contoso.com", AdminTo: []string{"b@corp.contoso.com"}}
+	o := options{ctx: context.Background()}
+	for name, path := range map[string]string{"garbage": bad, "missing": filepath.Join(dir, "none.pem")} {
+		c := base
+		c.CAFile = path
+		if _, err := newEmailSink(c, "plain", nil, o); err == nil || !strings.Contains(err.Error(), "ca_file") {
+			t.Errorf("%s: err = %v, want a ca_file error", name, err)
+		}
+	}
+	if _, err := newEmailSink(base, "plain", nil, o); err != nil {
+		t.Fatalf("no ca_file: %v", err)
 	}
 }

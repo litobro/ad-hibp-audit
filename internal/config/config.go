@@ -238,14 +238,25 @@ type Syslog struct {
 
 // Email configures SMTP output.
 type Email struct {
-	SMTP    string   `yaml:"smtp"`
-	TLS     string   `yaml:"tls"`
-	Auth    string   `yaml:"auth"`
-	From    string   `yaml:"from"`
+	SMTP string `yaml:"smtp"`
+	TLS  string `yaml:"tls"`
+	Auth string `yaml:"auth"`
+	From string `yaml:"from"`
+	// Username is the SMTP login for auth plain or login; empty means From.
+	Username string `yaml:"username,omitempty"`
+	// CAFile is a PEM bundle added to the system roots to verify the SMTP
+	// server's certificate (internal CA).
+	CAFile  string   `yaml:"ca_file,omitempty"`
 	AdminTo []string `yaml:"admin_to"`
 	Digest  string   `yaml:"digest"`
 	Alerts  Severity `yaml:"alerts"`
 	Names   bool     `yaml:"names"`
+}
+
+// JSONL configures the JSON lines file output.
+type JSONL struct {
+	// Dir is the folder the sync service writes its event files to.
+	Dir string `yaml:"dir"`
 }
 
 // Outputs configures event sinks.
@@ -253,7 +264,16 @@ type Outputs struct {
 	EventLog     bool     `yaml:"eventlog"`
 	Syslog       []Syslog `yaml:"syslog"`
 	Email        *Email   `yaml:"email"`
+	JSONL        *JSONL   `yaml:"jsonl,omitempty"`
 	AccountNames string   `yaml:"account_names"`
+}
+
+// SMTPUsername is the SMTP login: Username, or From when it is empty.
+func (e Email) SMTPUsername() string {
+	if e.Username != "" {
+		return e.Username
+	}
+	return e.From
 }
 
 // Load reads path, rejects unknown keys, applies defaults and validates.

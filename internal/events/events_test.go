@@ -165,3 +165,24 @@ func TestJSON(t *testing.T) {
 		t.Errorf("%v %v", m, err)
 	}
 }
+
+func TestSyncNumericFieldsSurviveNameHiding(t *testing.T) {
+	e, err := New(EvSyncSummary, map[string]string{"non_user_members": "3", "rule": "0", "added": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ApplyNames(e, "none", nil)
+	if got.Fields["non_user_members"] != "3" || got.Fields["rule"] != "0" {
+		t.Fatalf("fields = %v", got.Fields)
+	}
+}
+
+func TestAlertRelayEventName(t *testing.T) {
+	e, err := New(EvAlertsDropped, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Name != "Audit alert relay behind; remaining alerts follow" {
+		t.Fatalf("name = %q", e.Name)
+	}
+}

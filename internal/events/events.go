@@ -61,7 +61,7 @@ var table = map[int]def{
 	EvRunMissedWindow: {"Run missed its window", 6},
 	EvPrivLookupFail:  {"Privileged lookup failed, enforcement suppressed", 7},
 	EvPipeUnavailable: {"Status pipe unavailable", 6},
-	EvAlertsDropped:   {"Audit alerts suppressed; see reports", 7},
+	EvAlertsDropped:   {"Audit alert relay behind; remaining alerts follow", 7},
 	EvSyncSummary:     {"Sync summary", 1},
 	EvSyncAborted:     {"Sync aborted by safety limit", 7},
 	EvHeartbeat:       {"Heartbeat", 0},
@@ -164,6 +164,8 @@ var safeFields = map[string]bool{
 	"limit": true, "new_flags": true, "added": true, "removed": true, "gaps": true, "dry_run": true,
 	"partial": true, "duration": true, "from": true, "to": true, "versions": true, "next_runs": true,
 	"action": true, "domain": true, "outcome": true, "errors": true,
+	// Numeric sync fields: counts and the rule index.
+	"non_user_members": true, "rule": true,
 	// detail carries short machine codes only (e.g. no_space, outside_window).
 	"detail": true,
 }
