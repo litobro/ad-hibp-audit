@@ -131,6 +131,8 @@ type runner struct {
 	partial   bool // some account was not checked
 	ldapErr   bool
 	replErr   bool
+	pwChecked int // accounts replicated without error
+	noPw      int // of those, accounts with no unicodePwd
 	dropped   int // events that failed to build
 	sum       Summary
 	buf       [16]byte // the one NT hash buffer, zeroed after each account
@@ -181,6 +183,7 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 		return r.finish(err)
 	}
 	r.scan()
+	r.checkSecrets()
 	r.decide()
 	if err := r.apply(); err != nil {
 		return r.finish(err)
@@ -493,7 +496,9 @@ func (r *runner) check(a *account) bool {
 		a.errCode = "replication_failed"
 		return true
 	}
+	r.pwChecked++
 	if !hasPwd {
+		r.noPw++
 		a.noPassword = true
 	} else {
 		a.breached = r.d.Store.Contains(&r.buf)
@@ -504,6 +509,34 @@ func (r *runner) check(a *account) bool {
 	}
 	return true
 }
+
+// secretsMissing reports whether too many replicated accounts came back
+// without a unicodePwd: more than 1% of them or more than 10, whichever is
+// smaller (so also all of them). That points at a missing right
+// (Replicating Directory Changes All) or a broken decryption rather than at
+// real accounts with no password.
+func secretsMissing(noPw, checked int) bool {
+	if noPw == 0 {
+		return false
+	}
+	return noPw*100 > checked || noPw > 10
+}
+
+// checkSecrets makes the run partial (no clears, not clean) and raises an
+// alert-severity 1300 when secretsMissing.
+func (r *runner) checkSecrets() {
+	if !secretsMissing(r.noPw, r.pwChecked) {
+		return
+	}
+	r.partial = true
+	r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
+		"detail": "secrets_missing", "run_id": r.runID,
+		"counts": fmt.Sprintf("no_password=%d replicated=%d", r.noPw, r.pwChecked),
+	})
+}
+
+// alertSeverity raises an event to the email alert threshold (7).
+const alertSeverity = 7
 
 // decide runs the decision table once the scan is over, so RunComplete
 // reflects the whole run.
@@ -519,6 +552,7 @@ func (r *runner) decide() {
 			a.dec = Decide(Input{
 				User: a.user, Privileged: a.privileged, Breached: a.breached, Excepted: a.excepted,
 				InRotateGroup: a.inGroup, RunComplete: complete, Flag: a.flag, Known: a.known,
+				NoPassword: a.noPassword,
 			})
 		}
 	}

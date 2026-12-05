@@ -52,6 +52,9 @@ type Input struct {
 	// Known is true when the user was read successfully. When false, Decide
 	// returns None: an unread (zero-value) user must never Close or Clear.
 	Known bool
+	// NoPassword is true when replication returned no unicodePwd. Such an
+	// account is never cleared or closed as clean (fail closed).
+	NoPassword bool
 }
 
 // Decision is the engine's verdict. Severity 0 means the event's default.
@@ -86,8 +89,9 @@ func passwordChanged(u ad.User, f *state.Flag) bool {
 	return u.PwdLastSet > FileTime(f.FlaggedAt)+int64(changeTolerance/(100*time.Nanosecond))
 }
 
-// Decide applies the section 6.4 table. Precedence: close, flagged-state
-// rules, adoption, report-only, then new flag.
+// Decide applies the section 6.4 table. Precedence: close, exception clear,
+// no password (nothing changes), flagged-state rules, adoption, report-only,
+// then new flag.
 //
 // Report-only rows apply only to accounts with no ledger row and not already
 // in the rotate group; a flagged or adopted account follows its flag rules.
@@ -119,12 +123,19 @@ func Decide(in Input) Decision {
 		return Decision{Action: Clear, Event: evCleared, Reason: "excepted"}
 	}
 
-	// 3. Flagged-state rules.
+	// 3. No unicodePwd (replication returned no hash): nothing is known
+	// about the password, so a flagged or adopted account is never cleared
+	// as clean. It stays as it is and is still reported (fail closed).
+	if in.NoPassword {
+		return Decision{Action: None}
+	}
+
+	// 4. Flagged-state rules.
 	if flag != nil {
 		return decideFlagged(in, flag, priv)
 	}
 
-	// 4. In the group with no ledger row.
+	// 5. In the group with no ledger row.
 	if in.InRotateGroup {
 		if in.Breached {
 			sev := 0
@@ -150,7 +161,7 @@ func Decide(in Input) Decision {
 		return Decision{Action: None}
 	}
 
-	// 5. Report-only rows.
+	// 6. Report-only rows.
 	sev := 0
 	if priv {
 		sev = privilegedSeverity
@@ -164,7 +175,7 @@ func Decide(in Input) Decision {
 		return Decision{Action: ReportOnly, Event: evSPN, Reason: "has SPN", Severity: sev}
 	}
 
-	// 6. New flag.
+	// 7. New flag.
 	if priv {
 		return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged", Severity: privilegedSeverity}
 	}

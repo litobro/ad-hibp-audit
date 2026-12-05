@@ -1280,3 +1280,92 @@ func TestRunPrivilegedFailureSuppressesEnforcement(t *testing.T) {
 		t.Fatal("backlog not marked done")
 	}
 }
+
+// --- accounts with no unicodePwd fail closed (C2) ---
+
+func (e *env) noPassword(u ad.User) { delete(e.repl.hashes, u.GUID) }
+
+func TestRunAllNoPasswordNeverClears(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	var flagged []ad.User
+	for i := 0; i < 3; i++ {
+		u := e.addUser(false, time.Hour, nil) // changed since the flag below
+		e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+		flagged = append(flagged, u)
+		e.noPassword(u)
+	}
+	adopted := e.addUser(false, time.Hour, nil)
+	e.dir.AddMember(rotateDN, adopted.GUID) // in the group with no ledger row
+	e.noPassword(adopted)
+	plain := e.addUser(false, time.Hour, nil)
+	e.noPassword(plain)
+
+	s := e.mustRun(Nightly)
+	if s.Cleared != 0 || s.Clean || !s.Partial {
+		t.Fatalf("summary = %+v", s)
+	}
+	for _, u := range flagged {
+		if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+			t.Fatalf("%s cleared: %+v", u.SAM, f)
+		}
+	}
+	if !e.members()[adopted.GUID] || callIndex(e.dir.Calls, "remove:") >= 0 {
+		t.Fatalf("group removal on a no-password run: %v", e.dir.Calls)
+	}
+	ev := e.bus.byID(events.EvStoreInvalid)
+	if len(ev) != 1 || ev[0].Fields["detail"] != "secrets_missing" || ev[0].Severity < 7 {
+		t.Fatalf("1300 = %+v", ev)
+	}
+	if _, n, _ := e.ledger.Mode(); n != 0 {
+		t.Fatalf("clean-run counter %d after a secrets_missing run", n)
+	}
+}
+
+func TestRunFlaggedNoPasswordStaysFlagged(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	// 120 accounts with passwords: one without stays under the 1% limit,
+	// so the run is complete and only the per-account rule protects it.
+	for i := 0; i < 120; i++ {
+		e.addUser(false, 90*24*time.Hour, nil)
+	}
+	u := e.addUser(false, time.Hour, nil)
+	e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.noPassword(u)
+
+	s := e.mustRun(Nightly)
+	if s.Partial || !s.Clean || s.Cleared != 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+		t.Fatalf("no-password account cleared: %+v", f)
+	}
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 0 {
+		t.Fatalf("secrets_missing under the limit: %+v", ev)
+	}
+}
+
+func TestRunNoPasswordLimit(t *testing.T) {
+	cases := []struct {
+		name         string
+		withPw, noPw int
+		wantMissing  bool
+	}{
+		{"1 of 121 is under 1%", 120, 1, false},
+		{"2 of 150 is over 1%", 148, 2, true},
+		{"11 of 2000 is over 10", 1989, 11, true},
+		{"10 of 2000 is under both", 1990, 10, false},
+		{"1 of 1 (all)", 0, 1, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := secretsMissing(c.noPw, c.withPw+c.noPw); got != c.wantMissing {
+				t.Fatalf("secretsMissing(%d, %d) = %v", c.noPw, c.withPw+c.noPw, got)
+			}
+		})
+	}
+	if secretsMissing(0, 0) {
+		t.Fatal("an empty run reported missing secrets")
+	}
+}

@@ -58,6 +58,11 @@ func TestDecideTable(t *testing.T) {
 		{"closed flag treated as none", Input{User: user(nil), Breached: true, Flag: flag("closed")}, Flag, 1100, 0, ""},
 		{"excepted flagged clean partial", Input{User: unchanged, Excepted: true, InRotateGroup: true, Flag: flag("flagged")}, Clear, 1101, 0, "excepted"},
 		{"excepted flagged breached", Input{User: unchanged, Excepted: true, Breached: true, InRotateGroup: true, Flag: flag("flagged")}, Clear, 1101, 0, "excepted"},
+		// No unicodePwd: never cleared as clean (fail closed), still reported.
+		{"flagged changed no password", Input{User: changed, NoPassword: true, InRotateGroup: true, RunComplete: true, Flag: flag("flagged")}, None, 0, 0, ""},
+		{"enforce_failed no password", Input{User: unchanged, NoPassword: true, RunComplete: true, Flag: flag("enforce_failed")}, None, 0, 0, ""},
+		{"in group no ledger row no password", Input{User: user(nil), NoPassword: true, InRotateGroup: true, RunComplete: true}, None, 0, 0, ""},
+		{"unflagged no password", Input{User: user(nil), NoPassword: true, RunComplete: true}, None, 0, 0, ""},
 		{"excepted enforce_failed", Input{User: unchanged, Excepted: true, Breached: true, Flag: flag("enforce_failed")}, Clear, 1101, 0, "excepted"},
 		{"excepted adopted", Input{User: user(nil), Excepted: true, Breached: true, InRotateGroup: true}, Clear, 1101, 0, "excepted"},
 		{"adopted spn", Input{User: user(func(u *ad.User) { u.HasSPN = true }), Breached: true, InRotateGroup: true}, ReportOnly, 1104, 0, ""},
