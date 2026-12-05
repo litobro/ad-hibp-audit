@@ -1,0 +1,131 @@
+package events
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func mk(t *testing.T, id int, f map[string]string) Event {
+	t.Helper()
+	e, err := New(id, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Time = time.Date(2026, 12, 4, 1, 2, 3, 4000000, time.UTC)
+	return e
+}
+
+func TestCEFEscaping(t *testing.T) {
+	e := mk(t, EvAdminAction, map[string]string{"user": `a\b`, "action": "x=y", "outcome": "l1\nl2"})
+	got := CEF(e, "1|2")
+	if !strings.HasPrefix(got, `CEF:0|ad-hibp-audit|adhibp|1\|2|1900|Admin action|3|`) {
+		t.Errorf("header: %s", got)
+	}
+	for _, w := range []string{`duser=a\\b`, `act=x\=y`, `outcome=l1\nl2`} {
+		if !strings.Contains(got, w) {
+			t.Errorf("missing %q in %s", w, got)
+		}
+	}
+	if strings.Contains(got, "\n") {
+		t.Error("raw newline")
+	}
+}
+
+func TestCEF1100(t *testing.T) {
+	e := mk(t, EvFlagged, map[string]string{"user": "alice", "domain": "CORP", "objectGUID": "g", "pwdLastSet_original": "133", "run_id": "r1", "extra": "z"})
+	want := `CEF:0|ad-hibp-audit|adhibp|2.0|1100|Account flagged|5|rt=1796346123004 duser=alice dntdom=CORP cs1=g cs1Label=objectGUID cs2=r1 cs2Label=runId cs3=133 cs3Label=pwdLastSetOriginal msg=extra\=z`
+	if got := CEF(e, "2.0"); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestFrame5424OctetCount(t *testing.T) {
+	e := mk(t, EvPrivilegedFlag, nil) // sev 9 -> crit(2); auth(4) -> PRI 34
+	got := string(Frame5424(e, "dc 1", "adhibp", []byte("hi")))
+	msg := `<34>1 2026-12-04T01:02:03.004Z dc1 adhibp - 1102 - hi`
+	if want := "53 " + msg; len(msg) != 53 || got != want {
+		t.Errorf("got %q want %q (len %d)", got, want, len(msg))
+	}
+	if !bytes.Equal(Message5424(e, "dc1", "adhibp", []byte("hi")), []byte(msg)) {
+		t.Error("unframed differs")
+	}
+}
+
+func TestSyslogSeverity(t *testing.T) {
+	for in, want := range map[int]int{9: 2, 8: 2, 7: 3, 6: 4, 5: 4, 4: 6, 1: 6, 0: 7} {
+		if SyslogSeverity(in) != want {
+			t.Errorf("%d", in)
+		}
+	}
+}
+
+func TestSeverityTable(t *testing.T) {
+	want := map[int]int{1000: 1, 1001: 1, 1100: 5, 1101: 1, 1102: 9, 1103: 5, 1104: 5, 1105: 5, 1106: 6, 1107: 7,
+		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5}
+	if len(want) != len(table) {
+		t.Errorf("table has %d ids, want %d", len(table), len(want))
+	}
+	for id, sev := range want {
+		e, err := New(id, nil)
+		if err != nil || e.Severity != sev || e.Name == "" {
+			t.Errorf("%d: %+v %v", id, e, err)
+		}
+	}
+	if _, err := New(9999, nil); err == nil {
+		t.Error("unknown id accepted")
+	}
+}
+
+func TestNamesHashedStable(t *testing.T) {
+	e := mk(t, EvCleared, map[string]string{"user": "Alice"})
+	k := []byte("k")
+	a, b := ApplyNames(e, "hashed", k), ApplyNames(mk(t, EvCleared, map[string]string{"user": "ALICE"}), "hashed", k)
+	if a.Account != b.Account || len(a.Account) != 16 || a.Account == "alice" {
+		t.Errorf("%q %q", a.Account, b.Account)
+	}
+	if ApplyNames(e, "hashed", []byte("other")).Account == a.Account {
+		t.Error("key ignored")
+	}
+	if ApplyNames(e, "plain", k).Account != "Alice" || ApplyNames(e, "none", k).Account != "" {
+		t.Error("plain/none")
+	}
+	if ApplyNames(e, "hashed", nil).Account != "" || ApplyNames(e, "bogus", k).Account != "" {
+		t.Error("fail-closed")
+	}
+	if e.Account != "Alice" {
+		t.Error("input mutated")
+	}
+	e.Fields["user"] = "Alice"
+	if got := ApplyNames(e, "hashed", k).Fields["user"]; got != a.Account {
+		t.Errorf("user field %q", got)
+	}
+	if _, ok := ApplyNames(e, "none", k).Fields["user"]; ok {
+		t.Error("user field kept")
+	}
+}
+
+func TestNewRejectsHashMaterial(t *testing.T) {
+	h := "8846F7EAEE8FB117AD06BDD830B7586C"
+	for _, f := range []map[string]string{{"detail": h}, {"detail": "x " + strings.ToLower(h) + " y"}, {"user": h}, {h: "v"}} {
+		if _, err := New(EvFlagged, f); err == nil {
+			t.Errorf("accepted %v", f)
+		}
+	}
+	if _, err := New(EvFlagged, map[string]string{"objectGUID": h}); err != nil {
+		t.Errorf("allow-listed GUID rejected: %v", err)
+	}
+	if _, err := New(EvFlagged, map[string]string{"detail": "8846F7EA-EE8F-B117-AD06-BDD830B7586C"}); err != nil {
+		t.Errorf("dashed GUID rejected: %v", err)
+	}
+}
+
+func TestJSON(t *testing.T) {
+	e := mk(t, EvRepeatOffence, map[string]string{"user": "a", "offences": "2"})
+	var m map[string]any
+	if err := json.Unmarshal(JSON(e), &m); err != nil || m["id"] != float64(1106) || m["account"] != "a" || m["time"] != "2026-12-04T01:02:03.004Z" {
+		t.Errorf("%v %v", m, err)
+	}
+}
