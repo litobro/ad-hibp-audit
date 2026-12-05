@@ -103,6 +103,10 @@ Also remove the "Log on as a service" grant for the gMSA.
 
 ## Before checks 2 to 6
 
+**Run order: 1, 3, 2, 5, 4, 6, then the cutover.** Check 3 installs the test
+setup that checks 2 and 5 use; the teardown at the end of check 5 removes it;
+check 4 then reviews the v1 import against a clean host.
+
 Checks 2 to 6 replicate password hashes and change directory objects, so they
 need more care than check 1. For every one of them:
 
@@ -110,10 +114,12 @@ need more care than check 1. For every one of them:
   hashes is what a DCSync attack looks like, and the audit identity will raise
   the same alerts. Give them the host name, the audit gMSA name, the time window
   and the check number.
-- Use dedicated test accounts only, locked down and disabled again afterwards.
-  Checks 2 and 5 need enabled test users (the audit skips disabled accounts);
-  see each check for the lock-down.
-- Run with enforcement `report-only` unless the check says otherwise.
+- In checks 2 to 5, use dedicated test accounts only, locked down and disabled
+  again afterwards. Checks 2 and 5 need enabled test users (the audit skips
+  disabled accounts); see each check for the lock-down.
+- In checks 2 to 5, run with enforcement `report-only` unless the check says
+  otherwise. Check 6 and the cutover run against the real scope (the adopted
+  v1 objects and real users); they stay report-only until cutover step 4.
 - Use test names that cannot be mistaken for production: `gmsa-hibp-tst*` for
   gMSAs, `PSO-Test-*` for groups and PSOs, and a test OU such as
   `OU=HIBP-Test,DC=corp,DC=contoso,DC=com`.
@@ -284,12 +290,17 @@ a local administrator:
 
 Proves that the v2 config can adopt the v1 objects, and that `plan` shows only
 the differences you expect. This check changes nothing in AD or on the host.
-Applying the imported config is a production change; it is done at cutover,
-after check 6.
+Applying the imported config is a production change; it is done at cutover.
+
+Run this after check 5's teardown, so that `plan` compares against a clean
+host. If the test services and `admin\apply.db` are still there, the plan
+shows them and is not the plan you will apply.
 
 Requirements:
 
-- Check 3 passed.
+- Checks 2, 3 and 5 passed and the test installation is torn down (check 5,
+  step 8). `adhibp plan` finds no services, no `admin\apply.db` and no
+  registered objects.
 - The v1 scheduled tasks exported to XML, one file per task, from the v1 host:
 
   ```powershell
@@ -304,9 +315,11 @@ Requirements:
 2. Read the output. It lists the objects that `apply` will adopt, notes,
    warnings and the v1 tasks to disable once v2 runs. `import-v1` adopts
    nothing by itself and registers nothing; it only writes the config.
-3. `adhibp plan --config v2-import.yaml`. Review the differences. The only
-   ones should be those you expect, for example the rotate PSO's maximum age
-   changing to `grace_days`. Anything else needs an explanation before you go
+3. `adhibp plan --config v2-import.yaml`. Review the differences. On a clean
+   host the plan lists the new items (the two services, the gMSA and
+   service-account rights, the state folders and registry) and the adoption of
+   the existing v1 groups, PSOs and gMSAs. The only change to an adopted
+   object should be the rotate PSO's maximum age changing to `grace_days`. Anything else needs an explanation before you go
    on. Do **not** run `apply`.
 
 ### Pass and fail
@@ -361,9 +374,10 @@ Requirements:
 6. Run `adhibp run audit --outside-window -m "check 5"` again. The account is
    cleared, event 1101 is logged and the user leaves the rotate group.
 7. `adhibp enforce off -m "check 5 done"`.
-8. Teardown for checks 2 to 5: `adhibp uninstall --plan`, remove what it
-   lists by hand (in the order shown), delete the config and state folder,
-   the test users and the test OU, and any dummy SMTP secret.
+8. Teardown for checks 2 to 5. Confirm the test user left the rotate group,
+   then disable or delete it. Run `adhibp uninstall --plan`, remove what it
+   lists by hand (in the order shown), and delete the config and state folder,
+   the other test users, the test OU and any dummy SMTP secret.
 
 ### Pass and fail
 
@@ -373,10 +387,6 @@ Requirements:
   Stop and report back; this means the grace mechanism is not working on your
   domain.
 
-### Cleanup
-
-Disable or delete the test user, and confirm it is out of the rotate group.
-
 ## Check 6: a full audit beside v1
 
 Proves that the v2 audit flags exactly the same accounts as v1's
@@ -384,7 +394,7 @@ DSInternals run on the same data.
 
 Requirements:
 
-- Checks 2 to 5 passed, the test installation is torn down, and the imported
+- Checks 2 to 5 passed (check 4 after the teardown), and the imported
   config has been applied (Cutover step 1, which needs your change approval)
   against the real scope with enforcement **`report-only`**. The audit scope
   is the adopted v1 group, which v1 keeps populated. Check 6 is the first
@@ -429,9 +439,11 @@ Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
    `adhibp plan --config v2-import.yaml` again. It installs the services and
    grants the rights in README section "Rights and objects `apply` creates",
    and it changes the adopted v1 rotate PSO's maximum age to `grace_days`.
-   Disabling the v1 tasks in step 3 happens in the same change window: until
-   then both tools act on the same objects. Take the usual change approval
-   first.
+   Applying changes the adopted rotate PSO's maximum age while v1 is still
+   running, so for the 7 side-by-side nights it also affects v1's rotate-group
+   users. While v2 is in report-only mode, neither tool touches the other's
+   groups. The v1 tasks are disabled in step 3, in the same change. Take the
+   usual change approval first.
 2. Run v1 and v2 side by side for **7 nights**. v2 stays in `report-only`.
    Each night, compare the flagged sets as in check 6 and read the events and
    the daily digest.
