@@ -39,7 +39,7 @@ if ($download -eq "y") {
     # Start-Job -Name "DownloadHashes" -ScriptBlock { "haveibeenpwned-downloader.exe -n -o" }
     # Get-Job -Name "DownloadHashes" | Wait-Job
 
-    $proc = Start-Process "C:\scripts\haveibeenpwned-downloader.exe" -ArgumentList "-n -o" -Wait -PassThru -RedirectStandardOutput "hibp-downloader.log" -RedirectStandardError "hibp-downloader-err.log"
+    $proc = Start-Process "C:\scripts\haveibeenpwned-downloader.exe" -ArgumentList "pwnedpasswords_ntlm_new -n -o" -Wait -PassThru -RedirectStandardOutput "hibp-downloader.log" -RedirectStandardError "hibp-downloader-err.log"
     # Wait for the process to finish
     $proc.WaitForExit()
 
@@ -51,6 +51,15 @@ if ($download -eq "y") {
     }
 
     Write-Output "$(Get-Date) - Finished downloading HIBP hashes" >> "Audit-Passwords.log"
+
+    # The downloader writes pwnedpasswords.txt unless given a name, so download to a
+    # temporary file and swap it in only when it looks like a complete NTLM hash set
+    if ((Test-Path .\pwnedpasswords_ntlm_new.txt) -and (Get-Item .\pwnedpasswords_ntlm_new.txt).Length -gt 1GB) {
+        Move-Item .\pwnedpasswords_ntlm_new.txt .\pwnedpasswords_ntlm.txt -Force
+        Write-Output "$(Get-Date) - Swapped in new pwnedpasswords_ntlm.txt" >> "Audit-Passwords.log"
+    } else {
+        Write-Output "$(Get-Date) - New hash file missing or too small; keeping previous file" >> "Audit-Passwords.log"
+    }
 }
 Write-Output "$(Get-Date) - Checking passwords for weak hashes" >> "Audit-Passwords.log"
 
