@@ -162,8 +162,8 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | Command | What it does |
 |---|---|
 | `init` | Writes the config and checks prerequisites. Flags: `--domain`, `--timezone`, `--include-ou` and `--exclude-ou` (repeatable), `--host`, `--baseline-group`, `--rotate-group`, `--sync-gmsa`, `--audit-gmsa`, `--grace-days`, `--window`, `--audit-time`, `--smtp`, `--mail-from`, `--mail-to`, `--syslog`, `--preset` (only `nist`), `--server`, `--no-checks`, `--force`, `--wizard`. |
-| `plan [-out file]` | Shows what `apply` would change. `--force-adopt` plans to adopt managed paths whose owner is not SYSTEM or Administrators. |
-| `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` as for `plan`. |
+| `plan [-out file]` | Shows what `apply` would change. `--force-adopt` plans to adopt managed paths whose owner is not SYSTEM or Administrators. `--reset-ledger`: see "Ledger files and `--reset-ledger`" below. It also warns how many passwords would expire at once (see "Mass-expiry warnings" below). |
+| `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` and `--reset-ledger` as for `plan`; a plan made with either must be applied with the same flag. |
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
 | `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since. |
 | `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. In every mode the audit still releases flagged users who now have a clean password (removes them from the rotate group and closes the flag) on complete runs. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
@@ -179,6 +179,36 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `service sync\|audit` | The service entry points. `apply` configures the services to run these; you do not run them by hand. |
 
 Notes on specific commands:
+
+- **Ledger files and `--reset-ledger`.** `audit.db`, `state.db`,
+  `relay.cursor` and `smtp.secret` are kept when `admin\apply.db` is lost,
+  distrusted or has no record of them, provided each passes the same direct
+  checks `apply.db` gets: owned by SYSTEM or Administrators (`relay.cursor`
+  and `smtp.secret` may also be owned by the sync gMSA, which writes them),
+  no ACL entries of its own (only what its folder passes down), no writer
+  other than the folder's gMSA, and not a reparse point; database side files
+  (`-wal`, `-shm`, `-journal`) must be owned by SYSTEM or Administrators.
+  `plan` then re-adopts them into `apply.db` and the ledger keeps its flags,
+  exceptions and mode. A file that fails the checks makes `plan` and `apply`
+  refuse, naming each file and what it holds. Fix it by hand (stop the
+  services first if a `-wal` or `-shm` they left is the problem) or run `plan
+  --reset-ledger` and `apply --reset-ledger -m "<reason>"`, which move those
+  files aside (renamed `*.preexisting-<time>`, not deleted), create new ones,
+  and emit 1900 with action `reset_ledger`. A plan that moves `audit.db` aside
+  starts with a `!!!` banner: this discards flags, exceptions, offences and
+  the enforcement mode, and the new `audit.db` takes the config's mode.
+- **Mass-expiry warnings.** AD expires a password at once when a policy with
+  a shorter maximum age starts to apply to it. With `baseline.max_age` greater
+  than 0, `plan` counts the in-scope users the shadow rules would add to the
+  baseline group whose `pwdLastSet` is older than that ("N passwords will
+  expire at once when the sync first writes the baseline group"); the sync
+  adds them all in its first run after `enforce auto` or `enforce on`. When
+  the rotate PSO (or the baseline PSO) is new or its maximum age is being
+  lowered, as when an adopted v1 rotate PSO drops to `grace_days`, it counts
+  the group's current members whose password is older than the new maximum
+  age. Users who already must change (`pwdLastSet` 0) and passwords that never
+  expire are not counted. These are warnings only; nothing is capped or
+  refused, and `apply` does not compare them with the plan file.
 
 - `run sync` and `run hashes` go through the sync service over its pipe; the
   CLI starts the service if it is not running. `run audit` starts the audit
@@ -358,7 +388,7 @@ length, at most once a day per condition.
 | 1910 | Enforcement mode changed (from, to, caller) | 5 |
 
 **1900 fields.** `caller` (the identity that ran the command), `action` (a
-fixed code such as `apply`, `enforce_on`, `run_audit`), `reason` (your `-m`
+fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`), `reason` (your `-m`
 text), and where relevant `user` (the target account), `outcome` (`partial` or
 `failed`) and `detail` (a short code, such as `outside_window`). The `user`
 field follows `outputs.account_names`, so it is hashed or dropped when those
@@ -380,7 +410,7 @@ Under `C:\ProgramData\adhibp\`:
 | `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |
-| `admin\apply.db` | What `apply` created, for `uninstall --plan`. Administrators and SYSTEM only. |
+| `admin\apply.db` | What `apply` created or adopted, for `plan` and `uninstall --plan`. Administrators and SYSTEM only. If it is lost, `plan` re-adopts the ledger files that pass the trust checks (see `--reset-ledger`). |
 | `hashes\<version>\` | `ntlm.bin`, `index.bin`, `manifest.json`; `hashes\current` points at the live one and the previous version is kept. |
 | `reports\` | One JSON lines file per audit run. Account names only. |
 | `events\audit\` | The audit's events as JSON lines; the sync relays alerts from it by email. |

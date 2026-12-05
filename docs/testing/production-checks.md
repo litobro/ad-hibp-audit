@@ -480,12 +480,24 @@ Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
    and it changes the adopted v1 rotate PSO's maximum age to `grace_days`.
    Applying changes the adopted rotate PSO's maximum age while v1 is still
    running, so for the 7 side-by-side nights it also affects v1's rotate-group
-   users. While v2 is in report-only mode, neither tool touches the other's
-   groups. The v1 tasks are disabled in step 3, in the same change. Take the
+   users. **Lowering that maximum age expires at once every current member
+   whose `pwdLastSet` is older than `grace_days`**: they must change their
+   password at next logon from the moment apply runs. `plan` counts them ("N
+   passwords of current members of <rotate group> will expire at once ...");
+   read that number before you apply, and warn the help desk or clear stale
+   v1 members first. If `baseline.max_age` is greater than 0, `plan` also
+   counts the passwords that will expire when the sync first writes the
+   baseline group in step 4. While v2 is in report-only mode, neither tool
+   touches the other's groups. The v1 tasks are disabled in step 3, in the same change. Take the
    usual change approval first. Then run `adhibp run hashes -m "cutover"`:
    the check 5 teardown removed the hash store, and the first night's audit
    needs a current one. The new `audit.db` is seeded with the config's
-   `enforcement.mode`, so keep it `report-only` in the imported config.
+   `enforcement.mode`, so keep it `report-only` in the imported config. The
+   plan must show `create path ...\state\audit\audit.db`: `plan` keeps an
+   existing `audit.db` that passes its trust checks even with no
+   `admin\apply.db`, so an `adopt` line for it means a test ledger from
+   checks 2 to 5 is still there. Delete the state folder (check 5, step 8)
+   and plan again.
 2. Run v1 and v2 side by side for **7 nights**. v2 stays in `report-only`.
    Each night, compare the flagged sets as in check 6 and read the events and
    the daily digest.
