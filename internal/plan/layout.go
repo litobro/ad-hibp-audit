@@ -73,3 +73,7 @@ var sideFiles = []string{"-wal", "-shm", "-journal"}
 // interactive and service logons, plus start and query-status for the sync
 // gMSA. No SACL is written.
 const auditServiceSDDL = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;{sync})"
+
+// ApplyDBPath is where the CLI opens apply.db for root: the path NewApplyRegistry
+// requires.
+func ApplyDBPath(root string) string { return applyDBPath(root) }

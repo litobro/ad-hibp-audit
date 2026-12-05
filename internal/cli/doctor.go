@@ -24,8 +24,12 @@ func Doctor(args []string, out, errOut io.Writer) int {
 }
 
 func runDoctor(args []string, out, errOut io.Writer, open openFunc) int {
+	if len(args) > 0 && args[0] == "ldaps" {
+		return runDoctorLDAPS(args[1:], out, errOut, checkLDAPS, ad.PickDC)
+	}
 	if len(args) == 0 || args[0] != "gmsa-self" {
 		fmt.Fprintln(errOut, "usage: adhibp doctor gmsa-self --gmsa <sam> --realm <realm> [--server <dc>] [--out <file>] [--as-service]")
+		fmt.Fprintln(errOut, "       adhibp doctor ldaps --realm <realm> [--server <dc>]")
 		return 2
 	}
 	fs := flag.NewFlagSet("doctor gmsa-self", flag.ContinueOnError)
@@ -109,4 +113,37 @@ func gmsaSelf(ctx context.Context, open openFunc, server, sam, realm string) (st
 	n := len(keys.AES256)
 	keys.Zero()
 	return fmt.Sprintf("self-read: ok, AES256 %d bytes", n), 0
+}
+
+// runDoctorLDAPS checks that a DC answers on LDAPS (636) with a certificate
+// this host trusts. AD only returns managed passwords over an encrypted channel.
+func runDoctorLDAPS(args []string, out, errOut io.Writer, check func(context.Context, string) error,
+	pick func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)) int {
+	fs := flag.NewFlagSet("doctor ldaps", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	realm := fs.String("realm", "", "DNS name of the domain, e.g. corp.contoso.com (needed unless --server is given)")
+	server := fs.String("server", "", "domain controller host name; default: the PDC emulator")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if *server == "" {
+		if *realm == "" {
+			fmt.Fprintln(errOut, "doctor ldaps: --realm or --server is required")
+			return 2
+		}
+		s, err := pick(ctx, *realm, "pdc", nil)
+		if err != nil {
+			fmt.Fprintf(out, "ldaps: FAILED: pick DC: %v\n", err)
+			return 1
+		}
+		*server = s
+	}
+	if err := check(ctx, *server); err != nil {
+		fmt.Fprintf(out, "ldaps: FAILED: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(out, "ldaps: ok, %s:636 reachable and its certificate is trusted\n", *server)
+	return 0
 }

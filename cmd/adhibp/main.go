@@ -16,9 +16,23 @@ import (
 type subcommand func(args []string, out, errOut io.Writer) int
 
 var commands = map[string]subcommand{
-	"doctor":  cli.Doctor,
-	"service": service.Main,
-	"version": cmdVersion,
+	"apply":     cli.Apply,
+	"doctor":    cli.Doctor,
+	"enforce":   cli.Enforce,
+	"exception": cli.Exception,
+	"hashes":    cli.Hashes,
+	"import-v1": cli.ImportV1,
+	"init":      cli.Init,
+	"plan":      cli.Plan,
+	"run":       cli.Run,
+	"secrets":   cli.Secrets,
+	"service":   service.Main,
+	"status":    cli.Status,
+	"sync":      cli.Sync,
+	"test":      cli.Test,
+	"unflag":    cli.Unflag,
+	"uninstall": cli.Uninstall,
+	"version":   cmdVersion,
 }
 
 func cmdVersion(_ []string, out, _ io.Writer) int {
