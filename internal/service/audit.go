@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-ldap/ldap/v3"
-
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/audit"
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -19,7 +17,6 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 	"github.com/litobro/ad-hibp-audit/internal/schedule"
 	"github.com/litobro/ad-hibp-audit/internal/state"
-	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
 
 // ErrOutsideWindow means the audit service was started outside audit.window
@@ -58,7 +55,6 @@ type AuditService struct {
 	OpenRepl     func(ctx context.Context, server, realm, principal string, aes256 [32]byte) (drsr.Replicator, error)
 	OpenStore    func(root string) (*hashstore.Store, error)
 	PrevManifest func(root string) (*hashstore.Manifest, error)
-	OpenRegistry func(path string) (syncer.Registry, func() error, error)
 	OpenLedger   func(path string) (*state.AuditDB, error)
 	Run          func(ctx context.Context, d audit.Deps, kind audit.RunKind) (audit.Summary, error)
 }
@@ -72,15 +68,8 @@ func NewAuditService(cfg *config.Config, p Paths, bus Emitter, loc *time.Locatio
 		OpenRepl:     drsr.Open,
 		OpenStore:    hashstore.Open,
 		PrevManifest: hashstore.PreviousManifest,
-		OpenRegistry: func(path string) (syncer.Registry, func() error, error) {
-			db, err := state.OpenStateReadOnly(path)
-			if err != nil {
-				return nil, nil, err
-			}
-			return db, db.Close, nil
-		},
-		OpenLedger: func(path string) (*state.AuditDB, error) { return state.OpenAudit(path, false) },
-		Run:        audit.Run,
+		OpenLedger:   func(path string) (*state.AuditDB, error) { return state.OpenAudit(path, false) },
+		Run:          audit.Run,
 	}
 }
 
@@ -113,12 +102,6 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	kind, _ := decideKind(w, schedule.Daily(a.Cfg.Schedule.Audit, a.Loc), now, last)
 	a.logf("audit: %s run", kind)
 
-	reg, closeReg, err := a.OpenRegistry(a.Paths.StateDB())
-	if err != nil {
-		return a.setupFailed("registry", fmt.Errorf("open state.db: %w", err))
-	}
-	defer closeReg()
-
 	dc, err := a.PickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
 	if err != nil {
 		return a.setupFailed("dc", fmt.Errorf("pick DC: %w", err))
@@ -129,11 +112,9 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	}
 	defer dir.Close()
 
-	rotateDN, scopeDNs, err := resolveGroups(ctx, dir, reg, dom)
-	if errors.Is(err, errRegistryMismatch) {
-		// state.db is written by the sync identity: a registry entry that
-		// points a configured name at another object is refused outright.
-		emit(a.Bus, a.logf, events.EvStoreInvalid, map[string]string{"job": "audit", "detail": "registry_mismatch"})
+	rotateDN, scopeDNs, err := resolveGroups(ctx, dir, dom)
+	if errors.Is(err, ad.ErrNotFound) || errors.Is(err, ad.ErrAmbiguous) {
+		emit(a.Bus, a.logf, events.EvStoreInvalid, map[string]string{"job": "audit", "detail": "group_not_found"})
 		return a.setupFailed("groups", err)
 	}
 	if err != nil {
@@ -217,36 +198,20 @@ func (a *AuditService) setupFailed(stage string, err error) error {
 	return err
 }
 
-// errRegistryMismatch means a registry GUID resolved to an object whose name
-// is not the configured one.
-var errRegistryMismatch = errors.New("service: registry entry does not match the configured group name")
-
-// resolveGroups maps the rotate group and the scope groups, registered by
-// apply under their configured names, to their current DNs by objectGUID.
-// The registry lives in state.db, which the sync identity can write, so each
-// resolved DN must name the configured group (its CN, case-insensitive).
-func resolveGroups(ctx context.Context, dir ad.Directory, reg syncer.Registry, dom *config.Domain) (string, []string, error) {
-	objs, err := reg.Registry()
-	if err != nil {
-		return "", nil, fmt.Errorf("read registry: %w", err)
-	}
-	byName := map[string]ad.GUID{}
-	for _, o := range objs {
-		if o.Kind == syncer.KindGroup {
-			byName[strings.ToLower(o.Name)] = o.GUID
-		}
+// resolveGroups finds the rotate group and the scope groups by their
+// configured names, which are sAMAccountNames and so unique in the domain,
+// with the audit's own LDAP search. It does not use the state.db registry:
+// that file is writable by the sync identity, which must not be able to
+// steer the audit's scope (design section 5.2).
+func resolveGroups(ctx context.Context, dir ad.Directory, dom *config.Domain) (string, []string, error) {
+	gf, ok := dir.(ad.GroupFinder)
+	if !ok {
+		return "", nil, errors.New("directory cannot look up groups by name")
 	}
 	resolve := func(name string) (string, error) {
-		g, ok := byName[strings.ToLower(name)]
-		if !ok {
-			return "", fmt.Errorf("group %q is not registered (run apply)", name)
-		}
-		dn, err := dir.ResolveGUID(ctx, g)
+		dn, err := gf.FindGroup(ctx, name)
 		if err != nil {
-			return "", fmt.Errorf("resolve group %q: %w", name, err)
-		}
-		if cn, ok := firstCN(dn); !ok || !strings.EqualFold(cn, name) {
-			return "", fmt.Errorf("%w: %q resolves to %q", errRegistryMismatch, name, dn)
+			return "", fmt.Errorf("find group %q: %w", name, err)
 		}
 		return dn, nil
 	}
@@ -263,17 +228,4 @@ func resolveGroups(ctx context.Context, dir ad.Directory, reg syncer.Registry, d
 		scope = append(scope, dn)
 	}
 	return rotate, scope, nil
-}
-
-// firstCN returns the value of the leading CN RDN of dn.
-func firstCN(dn string) (string, bool) {
-	p, err := ldap.ParseDN(dn)
-	if err != nil || len(p.RDNs) == 0 || len(p.RDNs[0].Attributes) != 1 {
-		return "", false
-	}
-	at := p.RDNs[0].Attributes[0]
-	if !strings.EqualFold(at.Type, "CN") {
-		return "", false
-	}
-	return at.Value, true
 }

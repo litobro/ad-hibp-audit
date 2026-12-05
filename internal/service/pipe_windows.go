@@ -34,11 +34,17 @@ var errPipeTimeout = errors.New("pipe i/o timed out")
 
 var procImpersonateNamedPipeClient = windows.NewLazySystemDLL("advapi32.dll").NewProc("ImpersonateNamedPipeClient")
 
+// statusGroupMask is FILE_GENERIC_READ (0x120089) plus FILE_WRITE_DATA (0x2):
+// enough to send a request and read the answer. It leaves out
+// FILE_APPEND_DATA (0x4), which on a pipe is FILE_CREATE_PIPE_INSTANCE, so
+// the help-desk group cannot create a competing server instance.
+const statusGroupMask = "0x12008b"
+
 // pipeSDDL grants full access to SYSTEM, Administrators and the server's
-// own identity (needed to create further instances), and read/write (enough
-// to send a request) to the help-desk group if one is given. What a caller
-// may do is then decided per request: secret-set needs an elevated
-// Administrators token (checked by impersonation).
+// own identity (needed to create further instances), and statusGroupMask to
+// the help-desk group if one is given. What a caller may do is then decided
+// per request: secret-set needs an elevated Administrators token (checked
+// by impersonation).
 func pipeSDDL(selfSID, statusGroupSID string) (string, error) {
 	sddl := "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + selfSID + ")"
 	if statusGroupSID != "" {
@@ -46,7 +52,7 @@ func pipeSDDL(selfSID, statusGroupSID string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("status group SID %q: %w", statusGroupSID, err)
 		}
-		sddl += "(A;;GRGW;;;" + sid.String() + ")"
+		sddl += "(A;;" + statusGroupMask + ";;;" + sid.String() + ")"
 	}
 	return sddl, nil
 }
@@ -72,32 +78,50 @@ func servePipe(ctx context.Context, statusGroupSID string, h *Handler, logf func
 	sa.Length = uint32(unsafe.Sizeof(*sa))
 	name, _ := windows.UTF16PtrFromString(PipeName)
 
-	var handles []windows.Handle
-	defer func() {
-		for _, ph := range handles {
-			windows.CloseHandle(ph)
-		}
-	}()
-	for i := 0; i < pipeInstances; i++ {
+	create := func(first bool) (windows.Handle, error) {
 		flags := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
-		if i == 0 {
+		if first {
 			flags |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 		}
-		ph, err := windows.CreateNamedPipe(name, flags,
+		return windows.CreateNamedPipe(name, flags,
 			windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
 			pipeInstances, MaxMessage, MaxMessage, 0, sa)
-		if err != nil {
-			return fmt.Errorf("create %s instance %d: %w", PipeName, i, err)
-		}
-		handles = append(handles, ph)
+	}
+	// Instance 0 must be ours: if it fails (for example the name is
+	// squatted) the pipe is not served and the caller emits 1304.
+	first, err := create(true)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", PipeName, err)
 	}
 
 	var wg sync.WaitGroup
-	for _, ph := range handles {
-		wg.Add(1)
+	wg.Add(pipeInstances)
+	go func() {
+		defer wg.Done()
+		defer windows.CloseHandle(first)
+		serveInstance(ctx, first, h, logf)
+	}()
+	for i := 1; i < pipeInstances; i++ {
 		go func() {
 			defer wg.Done()
-			serveInstance(ctx, ph, h, logf)
+			// A further instance that cannot be created is retried with
+			// backoff; the others keep serving meanwhile.
+			backoff := time.Second
+			for {
+				ph, err := create(false)
+				if err == nil {
+					defer windows.CloseHandle(ph)
+					serveInstance(ctx, ph, h, logf)
+					return
+				}
+				logf("status pipe: create instance %d: %v; retrying in %s", i, err, backoff)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff = min(backoff*2, time.Minute)
+			}
 		}()
 	}
 	wg.Wait()

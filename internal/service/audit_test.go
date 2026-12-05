@@ -97,18 +97,8 @@ func newAuditEnv(t *testing.T) *auditEnv {
 	p := Paths{Root: root}
 	mkdirs(t, root)
 	dir := ad.NewFake()
-	rg, bg := dir.AddGroup(rotateDN), dir.AddGroup(baselineDN)
-	st, err := state.OpenState(p.StateDB())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Register(syncer.KindGroup, "PSO-Rotate", rg, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Register(syncer.KindGroup, "PSO-Baseline", bg, false); err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
+	dir.AddGroup(rotateDN)
+	dir.AddGroup(baselineDN)
 
 	e := &auditEnv{dir: dir, bus: &recEmitter{}, now: at(1, 35)}
 	s := NewAuditService(testConfig(), p, e.bus, time.UTC, t.Logf)
@@ -224,10 +214,10 @@ func TestAuditPrivilegedLookupFailureAlertsEveryRun(t *testing.T) {
 	}
 }
 
-func TestAuditRegistryMismatchRefused(t *testing.T) {
+func TestAuditIgnoresRegistryForGroups(t *testing.T) {
 	e := newAuditEnv(t)
-	// The registry (writable by the sync identity) points the scope name
-	// at a different group.
+	// state.db (writable by the sync identity) points the scope name at
+	// another group: the audit must not follow it.
 	other := e.dir.AddGroup("CN=Domain Users,CN=Users," + testDomainDN)
 	st, err := state.OpenState(e.svc.Paths.StateDB())
 	if err != nil {
@@ -237,35 +227,36 @@ func TestAuditRegistryMismatchRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Close()
-	if err := e.svc.RunOnce(context.Background()); !errors.Is(err, errRegistryMismatch) {
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.deps[0]; d.RotateGroupDN != rotateDN || len(d.ScopeGroupDNs) != 1 || d.ScopeGroupDNs[0] != baselineDN {
+		t.Fatalf("groups: %q %q", d.RotateGroupDN, d.ScopeGroupDNs)
+	}
+}
+
+func TestAuditAmbiguousGroupRefused(t *testing.T) {
+	e := newAuditEnv(t)
+	e.dir.AddGroup("CN=PSO-Baseline,OU=Elsewhere," + testDomainDN)
+	if err := e.svc.RunOnce(context.Background()); !errors.Is(err, ad.ErrAmbiguous) {
 		t.Fatalf("err %v", err)
 	}
 	if len(e.kinds) != 0 {
-		t.Fatal("audit ran against a mismatched scope group")
+		t.Fatal("audit ran with an ambiguous scope group")
 	}
-	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 1 || ev[0].Fields["detail"] != "registry_mismatch" {
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 1 || ev[0].Fields["detail"] != "group_not_found" {
 		t.Fatalf("1300: %+v", ev)
 	}
 }
 
-func TestFirstCN(t *testing.T) {
-	for dn, want := range map[string]string{
-		"CN=PSO-Rotate,OU=Groups," + testDomainDN: "PSO-Rotate",
-		`CN=Odd\,Name,OU=Groups,` + testDomainDN:  "Odd,Name",
-		"OU=PSO-Rotate," + testDomainDN:           "",
-		"not a dn":                                "",
-	} {
-		if got, _ := firstCN(dn); got != want {
-			t.Errorf("%q: got %q want %q", dn, got, want)
-		}
-	}
-}
-
-func TestAuditUnregisteredGroupFails(t *testing.T) {
+func TestAuditMissingGroupFails(t *testing.T) {
 	e := newAuditEnv(t)
 	e.svc.Cfg.Domains[0].Audit.Scope = []string{"PSO-Missing"}
-	if err := e.svc.RunOnce(context.Background()); err == nil {
-		t.Fatal("ran with an unregistered scope group")
+	if err := e.svc.RunOnce(context.Background()); !errors.Is(err, ad.ErrNotFound) {
+		t.Fatalf("ran with a missing scope group: %v", err)
+	}
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 1 || ev[0].Fields["detail"] != "group_not_found" {
+		t.Fatalf("1300: %+v", ev)
 	}
 	if len(e.kinds) != 0 {
 		t.Fatal("audit.Run called")

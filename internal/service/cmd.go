@@ -138,7 +138,7 @@ func runSync(ctx context.Context, o options, starter Starter) error {
 			return fmt.Errorf("relay output: %w", err)
 		}
 		defer relay.Close()
-		s.Relay = relay
+		s.Relay = busSink{relay}
 	}
 	pipeDone := make(chan struct{})
 	go func() {

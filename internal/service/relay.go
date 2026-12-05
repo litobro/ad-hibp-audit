@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,13 +20,44 @@ import (
 // under the sync identity. It writes every event to a JSON lines file
 // instead, and the sync service relays the ones at alert severity.
 
-// relaySeverity is the minimum severity relayed as an immediate alert. The
-// email output applies its own outputs.email.alerts threshold as well.
-const relaySeverity = 7
+const (
+	// relaySeverity is the minimum severity relayed as an immediate alert.
+	// The email output applies its own outputs.email.alerts threshold too.
+	relaySeverity = 7
+	// relayMaxAge skips older events, so a lost cursor cannot replay a
+	// backlog of stale alerts.
+	relayMaxAge = 48 * time.Hour
+	// relayMaxSkew rejects events stamped this far in the future.
+	relayMaxSkew = 5 * time.Minute
+	// relayMaxPerPass caps alerts per pass; the rest are summarised in one
+	// 1305 event.
+	relayMaxPerPass = 50
+	// relayMaxSent caps the dedupe set; the oldest keys go first.
+	relayMaxSent = 10000
+	// relayReadChunk bounds one read of a file.
+	relayReadChunk = 64 << 20
+	// relayAcceptBudget: Bus.Emit blocks up to one second when a queue is
+	// full and then drops the event for that sink; an Emit that takes this
+	// long is treated as not accepted.
+	relayAcceptBudget = 900 * time.Millisecond
+)
 
-// relayMaxAge skips events older than this, so a lost cursor does not
-// replay a backlog of stale alerts.
-const relayMaxAge = 48 * time.Hour
+// AlertSink accepts relayed alerts. TryEmit reports whether the event was
+// accepted for delivery.
+type AlertSink interface {
+	TryEmit(events.Event) bool
+}
+
+// busSink adapts an Emitter whose Emit blocks for a bounded time when it
+// cannot queue (outputs.Bus): an Emit that returns within
+// relayAcceptBudget was queued.
+type busSink struct{ Emitter }
+
+func (b busSink) TryEmit(e events.Event) bool {
+	start := time.Now()
+	b.Emit(e)
+	return time.Since(start) < relayAcceptBudget
+}
 
 // relayCursor is the relay's position in each audit event file plus the keys
 // of alerts already sent, persisted between runs.
@@ -34,26 +66,25 @@ type relayCursor struct {
 	Sent    map[string]int64 `json:"sent"` // dedupe key -> event time (unix s)
 }
 
-// auditEventLine is the JSON form written by the JSON lines output.
+// auditEventLine is the JSON form written by the JSON lines output. Only ID,
+// Time, Account and Fields are used; name and severity come from the table.
 type auditEventLine struct {
-	ID       int               `json:"id"`
-	Name     string            `json:"name"`
-	Severity int               `json:"severity"`
-	Time     string            `json:"time"`
-	Account  string            `json:"account"`
-	Fields   map[string]string `json:"fields"`
+	ID      int               `json:"id"`
+	Time    string            `json:"time"`
+	Account string            `json:"account"`
+	Fields  map[string]string `json:"fields"`
 }
 
-// relayKey dedupes one alert: run_id and event ID, plus the account so each
-// flagged account in a run still alerts once.
+// relayKey dedupes one alert: run_id and event ID, plus the account and time
+// so each flagged account in a run alerts once, and events without a run_id
+// (1303) still dedupe.
 func relayKey(e auditEventLine) string {
 	return e.Fields["run_id"] + "|" + strconv.Itoa(e.ID) + "|" + e.Account + "|" + e.Time
 }
 
 func loadCursor(path string) relayCursor {
-	c := relayCursor{Offsets: map[string]int64{}, Sent: map[string]int64{}}
-	b, err := os.ReadFile(path)
-	if err == nil {
+	c := relayCursor{}
+	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &c)
 	}
 	if c.Offsets == nil {
@@ -77,10 +108,46 @@ func saveCursor(path string, c relayCursor) error {
 	return os.Rename(tmp, path)
 }
 
+// prune drops keys older than relayMaxAge, then the oldest until at most
+// relayMaxSent remain.
+func (c *relayCursor) prune(now time.Time) {
+	type kv struct {
+		k string
+		t int64
+	}
+	var all []kv
+	for k, t := range c.Sent {
+		if now.Sub(time.Unix(t, 0)) > relayMaxAge {
+			delete(c.Sent, k)
+			continue
+		}
+		all = append(all, kv{k, t})
+	}
+	if len(all) <= relayMaxSent {
+		return
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t < all[j].t || (all[i].t == all[j].t && all[i].k < all[j].k) })
+	for _, x := range all[:len(all)-relayMaxSent] {
+		delete(c.Sent, x.k)
+	}
+}
+
+// relayPass is one relay run over the audit event files.
+type relayPass struct {
+	ctx        context.Context
+	now        time.Time
+	out        AlertSink
+	c          *relayCursor
+	sent       int
+	suppressed int
+	stalled    bool // the sink refused an event: stop and retry next pass
+}
+
 // relayAuditAlerts reads the complete lines appended to dir/events-*.jsonl
-// since the cursor, sends each event of relaySeverity or more to out once,
-// and advances the cursor.
-func relayAuditAlerts(dir, cursorPath string, now time.Time, out Emitter) (int, error) {
+// since the cursor and sends each event of relaySeverity or more once, at
+// most relayMaxPerPass per pass. It stops early, keeping its place, when
+// ctx is done or the sink refuses an event.
+func relayAuditAlerts(ctx context.Context, dir, cursorPath string, now time.Time, out AlertSink) (int, error) {
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -96,14 +163,15 @@ func relayAuditAlerts(dir, cursorPath string, now time.Time, out Emitter) (int, 
 		}
 	}
 	sort.Strings(names)
+	p := &relayPass{ctx: ctx, now: now, out: out, c: &c}
 	present := map[string]bool{}
-	sent := 0
 	var errs []error
 	for _, name := range names {
 		present[name] = true
-		n, err := relayFile(filepath.Join(dir, name), name, &c, now, out)
-		sent += n
-		if err != nil {
+		if ctx.Err() != nil || p.stalled {
+			continue
+		}
+		if err := p.file(filepath.Join(dir, name), name); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -112,57 +180,111 @@ func relayAuditAlerts(dir, cursorPath string, now time.Time, out Emitter) (int, 
 			delete(c.Offsets, name)
 		}
 	}
-	for k, t := range c.Sent {
-		if now.Sub(time.Unix(t, 0)) > relayMaxAge {
-			delete(c.Sent, k)
-		}
+	if p.suppressed > 0 && !p.stalled && ctx.Err() == nil {
+		p.notice("cap_reached", p.suppressed)
 	}
+	c.prune(now)
 	if err := saveCursor(cursorPath, c); err != nil {
 		errs = append(errs, err)
 	}
-	return sent, errors.Join(errs...)
+	if ctx.Err() != nil {
+		errs = append(errs, ctx.Err())
+	}
+	return p.sent, errors.Join(errs...)
 }
 
-func relayFile(path, name string, c *relayCursor, now time.Time, out Emitter) (int, error) {
+// notice sends a 1305 summary; it is best effort.
+func (p *relayPass) notice(detail string, n int) {
+	if e, err := events.New(events.EvAlertsDropped, map[string]string{"detail": detail, "counts": "suppressed=" + strconv.Itoa(n)}); err == nil {
+		p.out.TryEmit(e)
+	}
+}
+
+func (p *relayPass) file(path, name string) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer f.Close()
-	off := c.Offsets[name]
-	if st, err := f.Stat(); err == nil && st.Size() < off {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	off := p.c.Offsets[name]
+	if st.Size() < off {
 		off = 0 // truncated or replaced
 	}
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return 0, err
+		return err
 	}
-	b, err := io.ReadAll(io.LimitReader(f, 64<<20))
+	b, err := io.ReadAll(io.LimitReader(f, relayReadChunk))
 	if err != nil {
-		return 0, err
+		return err
 	}
 	end := bytes.LastIndexByte(b, '\n')
 	if end < 0 {
-		return 0, nil // no complete line yet
+		if len(b) == relayReadChunk {
+			// One line longer than a whole chunk: no audit event is that
+			// big. Skip to the end of the file rather than stall forever.
+			p.c.Offsets[name] = st.Size()
+			p.notice("oversized_line", 1)
+		}
+		return nil
 	}
-	sent := 0
+	pos := off
 	for _, line := range bytes.Split(b[:end], []byte("\n")) {
-		var l auditEventLine
-		if json.Unmarshal(line, &l) != nil || l.Severity < relaySeverity {
-			continue
+		if p.ctx.Err() != nil || p.stalled {
+			break
 		}
-		t, err := time.Parse(time.RFC3339Nano, l.Time)
-		if err != nil || now.Sub(t) > relayMaxAge {
-			continue
+		next := pos + int64(len(line)) + 1
+		if !p.line(line) {
+			break // keep pos: this line is retried next pass
 		}
-		key := relayKey(l)
-		if _, dup := c.Sent[key]; dup {
-			continue
-		}
-		// Rebuilt as-is: the audit's bus already applied account_names.
-		out.Emit(events.Event{ID: l.ID, Time: t, Severity: l.Severity, Name: l.Name, Fields: l.Fields, Account: l.Account})
-		c.Sent[key] = t.Unix()
-		sent++
+		pos = next
 	}
-	c.Offsets[name] = off + int64(end) + 1
-	return sent, nil
+	p.c.Offsets[name] = pos
+	return nil
+}
+
+// line handles one JSON line and reports whether it is done with (sent,
+// skipped or suppressed); false means the sink refused it.
+func (p *relayPass) line(raw []byte) bool {
+	var l auditEventLine
+	if json.Unmarshal(raw, &l) != nil {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339Nano, l.Time)
+	if err != nil || p.now.Sub(t) > relayMaxAge || t.After(p.now.Add(relayMaxSkew)) {
+		return true
+	}
+	// Rebuild from the table: name and severity are never taken from the
+	// file, and unknown IDs are dropped. Fields were already treated for
+	// account_names by the audit's bus.
+	fields := make(map[string]string, len(l.Fields)+1)
+	for k, v := range l.Fields {
+		fields[k] = v
+	}
+	if l.Account != "" {
+		fields["user"] = l.Account
+	}
+	e, err := events.New(l.ID, fields)
+	if err != nil || e.Severity < relaySeverity {
+		return true
+	}
+	e.Time = t
+	key := relayKey(l)
+	if _, dup := p.c.Sent[key]; dup {
+		return true
+	}
+	if p.sent >= relayMaxPerPass {
+		p.suppressed++
+		return true
+	}
+	if !p.out.TryEmit(e) {
+		p.stalled = true
+		return false
+	}
+	p.c.Sent[key] = t.Unix()
+	p.sent++
+	return true
 }

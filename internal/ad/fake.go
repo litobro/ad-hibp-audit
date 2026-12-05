@@ -99,6 +99,28 @@ func (f *Fake) ResolveGUID(_ context.Context, g GUID) (string, error) {
 	return "", ErrNotFound
 }
 
+// FindGroup matches sam against each group's leading CN (the fake has no
+// separate sAMAccountName), case-insensitively.
+func (f *Fake) FindGroup(_ context.Context, sam string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var found []string
+	for _, gr := range f.groups {
+		cn, _, _ := strings.Cut(gr.dn, ",")
+		if strings.EqualFold(cn, "CN="+sam) {
+			found = append(found, gr.dn)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", ErrNotFound
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("%w: %d groups named %q", ErrAmbiguous, len(found), sam)
+	}
+}
+
 func (f *Fake) GUIDOf(_ context.Context, dn string) (GUID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

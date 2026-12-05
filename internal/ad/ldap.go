@@ -210,6 +210,25 @@ func (d *ldapDir) ResolveGUID(ctx context.Context, g GUID) (string, error) {
 	return e.DN, nil
 }
 
+// FindGroup returns the DN of the group whose sAMAccountName is sam (unique
+// in a domain). It returns ErrNotFound when there is none, and an error
+// wrapping ErrAmbiguous when more than one object matches.
+func (d *ldapDir) FindGroup(ctx context.Context, sam string) (string, error) {
+	es, err := d.search(ctx, d.baseDN, ldap.ScopeWholeSubtree,
+		"(&(objectClass=group)(sAMAccountName="+ldap.EscapeFilter(sam)+"))", []string{"distinguishedName"})
+	if err != nil {
+		return "", err
+	}
+	switch len(es) {
+	case 0:
+		return "", ErrNotFound
+	case 1:
+		return es[0].DN, nil
+	default:
+		return "", fmt.Errorf("%w: %d groups named %q", ErrAmbiguous, len(es), sam)
+	}
+}
+
 func (d *ldapDir) GUIDOf(ctx context.Context, dn string) (GUID, error) {
 	e, err := d.one(ctx, dn, ldap.ScopeBaseObject, "(objectClass=*)", []string{"objectGUID"})
 	if err != nil {

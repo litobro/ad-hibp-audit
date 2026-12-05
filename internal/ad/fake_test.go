@@ -85,3 +85,22 @@ func TestFakeAddRemoveMembers(t *testing.T) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 }
+
+func TestFakeFindGroup(t *testing.T) {
+	f := NewFake()
+	f.AddGroup("CN=PSO-Rotate,OU=Groups,DC=corp,DC=contoso,DC=com")
+	f.AddGroup("CN=Dup,OU=A,DC=corp,DC=contoso,DC=com")
+	f.AddGroup("CN=Dup,OU=B,DC=corp,DC=contoso,DC=com")
+	ctx := context.Background()
+	if dn, err := f.FindGroup(ctx, "pso-rotate"); err != nil || dn != "CN=PSO-Rotate,OU=Groups,DC=corp,DC=contoso,DC=com" {
+		t.Fatalf("%q %v", dn, err)
+	}
+	if _, err := f.FindGroup(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	if _, err := f.FindGroup(ctx, "Dup"); !errors.Is(err, ErrAmbiguous) {
+		t.Fatalf("dup: %v", err)
+	}
+	var _ GroupFinder = f
+	var _ GroupFinder = (*ldapDir)(nil)
+}

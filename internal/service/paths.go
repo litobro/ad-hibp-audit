@@ -51,7 +51,8 @@ func Location(cfg *config.Config) (*time.Location, error) {
 // AuditWindow parses audit.window ("HH:MM-HH:MM") in loc. A malformed value
 // gives an empty window, which contains no time (fail closed).
 func AuditWindow(dom *config.Domain, loc *time.Location) schedule.Window {
-	start, end, _ := strings.Cut(strings.TrimSpace(dom.Audit.Window), "-")
+	// config.ParseWindow accepts a hyphen or an en dash.
+	start, end, _ := strings.Cut(strings.ReplaceAll(strings.TrimSpace(dom.Audit.Window), "–", "-"), "-")
 	return schedule.Window{Start: strings.TrimSpace(start), End: strings.TrimSpace(end), Loc: loc}
 }
 

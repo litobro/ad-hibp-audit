@@ -103,6 +103,20 @@ func TestRejectWindowWithoutAudit(t *testing.T) {
 	wantErr(t, `, audit: "01:30"`, "", "schedule.audit is empty")
 }
 
+func TestRejectAuditTimeOutsideWindow(t *testing.T) {
+	wantErr(t, `audit: "01:30"`, `audit: "06:00"`, "falls outside the window")
+	wantErr(t, `audit: "01:30"`, `audit: "05:00"`, "falls outside the window") // end is exclusive
+	wantErr(t, `window: "01:00-05:00"`, `window: "05:00-05:00"`, "window is empty")
+	if _, err := loadMutated(t, `audit: "01:30"`, `audit: "01:00"`); err != nil {
+		t.Fatalf("start of window rejected: %v", err)
+	}
+	// A window crossing midnight.
+	if _, err := loadMutated(t, `window: "01:00-05:00"`, `window: "23:00-03:00"`); err != nil {
+		t.Fatalf("01:30 in 23:00-03:00 rejected: %v", err)
+	}
+	wantErr(t, `window: "01:00-05:00"`, `window: "22:00-01:00"`, "falls outside the window")
+}
+
 func TestDefaults(t *testing.T) {
 	c, err := loadMutated(t, "        max_removed_per_run: 50\n", "")
 	if err != nil {

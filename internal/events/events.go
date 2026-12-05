@@ -31,6 +31,7 @@ const (
 	EvRunMissedWindow = 1302
 	EvPrivLookupFail  = 1303
 	EvPipeUnavailable = 1304
+	EvAlertsDropped   = 1305
 	EvSyncSummary     = 1600
 	EvSyncAborted     = 1601
 	EvHeartbeat       = 1700
@@ -60,6 +61,7 @@ var table = map[int]def{
 	EvRunMissedWindow: {"Run missed its window", 6},
 	EvPrivLookupFail:  {"Privileged lookup failed, enforcement suppressed", 7},
 	EvPipeUnavailable: {"Status pipe unavailable", 6},
+	EvAlertsDropped:   {"Audit alerts suppressed; see reports", 7},
 	EvSyncSummary:     {"Sync summary", 1},
 	EvSyncAborted:     {"Sync aborted by safety limit", 7},
 	EvHeartbeat:       {"Heartbeat", 0},
@@ -111,9 +113,9 @@ func New(id int, fields map[string]string) (Event, error) {
 // "plain" leaves it, "hashed" replaces Account (and any "user" field) with
 // the first 16 hex chars of HMAC-SHA256(key, lowercase name), "none" removes
 // it. In both non-plain modes objectGUID and caller get the same treatment,
-// and only the safeFields allowlist survives (dn, upn, sam, msg, detail and
-// unknown fields are dropped). Unknown modes and a hashed request with an
-// empty key fail closed to "none".
+// and only the safeFields allowlist survives (dn, upn, sam, msg and unknown
+// fields are dropped; detail is kept because it carries short codes only).
+// Unknown modes and a hashed request with an empty key fail closed to "none".
 func ApplyNames(e Event, mode string, key []byte) Event {
 	if mode == "plain" {
 		out := e
@@ -149,7 +151,7 @@ func ApplyNames(e Event, mode string, key []byte) Event {
 		case safeFields[k]:
 			out.Fields[k] = v
 		}
-		// everything else (dn, upn, sam, msg, detail, unknown) is dropped
+		// everything else (dn, upn, sam, msg, unknown) is dropped
 	}
 	return out
 }

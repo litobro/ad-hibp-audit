@@ -28,7 +28,16 @@ var (
 	ErrNotFound = errors.New("ad: object not found")
 	// ErrAccessDenied means the bound identity lacks rights (LDAP insufficientAccessRights).
 	ErrAccessDenied = errors.New("ad: access denied")
+	// ErrAmbiguous means a lookup that must match one object matched several.
+	ErrAmbiguous = errors.New("ad: more than one object matched")
 )
+
+// GroupFinder finds a group by sAMAccountName. The LDAP directory and the
+// fake implement it; it is kept off Directory so other test doubles need
+// not.
+type GroupFinder interface {
+	FindGroup(ctx context.Context, sam string) (dn string, err error)
+}
 
 // Directory is the set of directory operations used by adhibp.
 type Directory interface {

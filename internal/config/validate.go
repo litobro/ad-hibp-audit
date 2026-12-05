@@ -132,11 +132,18 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 		add("%s.audit.grace_days: must be at least 1", p)
 	}
 	if a.Window != "" {
-		if _, _, err := ParseWindow(a.Window); err != nil {
+		ws, we, err := ParseWindow(a.Window)
+		if err != nil {
 			add("%s.audit.window: %v", p, err)
+		} else if ws == we {
+			add("%s.audit.window: start and end are equal, so the window is empty", p)
 		}
 		if sch.Audit == "" {
 			add("%s.audit.window: set but schedule.audit is empty; the window needs an audit time", p)
+		} else if err == nil && ws != we && hhmm.MatchString(sch.Audit) && !inWindow(minutes(sch.Audit), ws, we) {
+			// The nightly audit starts at schedule.audit and only runs inside
+			// the window: outside it the nightly would never run.
+			add("%s.audit.window: schedule.audit %s falls outside the window %s", p, sch.Audit, a.Window)
 		}
 	}
 
@@ -172,6 +179,14 @@ func ParseWindow(s string) (start, end int, err error) {
 		return 0, 0, fmt.Errorf("must look like HH:MM-HH:MM, got %q", s)
 	}
 	return minutes(from), minutes(to), nil
+}
+
+// inWindow reports whether minute m is in [start, end), wrapping midnight.
+func inWindow(m, start, end int) bool {
+	if start < end {
+		return m >= start && m < end
+	}
+	return m >= start || m < end
 }
 
 func minutes(hm string) int {

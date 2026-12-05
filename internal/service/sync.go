@@ -59,7 +59,7 @@ type SyncService struct {
 	Tracker *Tracker
 	// Relay, when set, receives the audit service's alert-severity events
 	// (an email-only bus): the audit process sends no email itself.
-	Relay Emitter
+	Relay AlertSink
 
 	PickDC      func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
@@ -138,8 +138,8 @@ func (s *SyncService) versions() string {
 }
 
 // relayJob sends new alert-severity audit events by email.
-func (s *SyncService) relayJob(context.Context) error {
-	n, err := relayAuditAlerts(s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
+func (s *SyncService) relayJob(ctx context.Context) error {
+	n, err := relayAuditAlerts(ctx, s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
 	if n > 0 {
 		s.logf("relay: %d audit alert(s) sent", n)
 	}
