@@ -1,0 +1,34 @@
+version: 2
+domains:
+  - name: corp.contoso.com
+    dc: { prefer: pdc, fallbacks: [dc02.corp.contoso.com] }
+    identities:
+      sync:  { gmsa: gmsa-hibp-sync, host: PWAUDIT01$ }
+      audit: { gmsa: gmsa-hibp-aud,  host: PWAUDIT01$ }
+    policies:
+      baseline: { group: PSO-Baseline, precedence: 20, min_length: 15, complexity: false,
+                  history: 24, max_age: 0, min_age: 0,
+                  lockout: { threshold: 10, duration: 15m, window: 15m } }
+      rotate:   { group: PSO-Rotate, precedence: 10, inherit: baseline,
+                  max_age: grace_days, min_age: 0 }   # copies every baseline setting
+    shadow:
+      - group: PSO-Baseline
+        include: [ { ou: "OU=Staff,DC=corp,DC=contoso,DC=com" } ]
+        exclude: [ { ou: "OU=Service Accounts,DC=corp,DC=contoso,DC=com" } ]
+        enabled_only: true
+        max_removed_per_run: 50
+    audit:
+      scope: [PSO-Baseline]
+      grace_days: 14
+      window: "01:00-05:00"
+    enforcement: { mode: report-only, report_only_runs: 7, backlog: { mode: waves, per_day: 100 },
+                   max_new_per_run: 200 }
+schedule: { timezone: America/Vancouver, sync: hourly, hashes: "00:15", audit: "01:30" }
+hashes: { mode: full, max_age: 7d }
+outputs:
+  eventlog: true
+  syslog:  [ { target: tls://siem.corp.contoso.com:6514, format: cef } ]
+  email:   { smtp: smtp.corp.contoso.com:587, tls: starttls, auth: none,
+             from: adhibp@corp.contoso.com, admin_to: [itsec@corp.contoso.com],
+             digest: daily, alerts: severity>=7, names: true }
+  account_names: plain

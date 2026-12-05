@@ -1,0 +1,181 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// MaxGMSANameLen is the longest gMSA sAMAccountName (without the $) allowed.
+const MaxGMSANameLen = 15
+
+var (
+	hhmm = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
+)
+
+// Validate checks the whole config and returns every problem joined.
+func (c *Config) Validate() error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	if c.Version != 2 {
+		add("version: must be 2, got %d", c.Version)
+	}
+	if len(c.Domains) != 1 {
+		add("domains: exactly one domain is supported in v2, got %d", len(c.Domains))
+	}
+	for i := range c.Domains {
+		c.Domains[i].validate(fmt.Sprintf("domains[%d]", i), c.Schedule, add)
+	}
+
+	if c.Schedule.Timezone == "" {
+		add("schedule.timezone: required (IANA name, for example America/Vancouver)")
+	} else if _, err := time.LoadLocation(c.Schedule.Timezone); err != nil {
+		add("schedule.timezone: %v", err)
+	}
+	for name, v := range map[string]string{"hashes": c.Schedule.Hashes, "audit": c.Schedule.Audit} {
+		if v != "" && !hhmm.MatchString(v) {
+			add("schedule.%s: must be HH:MM, got %q", name, v)
+		}
+	}
+	if c.Schedule.Sync != "" && c.Schedule.Sync != "hourly" && !hhmm.MatchString(c.Schedule.Sync) {
+		add("schedule.sync: must be hourly or HH:MM, got %q", c.Schedule.Sync)
+	}
+
+	if c.Hashes.Mode != "full" {
+		add("hashes.mode: must be full, got %q", c.Hashes.Mode)
+	}
+	if c.Hashes.Concurrency < 1 {
+		add("hashes.concurrency: must be at least 1")
+	}
+
+	switch c.Outputs.AccountNames {
+	case "", "plain":
+	default:
+		add("outputs.account_names: unsupported value %q", c.Outputs.AccountNames)
+	}
+	if e := c.Outputs.Email; e != nil {
+		if e.SMTP == "" || e.From == "" || len(e.AdminTo) == 0 {
+			add("outputs.email: smtp, from and admin_to are required")
+		}
+	}
+	for i, s := range c.Outputs.Syslog {
+		if s.Target == "" {
+			add("outputs.syslog[%d].target: required", i)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
+	if d.Name == "" {
+		add("%s.name: required", p)
+	}
+	for role, id := range map[string]Identity{"sync": d.Identities.Sync, "audit": d.Identities.Audit} {
+		name := strings.TrimSuffix(id.GMSA, "$")
+		switch {
+		case name == "":
+			add("%s.identities.%s.gmsa: required", p, role)
+		case len(name) > MaxGMSANameLen:
+			add("%s.identities.%s.gmsa: %q is %d characters, the limit is %d", p, role, name, len(name), MaxGMSANameLen)
+		}
+		if id.Host == "" {
+			add("%s.identities.%s.host: required", p, role)
+		}
+	}
+
+	b, r := d.Policies.Baseline, d.Policies.Rotate
+	if b.Group == "" {
+		add("%s.policies.baseline.group: required", p)
+	}
+	if b.MinLength < 1 {
+		add("%s.policies.baseline.min_length: must be at least 1", p)
+	}
+	if r.Group == "" {
+		add("%s.policies.rotate.group: required", p)
+	}
+	if r.Group != "" && r.Group == b.Group {
+		add("%s.policies.rotate.group: must differ from baseline group", p)
+	}
+	if r.Inherit != "baseline" {
+		add("%s.policies.rotate.inherit: must be baseline, got %q", p, r.Inherit)
+	}
+	if r.MaxAge != "grace_days" {
+		add("%s.policies.rotate.max_age: must be grace_days, got %q", p, r.MaxAge)
+	}
+	if r.MinAge != 0 {
+		add("%s.policies.rotate.min_age: must be 0", p)
+	}
+
+	if len(d.Shadow) == 0 {
+		add("%s.shadow: at least one shadow group is required", p)
+	}
+	for i, s := range d.Shadow {
+		if s.Group == "" {
+			add("%s.shadow[%d].group: required", p, i)
+		}
+		if len(s.Include) == 0 {
+			add("%s.shadow[%d].include: at least one OU is required", p, i)
+		}
+		if s.MaxRemovedPerRun < 0 {
+			add("%s.shadow[%d].max_removed_per_run: must not be negative", p, i)
+		}
+	}
+
+	a := d.Audit
+	if len(a.Scope) == 0 {
+		add("%s.audit.scope: at least one group is required", p)
+	}
+	if a.GraceDays < 1 {
+		add("%s.audit.grace_days: must be at least 1", p)
+	}
+	if a.Window != "" {
+		if _, _, err := ParseWindow(a.Window); err != nil {
+			add("%s.audit.window: %v", p, err)
+		}
+		if sch.Audit == "" {
+			add("%s.audit.window: set but schedule.audit is empty; the window needs an audit time", p)
+		}
+	}
+
+	e := d.Enforcement
+	switch e.Mode {
+	case "report-only", "auto", "enforced":
+	default:
+		add("%s.enforcement.mode: must be report-only, auto or enforced, got %q", p, e.Mode)
+	}
+	if e.ReportOnlyRuns < 1 {
+		add("%s.enforcement.report_only_runs: must be at least 1", p)
+	}
+	switch e.Backlog.Mode {
+	case "all":
+	case "waves":
+		if e.Backlog.PerDay <= 0 {
+			add("%s.enforcement.backlog.per_day: must be greater than 0 for waves", p)
+		}
+	default:
+		add("%s.enforcement.backlog.mode: must be all or waves, got %q", p, e.Backlog.Mode)
+	}
+	if e.MaxNewPerRun < 1 {
+		add("%s.enforcement.max_new_per_run: must be at least 1", p)
+	}
+}
+
+// ParseWindow parses "HH:MM-HH:MM" (a hyphen or en dash) into start and end
+// as minutes after midnight.
+func ParseWindow(s string) (start, end int, err error) {
+	s = strings.ReplaceAll(s, "–", "-")
+	from, to, ok := strings.Cut(s, "-")
+	if !ok || !hhmm.MatchString(from) || !hhmm.MatchString(to) {
+		return 0, 0, fmt.Errorf("must look like HH:MM-HH:MM, got %q", s)
+	}
+	return minutes(from), minutes(to), nil
+}
+
+func minutes(hm string) int {
+	var h, m int
+	fmt.Sscanf(hm, "%d:%d", &h, &m)
+	return h*60 + m
+}

@@ -1,0 +1,157 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func example(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// loadMutated applies a single string replacement to the example and loads it.
+func loadMutated(t *testing.T, old, repl string) (*Config, error) {
+	t.Helper()
+	src := example(t)
+	if !strings.Contains(src, old) {
+		t.Fatalf("example does not contain %q", old)
+	}
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(strings.Replace(src, old, repl, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(p)
+}
+
+func wantErr(t *testing.T, old, repl, substr string) {
+	t.Helper()
+	_, err := loadMutated(t, old, repl)
+	if err == nil || !strings.Contains(err.Error(), substr) {
+		t.Fatalf("want error containing %q, got %v", substr, err)
+	}
+}
+
+func TestLoadExample(t *testing.T) {
+	c, err := Load("testdata/example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := c.Domain()
+	if d.Enforcement.Mode != "report-only" || d.Audit.GraceDays != 14 {
+		t.Fatalf("mode=%q grace=%d", d.Enforcement.Mode, d.Audit.GraceDays)
+	}
+	if got := c.Outputs.Email.Alerts; got != 7 {
+		t.Fatalf("alerts threshold %d", got)
+	}
+	if d.Policies.Baseline.Lockout.Duration.Std() != 15*time.Minute {
+		t.Fatal("lockout duration")
+	}
+	if c.Hashes.MaxAge.Std() != 7*24*time.Hour {
+		t.Fatal("hashes.max_age")
+	}
+}
+
+func TestRotateInheritsBaseline(t *testing.T) {
+	c, err := Load("testdata/example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, r := c.Domain().ResolvedPolicies()
+	if r.MinLength != 15 || r.History != 24 || r.Lockout.Threshold != 10 {
+		t.Fatalf("rotate not inherited: %+v", r)
+	}
+	if r.MaxAge.Std() != 14*24*time.Hour || r.MinAge != 0 {
+		t.Fatalf("max_age=%v min_age=%v", r.MaxAge.Std(), r.MinAge.Std())
+	}
+	if r.Group != "PSO-Rotate" || r.Precedence != 10 || b.Group != "PSO-Baseline" || b.MaxAge != 0 {
+		t.Fatalf("group/precedence wrong: %+v %+v", b, r)
+	}
+}
+
+func TestRejectTwoDomains(t *testing.T) {
+	src := example(t)
+	start := strings.Index(src, "  - name:")
+	end := strings.Index(src, "schedule:")
+	two := src[:end] + src[start:end] + src[end:]
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	os.WriteFile(p, []byte(two), 0o600)
+	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "exactly one domain") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRejectMissingTimezone(t *testing.T) {
+	wantErr(t, "timezone: America/Vancouver, ", "", "schedule.timezone: required")
+	wantErr(t, "America/Vancouver", "Mars/Olympus", "schedule.timezone")
+}
+
+func TestRejectLongGMSA(t *testing.T) {
+	wantErr(t, "gmsa-hibp-sync", "gmsa-hibp-sync-xx", "limit is 15")
+	// exactly 16 characters
+	wantErr(t, "gmsa-hibp-sync", "gmsa-hibp-sync-1", "16 characters")
+}
+
+func TestRejectWindowWithoutAudit(t *testing.T) {
+	wantErr(t, `, audit: "01:30"`, "", "schedule.audit is empty")
+}
+
+func TestDefaults(t *testing.T) {
+	c, err := loadMutated(t, "        max_removed_per_run: 50\n", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := loadMutated(t, "                   max_new_per_run: 200 }", "                   }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3, err := loadMutated(t, "hashes: { mode: full, max_age: 7d }", "hashes: { max_age: 7d }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Domain().Shadow[0].MaxRemovedPerRun != 50 ||
+		c2.Domain().Enforcement.MaxNewPerRun != 200 ||
+		c3.Hashes.Concurrency != 32 || c3.Hashes.Mode != "full" {
+		t.Fatal("defaults not applied")
+	}
+}
+
+func TestRejectUnknownKey(t *testing.T) {
+	wantErr(t, "version: 2\n", "version: 2\nbogus: 1\n", "bogus")
+	wantErr(t, "version: 2\n", "version: 2\nexceptions: []\n", "exceptions")
+}
+
+func TestRotateMaxAgeMustBeGraceDays(t *testing.T) {
+	wantErr(t, "max_age: grace_days", "max_age: 30d", "rotate.max_age")
+}
+
+func TestEnforcementValidation(t *testing.T) {
+	wantErr(t, "mode: report-only", "mode: sometimes", "enforcement.mode")
+	wantErr(t, "backlog: { mode: waves, per_day: 100 }", "backlog: { mode: waves }", "per_day")
+	wantErr(t, "backlog: { mode: waves, per_day: 100 }", "backlog: { mode: x }", "backlog.mode")
+}
+
+func TestHash(t *testing.T) {
+	h, err := Hash("testdata/example.yaml")
+	if err != nil || len(h) != 64 {
+		t.Fatalf("%q %v", h, err)
+	}
+}
+
+func TestParseDuration(t *testing.T) {
+	for in, want := range map[string]time.Duration{"15m": 15 * time.Minute, "14d": 14 * 24 * time.Hour, "7d": 7 * 24 * time.Hour, "0": 0} {
+		if got, err := ParseDuration(in); err != nil || got != want {
+			t.Errorf("%s: %v %v", in, got, err)
+		}
+	}
+	if _, err := ParseDuration("xd"); err == nil {
+		t.Error("want error")
+	}
+}

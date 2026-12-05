@@ -1,0 +1,316 @@
+// Package config loads, defaults and validates the adhibp configuration file.
+package config
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Default values applied by Load.
+const (
+	DefaultMaxRemovedPerRun = 50
+	DefaultMaxNewPerRun     = 200
+	DefaultConcurrency      = 32
+	DefaultReportOnlyRuns   = 7
+	DefaultHashesMode       = "full"
+)
+
+// Duration is a time.Duration that also accepts a "d" suffix (24h) and a bare 0.
+type Duration time.Duration
+
+// ParseDuration parses values such as 15m, 14d, 7d and 0.
+func ParseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "0" {
+		return 0, nil
+	}
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		days, err := strconv.ParseFloat(n, 64)
+		if err != nil || days < 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("negative duration %q", s)
+	}
+	return d, nil
+}
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: duration must be a scalar", n.Line)
+	}
+	v, err := ParseDuration(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// Std returns the value as a time.Duration.
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+// Severity is a minimum-severity threshold written as "severity>=N".
+type Severity int
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (s *Severity) UnmarshalYAML(n *yaml.Node) error {
+	rest, ok := strings.CutPrefix(strings.ReplaceAll(n.Value, " ", ""), "severity>=")
+	if !ok {
+		return fmt.Errorf("line %d: alerts must look like severity>=N", n.Line)
+	}
+	v, err := strconv.Atoi(rest)
+	if err != nil || v < 0 {
+		return fmt.Errorf("line %d: alerts must look like severity>=N", n.Line)
+	}
+	*s = Severity(v)
+	return nil
+}
+
+// Config is the top-level configuration (design section 7.2).
+type Config struct {
+	Version  int      `yaml:"version"`
+	Domains  []Domain `yaml:"domains"`
+	Schedule Schedule `yaml:"schedule"`
+	Hashes   Hashes   `yaml:"hashes"`
+	Outputs  Outputs  `yaml:"outputs"`
+}
+
+// Domain is one audited AD domain. Exactly one is accepted in v2.
+type Domain struct {
+	Name        string      `yaml:"name"`
+	DC          DC          `yaml:"dc"`
+	Identities  Identities  `yaml:"identities"`
+	Policies    Policies    `yaml:"policies"`
+	Shadow      []Shadow    `yaml:"shadow"`
+	Audit       Audit       `yaml:"audit"`
+	Enforcement Enforcement `yaml:"enforcement"`
+}
+
+// DC selects domain controllers.
+type DC struct {
+	Prefer    string   `yaml:"prefer"`
+	Fallbacks []string `yaml:"fallbacks"`
+}
+
+// Identities names the two service gMSAs.
+type Identities struct {
+	Sync  Identity `yaml:"sync"`
+	Audit Identity `yaml:"audit"`
+}
+
+// Identity is a gMSA and the host that retrieves its password.
+type Identity struct {
+	GMSA string `yaml:"gmsa"`
+	Host string `yaml:"host"`
+}
+
+// Policies holds the baseline and rotate password policies.
+type Policies struct {
+	Baseline PSO    `yaml:"baseline"`
+	Rotate   Rotate `yaml:"rotate"`
+}
+
+// Lockout is the account lockout setting of a PSO.
+type Lockout struct {
+	Threshold int      `yaml:"threshold"`
+	Duration  Duration `yaml:"duration"`
+	Window    Duration `yaml:"window"`
+}
+
+// PSO is a fully resolved fine-grained password policy.
+type PSO struct {
+	Group      string   `yaml:"group"`
+	Precedence int      `yaml:"precedence"`
+	MinLength  int      `yaml:"min_length"`
+	Complexity bool     `yaml:"complexity"`
+	History    int      `yaml:"history"`
+	MaxAge     Duration `yaml:"max_age"`
+	MinAge     Duration `yaml:"min_age"`
+	Lockout    Lockout  `yaml:"lockout"`
+}
+
+// Rotate is the rotate PSO as written in the file: it inherits the baseline.
+// MaxAge is the symbolic value "grace_days" (resolved by ResolvedPolicies).
+type Rotate struct {
+	Group      string   `yaml:"group"`
+	Precedence int      `yaml:"precedence"`
+	Inherit    string   `yaml:"inherit"`
+	MaxAge     string   `yaml:"max_age"`
+	MinAge     Duration `yaml:"min_age"`
+}
+
+// OURef references an OU by distinguished name.
+type OURef struct {
+	OU string `yaml:"ou"`
+}
+
+// Shadow describes membership of one shadow group.
+type Shadow struct {
+	Group            string  `yaml:"group"`
+	Include          []OURef `yaml:"include"`
+	Exclude          []OURef `yaml:"exclude"`
+	EnabledOnly      bool    `yaml:"enabled_only"`
+	MaxRemovedPerRun int     `yaml:"max_removed_per_run"`
+}
+
+// Audit configures the nightly audit.
+type Audit struct {
+	Scope     []string `yaml:"scope"`
+	GraceDays int      `yaml:"grace_days"`
+	Window    string   `yaml:"window"`
+}
+
+// Backlog configures the first enforced run.
+type Backlog struct {
+	Mode   string `yaml:"mode"`
+	PerDay int    `yaml:"per_day"`
+}
+
+// Enforcement configures enforcement mode.
+type Enforcement struct {
+	Mode           string  `yaml:"mode"`
+	ReportOnlyRuns int     `yaml:"report_only_runs"`
+	Backlog        Backlog `yaml:"backlog"`
+	MaxNewPerRun   int     `yaml:"max_new_per_run"`
+}
+
+// Schedule holds the job times, all in Timezone.
+type Schedule struct {
+	Timezone string `yaml:"timezone"`
+	Sync     string `yaml:"sync"`
+	Hashes   string `yaml:"hashes"`
+	Audit    string `yaml:"audit"`
+}
+
+// Hashes configures the local hash store.
+type Hashes struct {
+	Mode        string   `yaml:"mode"`
+	MaxAge      Duration `yaml:"max_age"`
+	Concurrency int      `yaml:"concurrency"`
+}
+
+// Syslog is one syslog target.
+type Syslog struct {
+	Target string `yaml:"target"`
+	Format string `yaml:"format"`
+}
+
+// Email configures SMTP output.
+type Email struct {
+	SMTP    string   `yaml:"smtp"`
+	TLS     string   `yaml:"tls"`
+	Auth    string   `yaml:"auth"`
+	From    string   `yaml:"from"`
+	AdminTo []string `yaml:"admin_to"`
+	Digest  string   `yaml:"digest"`
+	Alerts  Severity `yaml:"alerts"`
+	Names   bool     `yaml:"names"`
+}
+
+// Outputs configures event sinks.
+type Outputs struct {
+	EventLog     bool     `yaml:"eventlog"`
+	Syslog       []Syslog `yaml:"syslog"`
+	Email        *Email   `yaml:"email"`
+	AccountNames string   `yaml:"account_names"`
+}
+
+// Load reads path, rejects unknown keys, applies defaults and validates.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	var c Config
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	c.applyDefaults()
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+	}
+	return &c, nil
+}
+
+// Hash returns the hex SHA-256 of the file bytes.
+func Hash(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.Hashes.Mode == "" {
+		c.Hashes.Mode = DefaultHashesMode
+	}
+	if c.Hashes.Concurrency == 0 {
+		c.Hashes.Concurrency = DefaultConcurrency
+	}
+	for i := range c.Domains {
+		d := &c.Domains[i]
+		if d.DC.Prefer == "" {
+			d.DC.Prefer = "pdc"
+		}
+		if d.Policies.Rotate.Inherit == "" {
+			d.Policies.Rotate.Inherit = "baseline"
+		}
+		if d.Policies.Rotate.MaxAge == "" {
+			d.Policies.Rotate.MaxAge = "grace_days"
+		}
+		for j := range d.Shadow {
+			if d.Shadow[j].MaxRemovedPerRun == 0 {
+				d.Shadow[j].MaxRemovedPerRun = DefaultMaxRemovedPerRun
+			}
+		}
+		e := &d.Enforcement
+		if e.Mode == "" {
+			e.Mode = "report-only"
+		}
+		if e.ReportOnlyRuns == 0 {
+			e.ReportOnlyRuns = DefaultReportOnlyRuns
+		}
+		if e.Backlog.Mode == "" {
+			e.Backlog.Mode = "all"
+		}
+		if e.MaxNewPerRun == 0 {
+			e.MaxNewPerRun = DefaultMaxNewPerRun
+		}
+	}
+}
+
+// Domain returns the single configured domain. Load guarantees there is one.
+func (c *Config) Domain() *Domain { return &c.Domains[0] }
+
+// ResolvedPolicies returns the baseline PSO and the rotate PSO. Rotate copies
+// every baseline field, then applies its own precedence and group,
+// max_age = audit.grace_days and min_age = 0.
+func (d *Domain) ResolvedPolicies() (baseline, rotate PSO) {
+	baseline = d.Policies.Baseline
+	rotate = baseline
+	rotate.Group = d.Policies.Rotate.Group
+	rotate.Precedence = d.Policies.Rotate.Precedence
+	rotate.MaxAge = Duration(time.Duration(d.Audit.GraceDays) * 24 * time.Hour)
+	rotate.MinAge = 0
+	return baseline, rotate
+}

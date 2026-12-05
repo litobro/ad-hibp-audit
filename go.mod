@@ -7,6 +7,7 @@ require (
 	github.com/oiweiwei/gokrb5.fork/v9 v9.0.8
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
