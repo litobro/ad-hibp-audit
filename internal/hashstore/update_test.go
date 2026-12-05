@@ -60,7 +60,7 @@ func listDirs(t *testing.T, root string) []string {
 func TestUpdateFirstRun(t *testing.T) {
 	root := t.TempDir()
 	f := newFixture(10, 20)
-	m, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(plenty))
+	m, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(plenty))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,12 +83,12 @@ func TestUpdateFirstRun(t *testing.T) {
 func TestUpdateKeepsCurrentOnFailure(t *testing.T) {
 	root := t.TempDir()
 	f := newFixture(11, 20)
-	old, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(plenty))
+	old, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(plenty))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := update(context.Background(), root, testBits, fetchAll(f, 8), freeOf(plenty)); err == nil {
+	if _, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, 8), freeOf(plenty)); err == nil {
 		t.Fatal("update succeeded although fetch failed halfway")
 	}
 	if got := readCurrent(t, root); got != old.Version {
@@ -102,7 +102,7 @@ func TestUpdateKeepsCurrentOnFailure(t *testing.T) {
 	short := func(ctx context.Context, w *Writer) error {
 		return w.AddRangeContext(ctx, 0, strings.NewReader(f.body(0, false)))
 	}
-	if _, err := update(context.Background(), root, testBits, short, freeOf(plenty)); err == nil {
+	if _, err := update(context.Background(), root, testBits, UpdateOptions{}, short, freeOf(plenty)); err == nil {
 		t.Fatal("update succeeded with an incomplete store")
 	}
 	if got := readCurrent(t, root); got != old.Version {
@@ -111,7 +111,7 @@ func TestUpdateKeepsCurrentOnFailure(t *testing.T) {
 
 	// A store that shrank below 90% of the previous one must not flip.
 	small := newFixture(12, 10)
-	if _, err := update(context.Background(), root, testBits, fetchAll(small, -1), freeOf(plenty)); err == nil {
+	if _, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(small, -1), freeOf(plenty)); err == nil {
 		t.Fatal("update succeeded with a shrunk store")
 	}
 	if got := readCurrent(t, root); got != old.Version {
@@ -130,7 +130,7 @@ func TestUpdateKeepsCurrentOnFailure(t *testing.T) {
 		cancel()
 		return ctx.Err()
 	}
-	if _, err := update(ctx, root, testBits, cancelling, freeOf(plenty)); err == nil {
+	if _, err := update(ctx, root, testBits, UpdateOptions{}, cancelling, freeOf(plenty)); err == nil {
 		t.Fatal("update succeeded after cancel")
 	}
 	if got := readCurrent(t, root); got != old.Version {
@@ -143,7 +143,7 @@ func TestUpdateNoSpace(t *testing.T) {
 	f := newFixture(13, 20)
 
 	// No previous store: the estimate is 30 GiB.
-	_, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(30<<30))
+	_, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(30<<30))
 	if !errors.Is(err, ErrNoSpace) {
 		t.Fatalf("err = %v, want ErrNoSpace", err)
 	}
@@ -151,7 +151,7 @@ func TestUpdateNoSpace(t *testing.T) {
 		t.Fatalf("current written despite ErrNoSpace: %v", err)
 	}
 
-	old, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(33<<30))
+	old, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(33<<30))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestUpdateNoSpace(t *testing.T) {
 	need := size + size/10
 	called := false
 	fetch := func(ctx context.Context, w *Writer) error { called = true; return fetchAll(f, -1)(ctx, w) }
-	_, err = update(context.Background(), root, testBits, fetch, freeOf(need-1))
+	_, err = update(context.Background(), root, testBits, UpdateOptions{}, fetch, freeOf(need-1))
 	if !errors.Is(err, ErrNoSpace) {
 		t.Fatalf("err = %v, want ErrNoSpace", err)
 	}
@@ -171,12 +171,12 @@ func TestUpdateNoSpace(t *testing.T) {
 	if got := readCurrent(t, root); got != old.Version {
 		t.Fatalf("current moved to %q", got)
 	}
-	if _, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(need)); err != nil {
+	if _, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(need)); err != nil {
 		t.Fatalf("exactly enough space: %v", err)
 	}
 
 	freeErr := func(string) (uint64, error) { return 0, errors.New("statfs failed") }
-	if _, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeErr); err == nil {
+	if _, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeErr); err == nil {
 		t.Fatal("update ran although free space could not be read")
 	}
 }
@@ -186,7 +186,7 @@ func TestUpdateKeepsOnePrevious(t *testing.T) {
 	f := newFixture(14, 20)
 	var versions []string
 	for range 3 {
-		m, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(plenty))
+		m, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(plenty))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +196,7 @@ func TestUpdateKeepsOnePrevious(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "hashes", "00000000T000000Z"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m, err := update(context.Background(), root, testBits, fetchAll(f, -1), freeOf(plenty))
+	m, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(plenty))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,5 +219,130 @@ func TestUpdateKeepsOnePrevious(t *testing.T) {
 		if versions[i] == versions[i+1] {
 			t.Fatalf("duplicate version %q", versions[i])
 		}
+	}
+}
+
+func TestUpdateRefusesUnreadableCurrent(t *testing.T) {
+	breakers := map[string]func(t *testing.T, hdir, ver string){
+		"corrupt manifest": func(t *testing.T, hdir, ver string) {
+			writeTestFile(t, filepath.Join(hdir, ver, manifestFile), "{not json")
+		},
+		"missing manifest": func(t *testing.T, hdir, ver string) {
+			if err := os.Remove(filepath.Join(hdir, ver, manifestFile)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"current names a missing dir": func(t *testing.T, hdir, ver string) {
+			writeTestFile(t, filepath.Join(hdir, "current"), "20990101T000000Z")
+		},
+		"current is not a version name": func(t *testing.T, hdir, ver string) {
+			writeTestFile(t, filepath.Join(hdir, "current"), "../"+ver)
+		},
+		"manifest of another version": func(t *testing.T, hdir, ver string) {
+			p := filepath.Join(hdir, ver, manifestFile)
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, p, strings.Replace(string(b), ver, "19990101T000000Z", 1))
+		},
+	}
+	for name, breakIt := range breakers {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			hdir := filepath.Join(root, "hashes")
+			old, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(newFixture(20, 20), -1), freeOf(plenty))
+			if err != nil {
+				t.Fatal(err)
+			}
+			breakIt(t, hdir, old.Version)
+			pointer := readCurrent(t, root)
+			dirs := strings.Join(listDirs(t, root), ",")
+
+			// A tiny fetch (e.g. a proxy serving near-empty bodies) must not
+			// slip past a missing shrink baseline.
+			tiny := newFixture(21, 1)
+			called := false
+			fetch := func(ctx context.Context, w *Writer) error { called = true; return fetchAll(tiny, -1)(ctx, w) }
+			_, err = update(context.Background(), root, testBits, UpdateOptions{}, fetch, freeOf(plenty))
+			if !errors.Is(err, ErrCurrentUnreadable) {
+				t.Fatalf("err = %v, want ErrCurrentUnreadable", err)
+			}
+			if called {
+				t.Fatal("fetch ran although current was unreadable")
+			}
+			if readCurrent(t, root) != pointer || strings.Join(listDirs(t, root), ",") != dirs {
+				t.Fatal("refused update changed the store")
+			}
+
+			// The operator override builds the store without a baseline and
+			// records no previous version.
+			m, err := update(context.Background(), root, testBits, UpdateOptions{AllowUnreadableCurrent: true}, fetchAll(tiny, -1), freeOf(plenty))
+			if err != nil {
+				t.Fatalf("override: %v", err)
+			}
+			if readCurrent(t, root) != m.Version {
+				t.Fatal("override did not flip current")
+			}
+			prev, err := PreviousManifest(root)
+			if err != nil || prev != nil {
+				t.Fatalf("PreviousManifest after override = %+v, %v; want nil, nil", prev, err)
+			}
+		})
+	}
+}
+
+func TestPreviousManifestUnreadable(t *testing.T) {
+	root := t.TempDir()
+	hdir := filepath.Join(root, "hashes")
+	f := newFixture(22, 20)
+
+	if prev, err := PreviousManifest(root); err != nil || prev != nil {
+		t.Fatalf("empty root: %+v, %v; want nil, nil", prev, err)
+	}
+	first, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(plenty))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev, err := PreviousManifest(root); err != nil || prev != nil {
+		t.Fatalf("first store: %+v, %v; want nil, nil", prev, err)
+	}
+	if _, err := update(context.Background(), root, testBits, UpdateOptions{}, fetchAll(f, -1), freeOf(plenty)); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := PreviousManifest(root)
+	if err != nil || prev == nil || prev.Version != first.Version {
+		t.Fatalf("PreviousManifest = %+v, %v; want %s", prev, err, first.Version)
+	}
+
+	manifest := filepath.Join(hdir, first.Version, manifestFile)
+	good, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]func(t *testing.T){
+		"corrupt manifest": func(t *testing.T) { writeTestFile(t, manifest, "{") },
+		"missing dir": func(t *testing.T) {
+			writeTestFile(t, filepath.Join(hdir, "previous"), "20990101T000000Z")
+		},
+		"bad pointer": func(t *testing.T) { writeTestFile(t, filepath.Join(hdir, "previous"), "..") },
+	}
+	for name, breakIt := range cases {
+		t.Run(name, func(t *testing.T) {
+			breakIt(t)
+			defer writeTestFile(t, manifest, string(good))
+			defer writeTestFile(t, filepath.Join(hdir, "previous"), first.Version)
+			prev, err := PreviousManifest(root)
+			if !errors.Is(err, ErrPreviousUnreadable) || prev != nil {
+				t.Fatalf("PreviousManifest = %+v, %v; want ErrPreviousUnreadable", prev, err)
+			}
+		})
+	}
+}
+
+func writeTestFile(t *testing.T, name, s string) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

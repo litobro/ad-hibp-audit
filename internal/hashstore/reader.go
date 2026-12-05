@@ -93,10 +93,19 @@ func (s *Store) Contains(h *[16]byte) bool {
 // Close unmaps the store.
 func (s *Store) Close() error { return s.data.Close() }
 
+// Pointer files in root/hashes.
+const (
+	currentPointer  = "current"
+	previousPointer = "previous"
+)
+
 // readPointer returns the version named in hdir/current, or "" if there is
 // no current file. A name that is not a plain directory name is an error.
-func readPointer(hdir string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(hdir, "current"))
+func readPointer(hdir string) (string, error) { return readPointerFile(hdir, currentPointer) }
+
+// readPointerFile reads the pointer file hdir/name (current or previous).
+func readPointerFile(hdir, name string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(hdir, name))
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
@@ -105,11 +114,11 @@ func readPointer(hdir string) (string, error) {
 	}
 	v := strings.TrimSpace(string(b))
 	if !validVersionName(v) {
-		return "", fmt.Errorf("hashstore: current names %q, not a version directory", v)
+		return "", fmt.Errorf("hashstore: %s names %q, not a version directory", name, v)
 	}
 	return v, nil
 }
 
 func validVersionName(v string) bool {
-	return v != "" && v != "." && v != "current" && filepath.IsLocal(v) && !strings.ContainsAny(v, `/\:`)
+	return v != "" && v != "." && v != currentPointer && v != previousPointer && filepath.IsLocal(v) && !strings.ContainsAny(v, `/\:`)
 }
