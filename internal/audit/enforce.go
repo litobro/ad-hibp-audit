@@ -414,7 +414,8 @@ func (r *runner) adopt(a *account) error {
 }
 
 // enforceFailed records the account as enforce_failed (no group add) and
-// emits 1107. A retry that fails again keeps its existing row.
+// emits 1107, at the decision's severity when raised (9 for a privileged
+// account). A retry that fails again keeps its existing row.
 func (r *runner) enforceFailed(a *account, orig int64, code string) error {
 	a.outcome, a.errCode = outFailed, code
 	if a.flag == nil {
@@ -431,7 +432,7 @@ func (r *runner) enforceFailed(a *account, orig int64, code string) error {
 			return err
 		}
 	}
-	r.emit(events.EvEnforceFailed, 0, map[string]string{
+	r.emit(events.EvEnforceFailed, a.dec.Severity, map[string]string{
 		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": code,
 		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
 	})

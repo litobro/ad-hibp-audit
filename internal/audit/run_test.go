@@ -748,7 +748,7 @@ func TestRunPrivilegedExpireDenied(t *testing.T) {
 		t.Fatalf("flag = %+v, want enforce_failed", f)
 	}
 	ev := e.bus.byID(events.EvEnforceFailed)
-	if len(ev) != 1 || ev[0].Fields["reason"] != "expire_denied" {
+	if len(ev) != 1 || ev[0].Fields["reason"] != "expire_denied" || ev[0].Severity != 9 {
 		t.Fatalf("1107 = %+v", ev)
 	}
 	if n := len(e.bus.byID(events.EvPrivilegedFlag)); n != 0 {
