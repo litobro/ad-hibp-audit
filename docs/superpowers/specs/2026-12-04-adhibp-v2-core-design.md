@@ -129,7 +129,7 @@ The first build task verifies that a gMSA listed in its own `PrincipalsAllowedTo
 | **audit gMSA** (default `gmsa-hibp-aud`) | Allowed retrievers: the host computer and itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the short-expiry group. Write the `pwdLastSet` property on user objects in the audit scope's OUs (inherited ACE). |
 | **Service install** | Both services get "Log on as a service". `apply` grants it locally, and `plan` warns if a GPO defines that right, because a GPO overwrites local grants. |
 
-Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLastSet` right. They get no grace period: the audit writes `pwdLastSet = 0` (section 6.4), which needs that right on the AdminSDHolder object. Without it the write is denied, and the account is recorded as `enforce_failed` (1107, reason `expire_denied`) and not added to the rotate group.
+Privileged accounts protected by AdminSDHolder won't carry the inherited `pwdLastSet` right. They get no grace period: the audit forces the expiry with `pwdLastSet = 0` (section 6.4) when it can write `pwdLastSet` on the protected account; otherwise it adds the account to the rotate group only and alerts at severity 9. Granting the audit gMSA that right on the AdminSDHolder object is an optional, deliberate administrator decision; `apply` does not do it.
 
 ### 5.2 State on the host: `C:\ProgramData\adhibp\`
 
@@ -200,7 +200,7 @@ Each database has one owning identity, and no service opens the other's database
 | Account state | Hash breached | Hash clean |
 |---|---|---|
 | Not flagged, normal | **Flag:** record the original `pwdLastSet`, write `-1`, add to the rotate group. Event 1100. | Nothing |
-| Not flagged, privileged (`adminCount=1` or member of Domain/Enterprise/Schema Admins, Administrators, Account/Server/Backup Operators) | **Flag with no grace:** record the original `pwdLastSet`, write `pwdLastSet = 0` so the password expires now (must change at next logon), then add to the rotate group. Ledger `expires_at` = now. Event 1102 (critical). A denied or failed write follows the `enforce_failed` rule below (reason `expire_denied` or `expire_failed`); a retry keeps the first attempt's original. | Nothing |
+| Not flagged, privileged (`adminCount=1` or member of Domain/Enterprise/Schema Admins, Administrators, Account/Server/Backup Operators) | **Flag with no grace:** record the original `pwdLastSet`, write `pwdLastSet = 0` so the password expires now (must change at next logon), then add to the rotate group. Ledger `expires_at` = now. Event 1102 (critical). If the write is **denied**, the account is still added to the rotate group: the flag records `group_only` and the true expiry (`pwdLastSet` + `grace_days`, or now if that has passed), and 1102 carries `outcome=group_only`, `detail=expire_denied` at severity 9. Each enforced nightly retries the write while the password is unchanged. Any other write error, or a failed group add, follows the `enforce_failed` rule below (reason `expire_failed` or `group_add_failed`, 1107 at severity 9). A retry keeps the first attempt's original. | Nothing |
 | Not flagged, *password never expires* | Report only (event 1103, plus a list in the digest). Can't be enforced. | Nothing |
 | Not flagged, has an SPN | Report only (event 1104). | Nothing |
 | Covered by a valid exception (owner, reason, expiry) | Report only (event 1105). | Nothing |
