@@ -24,6 +24,8 @@ const (
 	// relaySeverity is the minimum severity relayed as an immediate alert.
 	// The email output applies its own outputs.email.alerts threshold too.
 	relaySeverity = 7
+	// relayMaxEventSeverity is the top of the CEF range used by the table.
+	relayMaxEventSeverity = 9
 	// relayMaxAge skips older events, so a lost cursor cannot replay a
 	// backlog of stale alerts.
 	relayMaxAge = 48 * time.Hour
@@ -67,13 +69,15 @@ type relayCursor struct {
 	Sent    map[string]int64 `json:"sent"` // dedupe key -> event time (unix s)
 }
 
-// auditEventLine is the JSON form written by the JSON lines output. Only ID,
-// Time, Account and Fields are used; name and severity come from the table.
+// auditEventLine is the JSON form written by the JSON lines output. The name
+// always comes from the table; the severity is the table's unless the audit
+// recorded a higher one (see relayedSeverity).
 type auditEventLine struct {
-	ID      int               `json:"id"`
-	Time    string            `json:"time"`
-	Account string            `json:"account"`
-	Fields  map[string]string `json:"fields"`
+	ID       int               `json:"id"`
+	Severity int               `json:"severity"`
+	Time     string            `json:"time"`
+	Account  string            `json:"account"`
+	Fields   map[string]string `json:"fields"`
 }
 
 // relayKey dedupes one alert: run_id and event ID, plus the account and time
@@ -267,8 +271,8 @@ func (p *relayPass) line(raw []byte) bool {
 	if err != nil || p.now.Sub(t) > relayMaxAge || t.After(p.now.Add(relayMaxSkew)) {
 		return true
 	}
-	// Rebuild from the table: name and severity are never taken from the
-	// file, and unknown IDs are dropped. Fields were already treated for
+	// Rebuild from the table: the name is never taken from the file, and
+	// unknown IDs are dropped. Fields were already treated for
 	// account_names by the audit's bus.
 	fields := make(map[string]string, len(l.Fields)+1)
 	for k, v := range l.Fields {
@@ -278,7 +282,16 @@ func (p *relayPass) line(raw []byte) bool {
 		fields["user"] = l.Account
 	}
 	e, err := events.New(l.ID, fields)
-	if err != nil || e.Severity < relaySeverity {
+	if err != nil {
+		return true
+	}
+	// The audit raises some events at run time (1102 group-only, 1300
+	// secrets_missing, ...). Only the audit identity can write this folder,
+	// so a higher recorded severity is trusted; a lower one never applies.
+	if l.Severity > e.Severity {
+		e.Severity = min(l.Severity, relayMaxEventSeverity)
+	}
+	if e.Severity < relaySeverity {
 		return true
 	}
 	e.Time = t

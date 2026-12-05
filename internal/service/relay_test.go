@@ -133,7 +133,7 @@ func TestRelayAuditAlerts(t *testing.T) {
 func TestRelayTakesNameAndSeverityFromTable(t *testing.T) {
 	r := newRelayEnv(t)
 	ts := r.now.Add(-time.Minute).Format(time.RFC3339Nano)
-	lines := fmt.Sprintf(`{"id":1000,"name":"Privileged account flagged","severity":10,"time":%q,"fields":{"job":"x"}}
+	lines := fmt.Sprintf(`{"id":1000,"name":"Privileged account flagged","severity":3,"time":%q,"fields":{"job":"x"}}
 {"id":4242,"name":"Bogus","severity":9,"time":%q}
 {"id":1102,"name":"Nothing to see","severity":0,"time":%q,"account":"admin1","fields":{"run_id":"r1"}}
 `, ts, ts, ts)
@@ -145,6 +145,30 @@ func TestRelayTakesNameAndSeverityFromTable(t *testing.T) {
 	e := out.evs[0]
 	if e.ID != events.EvPrivilegedFlag || e.Severity != 9 || e.Name != "Privileged account flagged" || e.Account != "admin1" {
 		t.Fatalf("event not rebuilt from the table: %+v", e)
+	}
+}
+
+func TestRelayKeepsRaisedSeverity(t *testing.T) {
+	r := newRelayEnv(t)
+	ts := r.now.Add(-time.Minute).Format(time.RFC3339Nano)
+	lines := fmt.Sprintf(`{"id":1300,"severity":7,"time":%q,"fields":{"detail":"secrets_missing","run_id":"a"}}
+{"id":1103,"severity":9,"time":%q,"account":"admin1","fields":{"run_id":"a"}}
+{"id":1104,"severity":9,"time":%q,"account":"admin2","fields":{"run_id":"a"}}
+{"id":1105,"severity":9,"time":%q,"account":"admin3","fields":{"run_id":"a"}}
+{"id":1102,"severity":1,"time":%q,"account":"admin4","fields":{"run_id":"a"}}
+{"id":1300,"severity":6,"time":%q,"fields":{"detail":"max_age_unset","run_id":"b"}}
+{"id":1300,"severity":99,"time":%q,"fields":{"detail":"x","run_id":"c"}}
+`, ts, ts, ts, ts, ts, ts, ts)
+	r.write(t, []byte(lines))
+	out := &fakeSink{limit: -1}
+	if n, err := r.run(context.Background(), out); err != nil || n != 6 {
+		t.Fatalf("%d sent, %v (events %+v)", n, err, out.evs)
+	}
+	want := []struct{ id, sev int }{{1300, 7}, {1103, 9}, {1104, 9}, {1105, 9}, {1102, 9}, {1300, 9}}
+	for i, w := range want {
+		if out.evs[i].ID != w.id || out.evs[i].Severity != w.sev {
+			t.Errorf("event %d: got %d sev %d, want %d sev %d", i, out.evs[i].ID, out.evs[i].Severity, w.id, w.sev)
+		}
 	}
 }
 
