@@ -1,0 +1,959 @@
+package audit
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/hashstore"
+	"github.com/litobro/ad-hibp-audit/internal/schedule"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+)
+
+const (
+	testDomainDN = "DC=corp,DC=contoso,DC=com"
+	scopeDN      = "CN=PSO-Baseline,OU=Groups," + testDomainDN
+	rotateDN     = "CN=PSO-Rotate,OU=Groups," + testDomainDN
+)
+
+// runClock is a fake clock. After `after` calls it jumps to `then`.
+type runClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	calls int
+	after int
+	then  time.Time
+}
+
+func (c *runClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if c.after > 0 && c.calls > c.after {
+		return c.then
+	}
+	return c.now
+}
+
+type recBus struct {
+	mu sync.Mutex
+	ev []events.Event
+}
+
+func (b *recBus) Emit(e events.Event) { b.mu.Lock(); b.ev = append(b.ev, e); b.mu.Unlock() }
+
+func (b *recBus) byID(id int) []events.Event {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []events.Event
+	for _, e := range b.ev {
+		if e.ID == id {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// testRepl is a Replicator with error injection that records requests.
+type testRepl struct {
+	mu     sync.Mutex
+	hashes map[ad.GUID][16]byte
+	fail   map[ad.GUID]bool
+	calls  []ad.GUID
+}
+
+func (r *testRepl) NTHash(_ context.Context, g ad.GUID, out *[16]byte) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, g)
+	if r.fail[g] {
+		return false, errors.New("injected replication error")
+	}
+	h, ok := r.hashes[g]
+	if !ok {
+		return false, nil
+	}
+	*out = h
+	return true, nil
+}
+
+func (r *testRepl) Close() error { return nil }
+
+type env struct {
+	t      *testing.T
+	dir    *ad.Fake
+	repl   *testRepl
+	ledger *state.AuditDB
+	bus    *recBus
+	clock  *runClock
+	root   string
+	store  *hashstore.Store
+	deps   Deps
+	nUsers int
+}
+
+var runNow = time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+
+// breachedHash is in the test store; cleanHash is not.
+func breachedHash(i int) [16]byte {
+	var h [16]byte
+	h[0] = byte(i % 16 << 4)
+	h[1], h[2], h[3] = 0xAB, byte(i>>8), byte(i)
+	return h
+}
+
+func cleanHash(i int) [16]byte {
+	h := breachedHash(i)
+	h[1] = 0xCD
+	return h
+}
+
+// buildTestStore writes a 4-bit store of the given hashes under
+// root/hashes/<version>, sets its finished time and points current at it.
+func buildTestStore(t *testing.T, root, version string, hashes [][16]byte, finished time.Time) hashstore.Manifest {
+	t.Helper()
+	dir := filepath.Join(root, "hashes", version)
+	w, err := hashstore.NewWriterBits(dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buckets := make([][]string, 16)
+	for _, h := range hashes {
+		s := strings.ToUpper(hex.EncodeToString(h[:]))
+		buckets[h[0]>>4] = append(buckets[h[0]>>4], s[1:]+":3")
+	}
+	for p := range buckets {
+		if err := w.AddRange(uint32(p), strings.NewReader(strings.Join(buckets[p], "\r\n"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := w.Finish("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rewrite the finished time (not covered by the file hashes).
+	mf := filepath.Join(dir, "manifest.json")
+	b, err := os.ReadFile(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["finished"] = finished.UTC().Format(time.RFC3339Nano)
+	b, _ = json.Marshal(raw)
+	if err := os.WriteFile(mf, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "hashes", "current"), []byte(version+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.Finished = finished.UTC()
+	return m
+}
+
+func testDomain() *config.Domain {
+	return &config.Domain{
+		Name:  "corp.contoso.com",
+		Audit: config.Audit{Scope: []string{"PSO-Baseline"}, GraceDays: 14, Window: "01:00-05:00"},
+		Enforcement: config.Enforcement{
+			Mode: "report-only", ReportOnlyRuns: 7,
+			Backlog:      config.Backlog{Mode: "waves", PerDay: 100},
+			MaxNewPerRun: 200,
+		},
+	}
+}
+
+// newEnv builds a fake domain with the privileged groups, a scope group and
+// a rotate group, and a 4-bit store holding breachedHash(0..999).
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	e := &env{t: t, dir: ad.NewFake(), repl: &testRepl{hashes: map[ad.GUID][16]byte{}, fail: map[ad.GUID]bool{}},
+		bus: &recBus{}, clock: &runClock{now: runNow}, root: t.TempDir()}
+	for _, g := range privilegedGroupDNs(testDomainDN) {
+		e.dir.AddGroup(g.dn)
+	}
+	e.dir.AddGroup(scopeDN)
+	e.dir.AddGroup(rotateDN)
+
+	var hs [][16]byte
+	for i := 0; i < 1000; i++ {
+		hs = append(hs, breachedHash(i))
+	}
+	buildTestStore(t, e.root, "20261203T001500Z", hs, runNow.Add(-90*time.Minute))
+	st, err := hashstore.Open(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.store = st
+	t.Cleanup(func() { st.Close() })
+
+	l, err := state.OpenAudit(filepath.Join(t.TempDir(), "audit.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ledger = l
+	t.Cleanup(func() { l.Close() })
+
+	e.deps = Deps{
+		Dir: e.dir, Repl: e.repl, Store: st, Ledger: l, Bus: e.bus, Dom: testDomain(),
+		Window: schedule.Window{Start: "01:00", End: "05:00", Loc: time.UTC},
+		Now:    e.clock.Now, RotateGroupDN: rotateDN, ReportDir: t.TempDir(),
+		MaxStoreAge: 7 * 24 * time.Hour, ScopeGroupDNs: []string{scopeDN},
+	}
+	return e
+}
+
+func guidN(i int) ad.GUID {
+	var g ad.GUID
+	g[0], g[14], g[15] = 0x01, byte(i>>8), byte(i)
+	return g
+}
+
+// addUser adds an enabled scope member whose password was set `age` before
+// runNow; breached selects its hash.
+func (e *env) addUser(breached bool, age time.Duration, mod func(*ad.User)) ad.User {
+	i := e.nUsers
+	e.nUsers++
+	u := ad.User{GUID: guidN(i), SAM: fmt.Sprintf("user%03d", i), DN: fmt.Sprintf("CN=user%03d,OU=Staff,%s", i, testDomainDN),
+		Enabled: true, PwdLastSet: FileTime(runNow.Add(-age))}
+	if mod != nil {
+		mod(&u)
+	}
+	e.dir.AddUser(u)
+	e.dir.AddMember(scopeDN, u.GUID)
+	if breached {
+		e.repl.hashes[u.GUID] = breachedHash(i)
+	} else {
+		e.repl.hashes[u.GUID] = cleanHash(i)
+	}
+	return u
+}
+
+// flagged records an open flag at flaggedAt and puts the user in the rotate group.
+func (e *env) flagged(u ad.User, flaggedAt time.Time, status string) {
+	e.t.Helper()
+	if err := e.ledger.Flag(state.Flag{GUID: u.GUID, SAM: u.SAM, FlaggedAt: flaggedAt, OrigPwdLastSet: 1,
+		ExpiresAt: flaggedAt.Add(14 * 24 * time.Hour), Status: status}); err != nil {
+		e.t.Fatal(err)
+	}
+	if status == state.StatusFlagged {
+		e.dir.AddMember(rotateDN, u.GUID)
+	}
+}
+
+func (e *env) setMode(m state.Mode, cleanRuns int) {
+	e.t.Helper()
+	if err := e.ledger.SetMode(m, "test", "test"); err != nil {
+		e.t.Fatal(err)
+	}
+	for i := 0; i < cleanRuns; i++ {
+		if _, err := e.ledger.RecordRun(true); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+func (e *env) run(kind RunKind) (Summary, error) {
+	e.t.Helper()
+	return Run(context.Background(), e.deps, kind)
+}
+
+func (e *env) mustRun(kind RunKind) Summary {
+	e.t.Helper()
+	s, err := e.run(kind)
+	if err != nil {
+		e.t.Fatalf("Run: %v", err)
+	}
+	return s
+}
+
+func (e *env) members() map[ad.GUID]bool {
+	m, err := e.dir.DirectMembers(context.Background(), rotateDN)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	out := map[ad.GUID]bool{}
+	for _, g := range m {
+		out[g] = true
+	}
+	return out
+}
+
+func (e *env) flagOf(g ad.GUID) *state.Flag {
+	e.t.Helper()
+	f, err := e.ledger.FlagOf(g)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return f
+}
+
+func callIndex(calls []string, prefix string) int {
+	for i, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func fromFileTime(ft int64) time.Time {
+	return time.Unix(0, (ft-filetimeEpochOffset)*100).UTC()
+}
+
+// --- store handling (ruling 1) ---
+
+func assertStoreRefused(t *testing.T, e *env, s Summary, err error, detail string) {
+	t.Helper()
+	if !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("err = %v, want ErrStoreInvalid", err)
+	}
+	ev := e.bus.byID(events.EvStoreInvalid)
+	if len(ev) != 1 || ev[0].Fields["detail"] != detail {
+		t.Fatalf("1300 events = %+v, want detail %q", ev, detail)
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("directory writes: %v", e.dir.Calls)
+	}
+	if s.Flagged != 0 || s.Cleared != 0 || s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+	if len(e.repl.calls) != 0 {
+		t.Fatalf("replicated %d accounts after a store failure", len(e.repl.calls))
+	}
+}
+
+func TestRunRefusesShrunkStore(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 3)
+	e.addUser(true, 90*24*time.Hour, nil)
+	old := e.addUser(false, time.Hour, nil) // flagged, changed, clean: would clear
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+
+	prev := e.store.Manifest()
+	prev.Count *= 10
+	prev.Version = "20261202T001500Z"
+	e.deps.PrevManifest = &prev
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "invalid")
+	if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("existing flag changed: %+v", f)
+	}
+	if !e.members()[old.GUID] {
+		t.Fatal("existing flag removed from the rotate group")
+	}
+	// Enforced mode counts enforced runs; a reset would make the next run a
+	// breaker-exempt backlog run.
+	if _, n, _ := e.ledger.Mode(); n != 3 {
+		t.Fatalf("enforced-run counter %d after a refused store, want 3", n)
+	}
+}
+
+func TestRunPreviousUnreadable(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	e.deps.PrevErr = fmt.Errorf("%w: test", hashstore.ErrPreviousUnreadable)
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "previous_unreadable")
+}
+
+func TestRunStaleStore(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	e.clock.now = runNow.Add(8 * 24 * time.Hour)
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "stale")
+}
+
+func TestRunStoreRefusedResetsAutoCounter(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 5)
+	e.clock.now = runNow.Add(8 * 24 * time.Hour)
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "stale")
+	if m, n, _ := e.ledger.Mode(); m != state.ModeAuto || n != 0 {
+		t.Fatalf("mode %s counter %d, want auto 0", m, n)
+	}
+}
+
+func TestRunStoreRollback(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	prev := e.store.Manifest()
+	prev.Version = "20261204T001500Z" // newer than current
+	prev.Dir = filepath.Join(e.root, "hashes", prev.Version)
+	e.deps.PrevManifest = &prev
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "rollback")
+}
+
+func TestRunNoStore(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.deps.Store = nil
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "unavailable")
+}
+
+func TestStoreBootstrap(t *testing.T) {
+	cases := []struct {
+		bits  int
+		count uint64
+		ok    bool
+	}{
+		{20, 499_999_999, false},
+		{20, 500_000_000, true},
+		{20, 1, false},
+		{4, 1, true},
+	}
+	for _, c := range cases {
+		if got := bootstrapOK(hashstore.Manifest{PrefixBits: c.bits, Count: c.count}); got != c.ok {
+			t.Fatalf("bits=%d count=%d: got %v", c.bits, c.count, got)
+		}
+	}
+}
+
+func TestVersionOlder(t *testing.T) {
+	cases := []struct {
+		a, b  string
+		older bool
+	}{
+		{"20261202T001500Z", "20261203T001500Z", true},
+		{"20261203T001500Z", "20261203T001500Z", true}, // not newer
+		{"20261203T001500Z-2", "20261203T001500Z", false},
+		{"20261203T001500Z-2", "20261203T001500Z-10", true},
+		{"20261204T001500Z", "20261203T001500Z-9", false},
+	}
+	for _, c := range cases {
+		if got := notNewer(c.a, c.b); got != c.older {
+			t.Fatalf("notNewer(%s, %s) = %v", c.a, c.b, got)
+		}
+	}
+}
+
+// --- modes (ruling 6) ---
+
+func TestRunReportOnlyNoWrites(t *testing.T) {
+	e := newEnv(t)
+	b := e.addUser(true, 90*24*time.Hour, nil)
+	old := e.addUser(false, time.Hour, nil) // changed since flag, clean: a clear in enforced mode
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("report-only wrote to the directory: %v", e.dir.Calls)
+	}
+	ev := e.bus.byID(events.EvFlagged)
+	if len(ev) != 1 || ev[0].Account != b.SAM || ev[0].Fields["mode"] != "report-only" {
+		t.Fatalf("1100 events = %+v", ev)
+	}
+	for _, c := range e.bus.byID(events.EvCleared) {
+		if c.Fields["mode"] != "report-only" {
+			t.Fatalf("1101 without mode=report-only: %+v", c)
+		}
+	}
+	if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("report-only cleared a flag: %+v", f)
+	}
+	if f := e.flagOf(gone); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("report-only closed a deleted account's flag: %+v", f)
+	}
+	if f := e.flagOf(b.GUID); f != nil {
+		t.Fatalf("report-only wrote a ledger row: %+v", f)
+	}
+	if s.Flagged != 0 || s.Cleared != 0 || s.Breached != 1 || !s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+}
+
+func TestRunAutoSwitch(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 0)
+	e.addUser(true, 90*24*time.Hour, nil)
+	for i := 1; i <= 7; i++ {
+		e.clock.now = runNow.Add(time.Duration(i-1) * 24 * time.Hour) // store stays under 7d old
+		s := e.mustRun(Nightly)
+		if !s.Clean {
+			t.Fatalf("run %d not clean: %+v", i, s)
+		}
+		m, _, _ := e.ledger.Mode()
+		if i < 7 && m != state.ModeAuto {
+			t.Fatalf("run %d: mode %s", i, m)
+		}
+		if i == 7 && m != state.ModeEnforced {
+			t.Fatalf("after 7 clean runs mode = %s", m)
+		}
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("auto (pre-switch) wrote: %v", e.dir.Calls)
+	}
+	ev := e.bus.byID(events.EvEnforceMode)
+	if len(ev) != 1 || ev[0].Fields["from"] != "auto" || ev[0].Fields["to"] != "enforced" {
+		t.Fatalf("1910 = %+v", ev)
+	}
+}
+
+func TestRunAutoUncleanResets(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 6)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.repl.fail[u.GUID] = true
+	s := e.mustRun(Nightly)
+	if s.Clean || !s.Partial {
+		t.Fatalf("summary = %+v", s)
+	}
+	if m, n, _ := e.ledger.Mode(); m != state.ModeAuto || n != 0 {
+		t.Fatalf("mode %s n=%d, want auto 0", m, n)
+	}
+}
+
+// --- enforcement order (ruling 5) ---
+
+func TestRunEnforcedFlagWritesResetThenGroup(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+
+	before := time.Now()
+	s := e.mustRun(Nightly)
+	pw := callIndex(e.dir.Calls, "pwdlastset")
+	add := callIndex(e.dir.Calls, "add:")
+	if pw < 0 || add < 0 || pw > add {
+		t.Fatalf("calls %v: want pwdlastset then add", e.dir.Calls)
+	}
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("flag = %+v", f)
+	}
+	if f.OrigPwdLastSet != u.PwdLastSet {
+		t.Fatalf("OrigPwdLastSet = %d, want %d", f.OrigPwdLastSet, u.PwdLastSet)
+	}
+	dcUser, _ := e.dir.ReadUser(context.Background(), u.GUID)
+	if want := fromFileTime(dcUser.PwdLastSet); !f.FlaggedAt.Equal(want) {
+		t.Fatalf("FlaggedAt = %v, want DC pwdLastSet %v", f.FlaggedAt, want)
+	}
+	if f.FlaggedAt.Before(before.Add(-time.Second)) || f.FlaggedAt.Equal(runNow) {
+		t.Fatalf("FlaggedAt %v came from the host clock, not the DC", f.FlaggedAt)
+	}
+	if !f.ExpiresAt.Equal(f.FlaggedAt.Add(14 * 24 * time.Hour)) {
+		t.Fatalf("ExpiresAt = %v, want FlaggedAt+14d", f.ExpiresAt)
+	}
+	if !e.members()[u.GUID] {
+		t.Fatal("not in rotate group")
+	}
+	ev := e.bus.byID(events.EvFlagged)
+	if len(ev) != 1 || ev[0].Fields["mode"] != "enforced" || ev[0].Fields["objectGUID"] == "" {
+		t.Fatalf("1100 = %+v", ev)
+	}
+	if s.Flagged != 1 {
+		t.Fatalf("summary = %+v", s)
+	}
+
+	// The next run must not see the tool's own -1 write as a user change.
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.bus = &recBus{}
+	e.deps.Bus = e.bus
+	e.mustRun(Nightly)
+	if n := len(e.bus.byID(events.EvRepeatOffence)); n != 0 {
+		t.Fatalf("own reset counted as a repeat offence (%d events)", n)
+	}
+}
+
+func TestRunResetDeniedSkipsGroup(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.DenyPwdLastSet(u.GUID)
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "add:") >= 0 || e.members()[u.GUID] {
+		t.Fatalf("group add after a denied reset: %v", e.dir.Calls)
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusEnforceFailed {
+		t.Fatalf("flag = %+v, want enforce_failed", f)
+	}
+	ev := e.bus.byID(events.EvEnforceFailed)
+	if len(ev) != 1 || ev[0].Severity != 7 {
+		t.Fatalf("1107 = %+v", ev)
+	}
+	if n := len(e.bus.byID(events.EvFlagged)); n != 0 {
+		t.Fatalf("%d 1100 events for an unenforced account", n)
+	}
+}
+
+func TestRunEnforceRetrySucceeds(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.flagged(u, runNow.Add(-24*time.Hour), state.StatusEnforceFailed)
+	e.mustRun(Nightly)
+	if pw, add := callIndex(e.dir.Calls, "pwdlastset"), callIndex(e.dir.Calls, "add:"); pw < 0 || add < pw {
+		t.Fatalf("calls %v", e.dir.Calls)
+	}
+	f := e.flagOf(u.GUID)
+	dcUser, _ := e.dir.ReadUser(context.Background(), u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || !f.FlaggedAt.Equal(fromFileTime(dcUser.PwdLastSet)) || f.OrigPwdLastSet != 1 {
+		t.Fatalf("flag after retry = %+v", f)
+	}
+}
+
+func TestRunPwdLastSetZeroNoReset(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 0, func(u *ad.User) { u.PwdLastSet = 0 })
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 {
+		t.Fatalf("-1 written over pwdLastSet=0: %v", e.dir.Calls)
+	}
+	if !e.members()[u.GUID] {
+		t.Fatal("not added to the rotate group")
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || f.OrigPwdLastSet != 0 {
+		t.Fatalf("flag = %+v", f)
+	}
+}
+
+func TestRunPrivilegedNoGrace(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 || !e.members()[u.GUID] {
+		t.Fatalf("privileged: calls %v", e.dir.Calls)
+	}
+	ev := e.bus.byID(events.EvPrivilegedFlag)
+	if len(ev) != 1 || ev[0].Severity != 9 {
+		t.Fatalf("1102 = %+v", ev)
+	}
+}
+
+func TestRunDeletedLedgerAccountClosed(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), OrigPwdLastSet: 5, Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	e.mustRun(Nightly)
+	f := e.flagOf(gone)
+	if f == nil || f.Status != state.StatusClosed || f.CloseReason != "deleted" {
+		t.Fatalf("flag = %+v", f)
+	}
+	if callIndex(e.dir.Calls, "remove:") < 0 {
+		t.Fatalf("no group removal: %v", e.dir.Calls)
+	}
+	ev := e.bus.byID(events.EvCleared)
+	if len(ev) != 1 || ev[0].Fields["reason"] != "deleted" {
+		t.Fatalf("1101 = %+v", ev)
+	}
+}
+
+func TestRunLedgerOutOfScopeStillAudited(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	// A flagged account outside the scope group that changed to a clean password.
+	u := ad.User{GUID: ad.GUID{0x03, 1}, SAM: "moved", DN: "CN=moved,OU=Elsewhere," + testDomainDN, Enabled: true,
+		PwdLastSet: FileTime(runNow.Add(-time.Hour))}
+	e.dir.AddUser(u)
+	e.repl.hashes[u.GUID] = cleanHash(500)
+	e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	s := e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f.Status != state.StatusClosed || e.members()[u.GUID] || s.Cleared != 1 {
+		t.Fatalf("out-of-scope ledger account not cleared: %+v %+v", f, s)
+	}
+}
+
+// --- partial runs (rulings 4, 7) ---
+
+func TestRunPartialNeverClears(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	nw := e.addUser(true, 90*24*time.Hour, nil)
+
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean || s.Errors == 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if f := e.flagOf(old.GUID); f.Status != state.StatusFlagged || !e.members()[old.GUID] {
+		t.Fatalf("partial run cleared: %+v", f)
+	}
+	if callIndex(e.dir.Calls, "remove:") >= 0 {
+		t.Fatalf("partial run removed members: %v", e.dir.Calls)
+	}
+	if f := e.flagOf(nw.GUID); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("partial run must still add new flags: %+v", f)
+	}
+}
+
+func TestRunOverrunWindowIsPartial(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	for i := 0; i < 5; i++ {
+		e.addUser(false, 90*24*time.Hour, nil)
+	}
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.clock.after = 4
+	e.clock.then = time.Date(2026, 12, 3, 5, 30, 0, 0, time.UTC)
+
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+	if s.Scanned >= 6 {
+		t.Fatalf("scanned %d accounts after the window closed", s.Scanned)
+	}
+	if f := e.flagOf(old.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("overrun run cleared: %+v", f)
+	}
+}
+
+// --- backlog and breaker (ruling 6) ---
+
+func TestRunBacklogWaves(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 0) // just switched: this is the backlog run
+	var us []ad.User
+	for i := 0; i < 250; i++ {
+		// distinct ages; user i is older for larger i
+		us = append(us, e.addUser(true, time.Duration(100+i)*24*time.Hour, nil))
+	}
+	oldestFirst := append([]ad.User(nil), us...)
+	sort.Slice(oldestFirst, func(i, j int) bool { return oldestFirst[i].PwdLastSet < oldestFirst[j].PwdLastSet })
+
+	s := e.mustRun(Nightly)
+	if s.Flagged != 100 || s.Queued != 150 || s.BreakerTripped {
+		t.Fatalf("run 1 summary = %+v", s)
+	}
+	for i, u := range oldestFirst {
+		f := e.flagOf(u.GUID)
+		if (i < 100) != (f != nil && f.Status == state.StatusFlagged) {
+			t.Fatalf("run 1: account %d (age rank %d) flag = %+v", i, i, f)
+		}
+	}
+
+	e.clock.now = runNow.Add(24 * time.Hour)
+	s = e.mustRun(Nightly)
+	if s.Flagged != 100 || s.Queued != 50 || s.BreakerTripped {
+		t.Fatalf("run 2 summary = %+v", s)
+	}
+	for i, u := range oldestFirst {
+		f := e.flagOf(u.GUID)
+		if (i < 200) != (f != nil && f.Status == state.StatusFlagged) {
+			t.Fatalf("run 2: account rank %d flag = %+v", i, f)
+		}
+	}
+}
+
+func TestRunBreaker(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 2) // not the backlog run
+	var news []ad.User
+	for i := 0; i < 201; i++ {
+		news = append(news, e.addUser(true, 90*24*time.Hour, nil))
+	}
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+
+	s := e.mustRun(Nightly)
+	if !s.BreakerTripped || s.Clean || s.Flagged != 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	ev := e.bus.byID(events.EvCircuitBreaker)
+	if len(ev) != 1 || ev[0].Fields["new_flags"] != "201" || ev[0].Fields["limit"] != "200" {
+		t.Fatalf("1200 = %+v", ev)
+	}
+	if callIndex(e.dir.Calls, "pwdlastset") >= 0 || callIndex(e.dir.Calls, "add:") >= 0 {
+		t.Fatalf("breaker enforced new flags: %v", e.dir.Calls)
+	}
+	for _, u := range news {
+		if f := e.flagOf(u.GUID); f != nil {
+			t.Fatalf("ledger row for suppressed flag: %+v", f)
+		}
+	}
+	if f := e.flagOf(old.GUID); f.Status != state.StatusClosed || e.members()[old.GUID] || s.Cleared != 1 {
+		t.Fatalf("breaker run did not clear: %+v", f)
+	}
+	for _, x := range e.bus.byID(events.EvFlagged) {
+		if x.Fields["mode"] != "report-only" {
+			t.Fatalf("suppressed flag event without mode=report-only: %+v", x)
+		}
+	}
+}
+
+// --- recheck (ruling 8) ---
+
+func TestRecheckOnlyChangedFlags(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	changed := e.addUser(false, time.Hour, nil)
+	e.flagged(changed, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	same := e.addUser(true, 72*time.Hour, nil)
+	e.flagged(same, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	other := e.addUser(true, 90*24*time.Hour, nil)
+
+	s := e.mustRun(Recheck)
+	if len(e.repl.calls) != 1 || e.repl.calls[0] != changed.GUID {
+		t.Fatalf("recheck replicated %v, want only the changed flag", e.repl.calls)
+	}
+	if f := e.flagOf(changed.GUID); f.Status != state.StatusClosed || s.Cleared != 1 {
+		t.Fatalf("changed flag not cleared: %+v", f)
+	}
+	if f := e.flagOf(same.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("unchanged flag touched: %+v", f)
+	}
+	if f := e.flagOf(other.GUID); f != nil {
+		t.Fatalf("recheck flagged a new account: %+v", f)
+	}
+	if _, n, _ := e.ledger.Mode(); n != 1 {
+		t.Fatalf("recheck fed the clean-run counter: %d", n)
+	}
+}
+
+func TestRecheckRespectsWindow(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	changed := e.addUser(false, time.Hour, nil)
+	e.flagged(changed, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.clock.now = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	s := e.mustRun(Recheck)
+	if len(e.repl.calls) != 0 || !s.Partial {
+		t.Fatalf("recheck outside window: %v %+v", e.repl.calls, s)
+	}
+	if f := e.flagOf(changed.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("flag changed outside window: %+v", f)
+	}
+}
+
+// --- report (ruling 9) ---
+
+var hexRun32 = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
+
+func TestReportHasNoHashes(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	for i := 0; i < 5; i++ {
+		e.addUser(i%2 == 0, 90*24*time.Hour, nil)
+	}
+	e.mustRun(Nightly)
+	files, err := filepath.Glob(filepath.Join(e.deps.ReportDir, "*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("reports: %v %v", files, err)
+	}
+	id := strings.TrimSuffix(filepath.Base(files[0]), ".jsonl")
+	if hexRun32.MatchString(id) {
+		t.Fatalf("run_id %q looks like a hash", id)
+	}
+	f, err := os.Open(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	lines, summaries := 0, 0
+	for sc.Scan() {
+		lines++
+		if hexRun32.Match(sc.Bytes()) {
+			t.Fatalf("report line has a 32-hex run: %s", sc.Text())
+		}
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			t.Fatalf("bad JSON line %q: %v", sc.Text(), err)
+		}
+		if m["type"] == "summary" {
+			summaries++
+		}
+	}
+	if lines != 6 || summaries != 1 {
+		t.Fatalf("lines=%d summaries=%d, want 5 accounts + 1 summary", lines, summaries)
+	}
+	for _, ev := range e.bus.ev {
+		for k, v := range ev.Fields {
+			if k != "objectGUID" && hexRun32.MatchString(v) {
+				t.Fatalf("event %d field %s = %q", ev.ID, k, v)
+			}
+		}
+	}
+	if n := len(e.bus.byID(events.EvJobEnd)); n != 1 {
+		t.Fatalf("%d 1001 events", n)
+	}
+}
+
+func TestRunPartialDefersExceptedClear(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	ex := e.addUser(true, 90*24*time.Hour, nil)
+	e.flagged(ex, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	if err := e.ledger.AddException(state.Exception{GUID: ex.GUID, Owner: "o", Reason: "r",
+		Created: runNow.Add(-time.Hour), Expires: runNow.Add(30 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Cleared != 0 || callIndex(e.dir.Calls, "remove:") >= 0 {
+		t.Fatalf("partial run cleared an excepted flag: %+v %v", s, e.dir.Calls)
+	}
+	if f := e.flagOf(ex.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("flag = %+v", f)
+	}
+	// A complete run clears it.
+	delete(e.repl.fail, bad.GUID)
+	s = e.mustRun(Nightly)
+	if f := e.flagOf(ex.GUID); f.Status != state.StatusClosed || f.CloseReason != "excepted" || s.Cleared != 1 {
+		t.Fatalf("complete run: flag = %+v, summary %+v", f, s)
+	}
+}
+
+func TestRunEnforcedCounter(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 0)
+	bad := e.addUser(true, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	e.mustRun(Nightly) // partial: still the backlog run next time
+	if _, n, _ := e.ledger.Mode(); n != 0 {
+		t.Fatalf("counter %d after a partial backlog run, want 0", n)
+	}
+	delete(e.repl.fail, bad.GUID)
+	e.addUser(false, time.Hour, nil)
+	e.mustRun(Nightly)
+	if _, n, _ := e.ledger.Mode(); n != 1 {
+		t.Fatalf("counter %d after a complete enforced run, want 1", n)
+	}
+	// A complete but unclean run (breaker) never resets it.
+	e.deps.Dom.Enforcement.MaxNewPerRun = 0
+	e.addUser(true, 90*24*time.Hour, nil)
+	if s := e.mustRun(Nightly); !s.BreakerTripped {
+		t.Fatalf("breaker not tripped: %+v", s)
+	}
+	if _, n, _ := e.ledger.Mode(); n != 2 {
+		t.Fatalf("counter %d after an unclean enforced run, want 2", n)
+	}
+}
