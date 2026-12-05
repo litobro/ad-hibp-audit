@@ -16,16 +16,20 @@ const sidSystem = "S-1-5-18"
 // receive a request. A secret or a job request sent to a squatter that
 // created the pipe first would leak or be ignored, so the server's token user
 // must be the sync service's account (the sync gMSA) or SYSTEM.
+// errPipeRefused marks a pipe whose server is not the sync service. It is
+// final: the CLI neither starts the service nor retries.
+var errPipeRefused = errors.New("pipe server is not the adhibp sync service: possible squatter")
+
 func checkPipeServer(serverSID string, allowed []string) error {
 	if serverSID == "" {
-		return errors.New("cannot tell who serves the status pipe; refusing to send")
+		return fmt.Errorf("%w (cannot tell who serves it); refusing to send", errPipeRefused)
 	}
 	for _, a := range allowed {
 		if a != "" && a == serverSID {
 			return nil
 		}
 	}
-	return fmt.Errorf("the status pipe is served by %s, not by the sync service account; refusing to send (is something else squatting on the pipe name?)", serverSID)
+	return fmt.Errorf("%w (served by %s); refusing to send", errPipeRefused, serverSID)
 }
 
 // errPipeDown marks a failure to reach the pipe, as opposed to an error answer.

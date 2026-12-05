@@ -58,6 +58,9 @@ func Main(args []string, out, errOut io.Writer) int {
 // the operator channel.
 var stderrLogf = log.New(os.Stderr, "adhibp: ", log.LstdFlags).Printf
 
+// jobDrainGrace bounds the wait for pipe-started jobs at shutdown.
+const jobDrainGrace = 30 * time.Second
+
 // svcRuntime is what both services build at start.
 type svcRuntime struct {
 	cfg   *config.Config
@@ -143,6 +146,7 @@ func runSync(ctx context.Context, o options, starter Starter) error {
 		defer relay.Close()
 		s.Relay = busSink{relay}
 	}
+	s.SetRunContext(ctx) // before the pipe is served: pipe jobs stop with the service
 	pipeDone := make(chan struct{})
 	go func() {
 		defer close(pipeDone)
@@ -154,5 +158,10 @@ func runSync(ctx context.Context, o options, starter Starter) error {
 	}()
 	s.Serve(ctx, RealClock)
 	<-pipeDone
+	// Let pipe-started jobs finish or notice the cancelled context and flush
+	// their events before the buses close.
+	if !s.WaitJobsTimeout(jobDrainGrace) {
+		stderrLogf("jobs started over the pipe were still running after %s", jobDrainGrace)
+	}
 	return nil
 }

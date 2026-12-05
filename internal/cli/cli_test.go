@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -997,8 +998,37 @@ func TestPipeServerTrust(t *testing.T) {
 		if (err == nil) != ok {
 			t.Errorf("server %q: err %v, want ok=%v", sid, err, ok)
 		}
+		if err != nil && !errors.Is(err, errPipeRefused) {
+			t.Errorf("server %q: refusal is not errPipeRefused: %v", sid, err)
+		}
 	}
 	if err := checkPipeServer(gmsa, nil); err == nil {
 		t.Error("an empty allow list trusted a server")
+	}
+}
+
+func TestSquatterIsRefusedNotRetried(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	dials := 0
+	h.e.dialPipe = func() (io.ReadWriteCloser, error) {
+		dials++
+		return nil, checkPipeServer("S-1-5-21-1-2-3-1999", []string{sidSystem})
+	}
+	for name, run := range map[string]func() int{
+		"run sync":    func() int { return runRun(h.sargs("sync", "-m", "x"), h.e) },
+		"secrets set": func() int { return runSecrets([]string{"set", "smtp", "-m", "x", "--root", h.root}, h.e) },
+	} {
+		h.reset()
+		dials, h.syncStarts = 0, 0
+		if code := run(); code == 0 {
+			t.Fatalf("%s: a squatted pipe was accepted", name)
+		}
+		if h.syncStarts != 0 || dials != 1 {
+			t.Fatalf("%s: started the service %d times and dialled %d times; a refusal is final", name, h.syncStarts, dials)
+		}
+		if !strings.Contains(h.err.String(), "possible squatter") {
+			t.Fatalf("%s: stderr %q", name, h.err.String())
+		}
 	}
 }

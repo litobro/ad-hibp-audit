@@ -15,6 +15,9 @@ import (
 // ask sends one request to the status pipe and returns the response.
 func (e *env) ask(req service.Request) (service.Response, error) {
 	conn, err := e.dialPipe()
+	if errors.Is(err, errPipeRefused) {
+		return service.Response{}, err // not a down pipe: no start, no retry
+	}
 	if err != nil {
 		return service.Response{}, errPipeDown{err}
 	}

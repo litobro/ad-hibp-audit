@@ -65,6 +65,7 @@ type syncEnv struct {
 	picks   int
 	result  syncer.Result
 	err     error
+	stop    context.CancelFunc
 }
 
 func newSyncEnv(t *testing.T) *syncEnv {
@@ -74,6 +75,10 @@ func newSyncEnv(t *testing.T) *syncEnv {
 	e := &syncEnv{bus: &fakeBus{}, starter: &fakeStarter{}, now: at(2, 0)}
 	s := NewSyncService(testConfig(), Paths{Root: root}, e.bus, e.starter, time.UTC, t.Logf)
 	s.Now = func() time.Time { return e.now }
+	runCtx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	s.SetRunContext(runCtx)
+	e.stop = stop
 	s.PickDC = func(_ context.Context, realm, prefer string, fb []string) (string, error) {
 		e.picks++
 		if realm != testRealm || prefer != "pdc" || len(fb) != 1 {
@@ -384,4 +389,65 @@ func TestRunJobRefusesWhileRunning(t *testing.T) {
 	}
 	close(release)
 	e.svc.WaitJobs()
+}
+
+func TestPipeJobNeverRunsWithoutAStopContext(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.runCtx = nil
+	err := e.svc.runJobRequest(Caller{Name: `CORP\admin1`, Admin: true}, "sync", false, "r")
+	if err == nil {
+		t.Fatal("a pipe job was started without a stop context")
+	}
+	if len(e.bus.byID(events.EvAdminAction)) != 0 {
+		t.Fatal("1900 emitted for a job that did not start")
+	}
+}
+
+func TestPipeJobStopsWithTheServiceAndDrains(t *testing.T) {
+	e := newSyncEnv(t)
+	started := make(chan struct{})
+	e.svc.SyncRun = func(ctx context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, _ syncer.Emitter, _ bool) (syncer.Result, error) {
+		close(started)
+		<-ctx.Done() // a pipe job runs on the service's stop context
+		return syncer.Result{}, ctx.Err()
+	}
+	if err := e.svc.runJobRequest(Caller{Name: `CORP\admin1`, Admin: true}, "sync", false, "r"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if e.svc.WaitJobsTimeout(20 * time.Millisecond) {
+		t.Fatal("drain reported done while the job was running")
+	}
+	e.stop()
+	if !e.svc.WaitJobsTimeout(2 * time.Second) {
+		t.Fatal("job did not finish after the stop context was cancelled")
+	}
+}
+
+func TestPipeJobUpdatesTheTracker(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.Tracker = NewTracker()
+	e.err = errors.New("ldap down")
+	if err := e.svc.runJobRequest(Caller{Name: `CORP\admin1`, Admin: true}, "sync", false, "r"); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.WaitJobs()
+	var got *JobStatus
+	for _, j := range e.svc.Tracker.Snapshot() {
+		if j.Name == "sync" {
+			j := j
+			got = &j
+		}
+	}
+	if got == nil || got.Running || got.LastStart.IsZero() || got.LastEnd.IsZero() || !strings.HasPrefix(got.LastResult, "error: ") {
+		t.Fatalf("tracker = %+v", got)
+	}
+	st := e.svc.StatusInfo(context.Background())
+	found := false
+	for _, j := range st.Jobs {
+		found = found || (j.Name == "sync" && strings.HasPrefix(j.LastResult, "error"))
+	}
+	if !found {
+		t.Fatalf("status does not show the pipe job: %+v", st.Jobs)
+	}
 }

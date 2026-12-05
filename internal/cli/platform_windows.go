@@ -56,19 +56,28 @@ func domainJoined() (string, error) {
 // it before anything is written: the server process's token user must be the
 // sync service's account or SYSTEM.
 func dialStatusPipe() (io.ReadWriteCloser, error) {
-	f, err := os.OpenFile(service.PipeName, os.O_RDWR, 0)
+	name, err := windows.UTF16PtrFromString(service.PipeName)
 	if err != nil {
 		return nil, err
 	}
-	sid, err := pipeServerSID(windows.Handle(f.Fd()))
+	// SECURITY_IDENTIFICATION: the server can learn who we are (it
+	// impersonates only to read our token) but cannot act as us. The default
+	// level, impersonation, would let a server holding SeImpersonatePrivilege,
+	// such as the sync gMSA, use an elevated administrator's token.
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+		windows.OPEN_EXISTING, windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+	if err != nil {
+		return nil, err
+	}
+	sid, err := pipeServerSID(h)
 	if err == nil {
 		err = checkPipeServer(sid, allowedPipeServers())
 	}
 	if err != nil {
-		f.Close()
+		windows.CloseHandle(h)
 		return nil, err
 	}
-	return f, nil
+	return os.NewFile(uintptr(h), service.PipeName), nil
 }
 
 // pipeServerSID returns the token user of the process serving the pipe.

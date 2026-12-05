@@ -135,9 +135,6 @@ func (s *SyncService) Jobs() []Job {
 
 // Serve runs the scheduler until ctx is done.
 func (s *SyncService) Serve(ctx context.Context, clock Clock) {
-	s.jobMu.Lock()
-	s.runCtx = ctx
-	s.jobMu.Unlock()
 	Loop(ctx, clock, s.Jobs(), WithEmitter(s), WithTracker(s.Tracker), WithLogf(s.logf), WithVersions(s.versions))
 }
 
@@ -545,28 +542,59 @@ func (s *SyncService) runJobRequest(caller Caller, job string, allowUnreadable b
 	if s.running == nil {
 		s.running = map[string]bool{}
 	}
-	s.running[job] = true
 	ctx := s.runCtx
 	if ctx == nil {
-		ctx = context.Background()
+		s.jobMu.Unlock()
+		return errors.New("the service is not ready to run jobs")
 	}
+	s.running[job] = true
 	s.jobWG.Add(1)
 	s.jobMu.Unlock()
 	s.Emit(ev)
 	go func() {
 		defer s.jobWG.Done()
 		defer func() { s.jobMu.Lock(); delete(s.running, job); s.jobMu.Unlock() }()
+		// The same bookkeeping as a scheduled run, so status shows it. The
+		// jobs emit their own failure events.
+		if s.Tracker != nil {
+			s.Tracker.start(job, s.Now())
+		}
 		var err error
 		if job == "hashes" {
 			err = s.hashesJobWith(ctx, allowUnreadable)
 		} else {
 			err = s.syncJob(ctx)
 		}
+		if s.Tracker != nil {
+			s.Tracker.finish(job, s.Now(), err)
+		}
 		if err != nil {
 			s.logf("run %s: %v", job, err)
 		}
 	}()
 	return nil
+}
+
+// SetRunContext sets the context jobs started over the pipe run on. The
+// service sets it, cancelled on stop, before the pipe is served; until then
+// such jobs are refused rather than run unstoppable.
+func (s *SyncService) SetRunContext(ctx context.Context) {
+	s.jobMu.Lock()
+	s.runCtx = ctx
+	s.jobMu.Unlock()
+}
+
+// WaitJobsTimeout waits up to d for jobs started over the pipe and reports
+// whether they all finished.
+func (s *SyncService) WaitJobsTimeout(d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { s.jobWG.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // WaitJobs waits for jobs started over the pipe to finish.
