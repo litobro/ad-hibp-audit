@@ -142,7 +142,8 @@ func TestGMSARetrieversDrift(t *testing.T) {
 
 func TestIsPrivilegedSID(t *testing.T) {
 	for sid, want := range map[string]bool{"S-1-5-21-1-2-3-512": true, "S-1-5-32-544": true, "S-1-5-32-551": true,
-		"S-1-5-21-1-2-3-519": true, "S-1-5-21-1-2-3-1105": false, "S-1-5-32-545": false} {
+		"S-1-5-21-1-2-3-519": true, "S-1-5-21-1-2-3-520": true, "S-1-5-32-548": true, "S-1-5-32-549": true, "S-1-5-32-550": true,
+		"S-1-5-21-1-2-3-1105": false, "S-1-5-32-545": false} {
 		if IsPrivilegedSID(sid) != want {
 			t.Errorf("%s: want %v", sid, want)
 		}

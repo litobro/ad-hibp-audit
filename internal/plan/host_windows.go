@@ -22,6 +22,8 @@ import (
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 type winHost struct{ root string }
@@ -261,6 +263,27 @@ func (h *winHost) EnsurePath(op PathOp, sddl string) error {
 		info2 |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
 	}
 	return windows.SetSecurityInfo(hd, windows.SE_FILE_OBJECT, info2, owner, nil, dacl, nil)
+}
+
+func (h *winHost) InitDatabase(path string, kind DBKind) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("%s already exists", path)
+	}
+	switch kind {
+	case DBState:
+		db, err := state.OpenState(path)
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	case DBAudit:
+		db, err := state.OpenAudit(path, false)
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	}
+	return fmt.Errorf("unknown database kind %q", kind)
 }
 
 func (h *winHost) MoveAside(path, suffix string) error {

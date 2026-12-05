@@ -38,6 +38,9 @@ type Host interface {
 	// MoveAside renames path, and any SQLite side files next to it, to
 	// path+suffix. A missing path is not an error.
 	MoveAside(path, suffix string) error
+	// InitDatabase creates and migrates a database that does not exist yet
+	// (as the administrator running apply; it inherits its folder's ACL).
+	InitDatabase(path string, kind DBKind) error
 
 	// Service returns the current configuration of a service (SDDL is its
 	// DACL, normalized).
@@ -95,7 +98,19 @@ type PathSpec struct {
 	// Contents names files in this folder that apply moves aside when it
 	// adopts a folder it did not create: their writer is unknown.
 	Contents []string `json:"contents,omitempty"`
+	// DB is the database in this folder. apply creates it and records it in
+	// apply.db; one it did not record is moved aside with its side files.
+	DB     string `json:"db,omitempty"`
+	DBKind DBKind `json:"db_kind,omitempty"`
 }
+
+// DBKind selects the schema InitDatabase creates.
+type DBKind string
+
+const (
+	DBState DBKind = "state"
+	DBAudit DBKind = "audit"
+)
 
 // ErrUntrustedPath means a managed path exists with an owner other than
 // SYSTEM, Administrators or TrustedInstaller (without --force-adopt), or is

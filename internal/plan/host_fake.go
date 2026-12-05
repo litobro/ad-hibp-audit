@@ -117,6 +117,17 @@ func (h *FakeHost) MoveAside(path, suffix string) error {
 	return nil
 }
 
+func (h *FakeHost) InitDatabase(path string, kind DBKind) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.Paths[path]; ok {
+		return errors.New("fake host: database exists")
+	}
+	h.Paths[path] = FakePath{}
+	h.Calls = append(h.Calls, "init-db:"+path)
+	return nil
+}
+
 func (h *FakeHost) Service(name string) (ServiceSpec, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

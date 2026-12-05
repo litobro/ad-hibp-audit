@@ -52,6 +52,10 @@ function Add-AdhibpAce([string]$Path, [string]$Sam, [string]$Rights, [guid]$Obje
         $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'None')
     }
     $acl = Get-Acl -Path "AD:\$Path"
+    # A NULL DACL grants everyone everything; adding one entry would change
+    # its meaning entirely. Refuse, as apply does.
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
     foreach ($e in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
         if ($e.IdentityReference -eq $sid -and $e.AccessControlType -eq 'Allow' -and $e.ObjectType -eq $rule.ObjectType -and
             $e.InheritedObjectType -eq $rule.InheritedObjectType -and $e.InheritanceType -eq $rule.InheritanceType -and
@@ -190,8 +194,10 @@ func EmitPS1(p *Plan, w io.Writer) error {
 		return errors.New("plan: config hash is not hex")
 	}
 	e.WriteString(ps1Header)
-	fmt.Fprintf(e, "# Config sha256 %s\n\n$SyncGmsa = %s\n$AuditGmsa = %s\n", p.CfgHash, e.v(p.SyncGMSA), e.v(p.AuditGMSA))
+	fmt.Fprintf(e, "# Config sha256 %s\n", p.CfgHash)
+	// The helpers define D, so every (D '...') value comes after them.
 	e.WriteString(ps1Helpers)
+	fmt.Fprintf(e, "\n$SyncGmsa = %s\n$AuditGmsa = %s\n", e.v(p.SyncGMSA), e.v(p.AuditGMSA))
 	for i, c := range p.Changes {
 		da := ""
 		if c.NeedsDA {
@@ -377,6 +383,9 @@ func (e *emitter) op(op *Op) error {
 	case opPath:
 		fmt.Fprintf(e, "Set-AdhibpPath -Path %s -Init %s -Sddl %s -Regenerate %s -ForceAdopt %s\n",
 			e.v(op.Path.Path), psq(string(op.Path.Init)), e.v(op.Path.SDDL), psBool(op.Regenerate), psBool(op.ForceAdopt))
+	case opInitDB:
+		fmt.Fprintf(e, "# %s is created by adhibp apply, which records it in apply.db; a database\n"+
+			"# it did not record is moved aside. Run adhibp apply before starting the services.\n", e.comment(op.Name))
 	case opMoveAside:
 		fmt.Fprintf(e, "Move-AdhibpAside -Path %s\n", e.v(op.Name))
 	case opLogonRight:

@@ -79,12 +79,13 @@ func newEnv(t *testing.T) *env {
 	return e
 }
 
-// trustRegistry makes the registry count: state\sync exists and apply
-// created it (as after a first apply).
+// trustRegistry makes the registry count: admin\ exists with its
+// admin-only ACL and apply.db has a trusted owner (as after a first apply).
 func (e *env) trustRegistry() {
-	dir := syncDir(e.host.Root())
-	e.host.Paths[dir] = FakePath{Dir: true}
-	e.reg.Register(KindPath, dir, ad.GUID{}, false)
+	root := e.host.Root()
+	e.host.Paths[adminDir(root)] = FakePath{Dir: true, SDDL: adminSDDL}
+	e.host.Paths[applyDBPath(root)] = FakePath{}
+	e.reg.Register(KindPath, adminDir(root), ad.GUID{}, false)
 }
 
 func (e *env) load(t *testing.T) {
@@ -196,7 +197,7 @@ func TestPlanFromScratchGolden(t *testing.T) {
 func TestApplyFromScratchThenPlanIsEmpty(t *testing.T) {
 	e := newEnv(t)
 	dir := t.TempDir()
-	st, err := state.OpenState(filepath.Join(dir, "state.db"))
+	st, err := state.OpenApply(filepath.Join(dir, "apply.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,13 +261,20 @@ func TestApplyFromScratchThenPlanIsEmpty(t *testing.T) {
 	}
 	syncDirACL := e.host.Paths[`C:\ProgramData\adhibp\state\sync`].SDDL
 	auditDirACL := e.host.Paths[`C:\ProgramData\adhibp\state\audit`].SDDL
-	if !strings.Contains(syncDirACL, "(A;OICI;0x1301bf;;;"+syn.SID+")") || !strings.Contains(syncDirACL, "(A;OICI;0x1200a9;;;"+aud.SID+")") ||
-		strings.Contains(syncDirACL, "0x1301bf;;;"+aud.SID) {
-		t.Fatalf("state\\sync ACL %q", syncDirACL)
+	if !strings.Contains(syncDirACL, "(A;OICI;0x1301bf;;;"+syn.SID+")") || strings.Contains(syncDirACL, aud.SID) {
+		t.Fatalf("state\\sync ACL %q: audit must have no access", syncDirACL)
 	}
-	if !strings.Contains(auditDirACL, "(A;OICI;0x1301bf;;;"+aud.SID+")") || !strings.Contains(auditDirACL, "(A;OICI;0x1200a9;;;"+syn.SID+")") ||
-		strings.Contains(auditDirACL, "0x1301bf;;;"+syn.SID) || strings.Contains(auditDirACL, "FA;;;"+syn.SID) {
-		t.Fatalf("state\\audit ACL %q: sync must only read", auditDirACL)
+	if !strings.Contains(auditDirACL, "(A;OICI;0x1301bf;;;"+aud.SID+")") || !strings.Contains(auditDirACL, "(A;;0x100020;;;"+syn.SID+")") ||
+		strings.Contains(auditDirACL, "OICI;0x1200a9;;;"+syn.SID) {
+		t.Fatalf("state\\audit ACL %q: sync may only traverse", auditDirACL)
+	}
+	if a := e.host.Paths[`C:\ProgramData\adhibp\admin`].SDDL; a != adminSDDL {
+		t.Fatalf("admin ACL %q", a)
+	}
+	for _, db := range []string{`C:\ProgramData\adhibp\state\sync\state.db`, `C:\ProgramData\adhibp\state\audit\audit.db`} {
+		if _, ok := e.host.Paths[db]; !ok || !slices.Contains(e.host.Calls, "init-db:"+db) {
+			t.Fatalf("%s not created by apply", db)
+		}
 	}
 	if k := e.host.Paths[`C:\ProgramData\adhibp\state\names.key`]; k.Generation != 1 || strings.Contains(k.SDDL, ";BA)") {
 		t.Fatalf("names.key %+v", k)
@@ -675,7 +683,7 @@ func TestEmitPS1HostileValues(t *testing.T) {
 
 func TestUninstallReverseOrder(t *testing.T) {
 	e := newEnv(t)
-	st, err := state.OpenState(filepath.Join(t.TempDir(), "state.db"))
+	st, err := state.OpenApply(filepath.Join(t.TempDir(), "apply.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

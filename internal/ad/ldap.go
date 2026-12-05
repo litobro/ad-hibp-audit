@@ -32,7 +32,7 @@ type ldapDir struct {
 	conn     *ldap.Conn
 	baseDN   string // defaultNamingContext
 	configNC string // configurationNamingContext
-	server   string // DC host name as dialled
+	server   string // DC dnsHostName from rootDSE (dialled host if absent)
 	closeFn  func()
 }
 
@@ -96,6 +96,11 @@ func open(ctx context.Context, server, realm string) (*ldapDir, error) {
 		dir.baseDN = realmToDN(realm)
 	}
 	dir.configNC = root.GetAttributeValue("configurationNamingContext")
+	// Record the DC by its own name (rootDSE dnsHostName), not the string
+	// dialled, which may be an alias or address.
+	if h := root.GetAttributeValue("dnsHostName"); h != "" {
+		dir.server = h
+	}
 	return dir, nil
 }
 

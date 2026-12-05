@@ -146,10 +146,21 @@ func (s *SyncService) relayJob(ctx context.Context) error {
 	return err
 }
 
-// emptyFlags stands in for audit.db before the audit service has created it.
+// emptyFlags stands in for the snapshot before the audit has written one.
 type emptyFlags struct{}
 
 func (emptyFlags) Flags() ([]state.Flag, error) { return nil, nil }
+
+// snapshot reads and validates the audit service's snapshot.json. The sync
+// service never opens audit.db: the snapshot is all it knows of the ledger,
+// and it is untrusted input. A missing file returns (nil, nil).
+func (s *SyncService) snapshot() (*state.Snapshot, error) {
+	snap, err := state.ReadSnapshot(s.Paths.Snapshot(), s.Now())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return snap, err
+}
 
 // syncJob runs one sync against one DC and, if a flagged account changed
 // its password, starts an early re-check while the audit window is open.
@@ -172,11 +183,10 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	defer reg.Close()
 
 	var ledger syncer.FlagReader = emptyFlags{}
-	if adb, err := state.OpenAudit(s.Paths.AuditDB(), true); err != nil {
-		s.logf("sync: audit.db unreadable, no re-check detection: %v", err)
-	} else {
-		defer adb.Close()
-		ledger = adb
+	if snap, err := s.snapshot(); err != nil {
+		s.logf("sync: audit snapshot unusable, no re-check detection: %v", err)
+	} else if snap != nil {
+		ledger = snap
 	}
 
 	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, false)
@@ -286,18 +296,12 @@ func (s *SyncService) lastStoreUpdate() (time.Time, error) {
 
 // lastNightly is the start of the last completed nightly audit.
 func (s *SyncService) lastNightly() (time.Time, error) {
-	adb, err := state.OpenAudit(s.Paths.AuditDB(), true)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || !fileExists(s.Paths.AuditDB()) {
-			return time.Time{}, nil // never audited
-		}
-		return time.Time{}, err
+	snap, err := s.snapshot()
+	if err != nil || snap == nil {
+		return time.Time{}, err // no snapshot: never audited
 	}
-	defer adb.Close()
-	return adb.LastNightly()
+	return snap.LastNightly, nil
 }
-
-func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 func (s *SyncService) storeManifest() (hashstore.Manifest, error) {
 	st, err := hashstore.Open(s.Paths.Root)
@@ -399,26 +403,19 @@ func (s *SyncService) StatusInfo(context.Context) Status {
 		st.CoverageGaps = &n
 	}
 	s.mu.Unlock()
-	adb, err := state.OpenAudit(s.Paths.AuditDB(), true)
-	if err != nil {
-		st.Errors = append(st.Errors, "audit.db: "+err.Error())
+	snap, err := s.snapshot()
+	switch {
+	case err != nil:
+		st.Errors = append(st.Errors, "audit snapshot: "+err.Error())
+		return st
+	case snap == nil:
+		st.Errors = append(st.Errors, "audit snapshot: none yet (the audit has not run)")
 		return st
 	}
-	defer adb.Close()
-	if flags, err := adb.Flags(); err == nil {
-		n := len(flags)
-		st.Flagged = &n
-	} else {
-		st.Errors = append(st.Errors, "flags: "+err.Error())
-	}
-	if m, n, err := adb.Mode(); err == nil {
-		st.Mode, st.CleanRuns = string(m), &n
-	} else {
-		st.Errors = append(st.Errors, "mode: "+err.Error())
-	}
-	if t, err := adb.LastNightly(); err == nil {
-		st.LastNightly = t
-	}
+	n, runs := len(snap.OpenFlags), snap.CleanRuns
+	st.Flagged = &n
+	st.Mode, st.CleanRuns = string(snap.Mode), &runs
+	st.LastNightly = snap.LastNightly
 	return st
 }
 
@@ -443,14 +440,13 @@ func (s *SyncService) UserInfo(ctx context.Context, sam string) (UserStatus, err
 		return UserStatus{}, fmt.Errorf("find %s: %d matches", sam, len(users))
 	}
 	u := users[0]
-	adb, err := state.OpenAudit(s.Paths.AuditDB(), true)
+	snap, err := s.snapshot()
 	if err != nil {
-		return UserStatus{}, fmt.Errorf("open audit.db: %w", err)
+		return UserStatus{}, fmt.Errorf("audit snapshot: %w", err)
 	}
-	defer adb.Close()
-	f, err := adb.FlagOf(u.GUID)
-	if err != nil {
-		return UserStatus{}, fmt.Errorf("ledger: %w", err)
+	var f *state.Flag
+	if snap != nil {
+		f = snap.FlagOf(u.GUID) // open flags only: a cleared flag reads as not flagged
 	}
 	return userStatus(u, f), nil
 }

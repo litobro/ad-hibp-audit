@@ -157,6 +157,11 @@ func TestAuditRunOnceNightlyThenRecheck(t *testing.T) {
 	if last, err := adb.LastNightly(); err != nil || !last.Equal(at(1, 35)) {
 		t.Fatalf("last nightly %v %v", last, err)
 	}
+	// Every run publishes the snapshot the sync service reads instead.
+	snap, err := state.ReadSnapshot(e.svc.Paths.Snapshot(), e.svc.Now())
+	if err != nil || !snap.LastNightly.Equal(at(1, 35)) || snap.Mode != state.ModeReportOnly {
+		t.Fatalf("snapshot %+v %v", snap, err)
+	}
 }
 
 func TestAuditFailedNightlyIsRetried(t *testing.T) {

@@ -20,9 +20,9 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
-// Registry kinds used by the sync. Shadow groups are registered by apply
-// under KindGroup with the group name from the config; OUs are registered by
-// the sync itself under KindOU with the DN as written in the config.
+// Registry kinds in state.db. The sync registers only OUs (KindOU, the DN as
+// written in the config). Shadow groups are looked up by sAMAccountName on
+// every run; KindGroup is kept for older databases.
 const (
 	KindGroup = "group"
 	KindOU    = "ou"
@@ -30,16 +30,16 @@ const (
 
 // Abort reasons, used in GroupResult.Aborted and the 1601 "reason" field.
 const (
-	ReasonOUVanished        = "ou_vanished"        // whole sync: an include/exclude OU no longer resolves
-	ReasonOULookupFailed    = "ou_lookup_failed"   // whole sync: an OU could not be checked
-	ReasonLDAPError         = "ldap_error"         // rule: a search or member read failed
-	ReasonRemovalLimit      = "removal_limit"      // rule: too many removals
-	ReasonGroupUnregistered = "group_unregistered" // rule: the group is not in the registry (apply not run)
-	ReasonGroupVanished     = "group_vanished"     // rule: the registered group no longer resolves
-	ReasonDuplicateGroup    = "duplicate_group"    // rule: two rules name the same group
-	ReasonWriteFailed       = "write_failed"       // rule: an add or remove failed part way
-	ReasonIncludeEmpty      = "include_empty"      // rule: an include OU search returned no users
-	reasonCoverageUnknown   = "coverage_unknown"   // 1600: gaps could not be computed
+	ReasonOUVanished      = "ou_vanished"      // whole sync: an include/exclude OU no longer resolves
+	ReasonOULookupFailed  = "ou_lookup_failed" // whole sync: an OU could not be checked
+	ReasonLDAPError       = "ldap_error"       // rule: a search or member read failed
+	ReasonRemovalLimit    = "removal_limit"    // rule: too many removals
+	ReasonGroupNotFound   = "group_not_found"  // rule: no group has the configured sAMAccountName (apply not run?)
+	ReasonGroupAmbiguous  = "group_ambiguous"  // rule: more than one object has that sAMAccountName
+	ReasonDuplicateGroup  = "duplicate_group"  // rule: two rules name the same group
+	ReasonWriteFailed     = "write_failed"     // rule: an add or remove failed part way
+	ReasonIncludeEmpty    = "include_empty"    // rule: an include OU search returned no users
+	reasonCoverageUnknown = "coverage_unknown" // 1600: gaps could not be computed
 )
 
 // removalPercent is the share of the group's current user members that may
@@ -59,13 +59,13 @@ const userFilter = "(&(objectCategory=person)(objectClass=user))"
 // write. The Result still lists every rule with its abort reason.
 var ErrAborted = errors.New("syncer: sync aborted")
 
-// Registry is the object registry in state.db.
+// Registry is the OU tracking table in state.db.
 type Registry interface {
 	Registry() ([]state.Object, error)
 	Register(kind, name string, g ad.GUID, adopted bool) error
 }
 
-// FlagReader reads the open flags from audit.db (opened read-only).
+// FlagReader reads the open flags (from the audit service's snapshot.json).
 type FlagReader interface {
 	Flags() ([]state.Flag, error)
 }
@@ -137,12 +137,6 @@ func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, 
 		return res, errors.Join(fmt.Errorf("%w: %s", ErrAborted, reason), rerr, r.eventErr())
 	}
 
-	groups := map[string]ad.GUID{}
-	for _, o := range objs {
-		if o.Kind == KindGroup {
-			groups[o.Name] = o.GUID
-		}
-	}
 	ruleCount := map[string]int{}
 	for _, rule := range dom.Shadow {
 		ruleCount[strings.ToLower(rule.Group)]++
@@ -157,7 +151,7 @@ func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, 
 		if ruleCount[strings.ToLower(rule.Group)] > 1 {
 			gr.Aborted = ReasonDuplicateGroup
 		} else {
-			gr, desired = r.syncRule(ctx, i, rule, ous, groups)
+			gr, desired = r.syncRule(ctx, i, rule, ous)
 		}
 		if desired == nil {
 			coverageKnown = false
@@ -242,7 +236,7 @@ func (r *runner) resolveOUs(ctx context.Context, reg Registry, objs []state.Obje
 
 // syncRule applies one rule. desired is the rule's computed membership, or
 // nil when it could not be computed.
-func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous map[string]string, groups map[string]ad.GUID) (GroupResult, map[ad.GUID]bool) {
+func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous map[string]string) (GroupResult, map[ad.GUID]bool) {
 	desired := map[ad.GUID]bool{}
 	includeEmpty := false
 	for _, ref := range rule.Include {
@@ -273,15 +267,19 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 		return GroupResult{Aborted: ReasonIncludeEmpty}, desired
 	}
 
-	gg, ok := groups[rule.Group]
+	// The group is found by its domain-unique sAMAccountName, never from
+	// state.db: nothing apply decided is read from the sync's own database.
+	gf, ok := r.d.(ad.GroupFinder)
 	if !ok {
-		return GroupResult{Aborted: ReasonGroupUnregistered}, desired
+		return GroupResult{Aborted: ReasonLDAPError}, desired
 	}
-	groupDN, err := r.d.ResolveGUID(ctx, gg)
-	if errors.Is(err, ad.ErrNotFound) {
-		return GroupResult{Aborted: ReasonGroupVanished}, desired
-	}
-	if err != nil {
+	groupDN, err := gf.FindGroup(ctx, rule.Group)
+	switch {
+	case errors.Is(err, ad.ErrNotFound):
+		return GroupResult{Aborted: ReasonGroupNotFound}, desired
+	case errors.Is(err, ad.ErrAmbiguous):
+		return GroupResult{Aborted: ReasonGroupAmbiguous}, desired
+	case err != nil:
 		return GroupResult{Aborted: ReasonLDAPError}, desired
 	}
 	members, err := r.d.DirectMembers(ctx, groupDN)

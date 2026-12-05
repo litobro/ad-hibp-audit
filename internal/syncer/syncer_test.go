@@ -129,7 +129,8 @@ func newEnv(t *testing.T) *env {
 		ouGUID(1): staffOU, ouGUID(2): svcOU, ouGUID(3): otherOU, ouGUID(4): staffOU2,
 	}}
 	gg := f.AddGroup(groupDN)
-	reg := &fakeReg{objs: []state.Object{{Kind: KindGroup, Name: groupCN, GUID: gg}}}
+	_ = gg
+	reg := &fakeReg{}
 	dom := &config.Domain{
 		Name: "corp.contoso.com",
 		Shadow: []config.Shadow{{
@@ -385,7 +386,6 @@ func TestSyncAbortsWhenExcludeOUVanished(t *testing.T) {
 	e.f.AddMember(groupDN, stale)
 	// A second rule that is itself fine must not run either.
 	e.f.AddGroup("CN=Other-Shadow,OU=Groups," + root)
-	e.reg.objs = append(e.reg.objs, state.Object{Kind: KindGroup, Name: "Other-Shadow", GUID: mustGUID(t, e.f, "CN=Other-Shadow,OU=Groups,"+root)})
 	e.dom.Shadow = append(e.dom.Shadow, config.Shadow{Group: "Other-Shadow", Include: []config.OURef{{OU: otherOU}}, MaxRemovedPerRun: 50})
 
 	res, err := e.run(t, false)
@@ -428,12 +428,15 @@ func TestSyncGroupProblemsAbortOnlyThatRule(t *testing.T) {
 	e.dom.Shadow = append(e.dom.Shadow,
 		config.Shadow{Group: "Never-Applied", Include: []config.OURef{{OU: otherOU}}, MaxRemovedPerRun: 50},
 		config.Shadow{Group: "Gone", Include: []config.OURef{{OU: otherOU}}, MaxRemovedPerRun: 50})
-	e.reg.objs = append(e.reg.objs, state.Object{Kind: KindGroup, Name: "Gone", GUID: ouGUID(99)})
+	e.f.AddGroup("CN=Twin,OU=Groups," + root)
+	e.f.AddGroup("CN=Twin,OU=Other," + root)
+	e.dom.Shadow = append(e.dom.Shadow, config.Shadow{Group: "Twin", Include: []config.OURef{{OU: otherOU}}, MaxRemovedPerRun: 50})
 	res, err := e.run(t, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.PerGroup["Never-Applied"].Aborted != ReasonGroupUnregistered || res.PerGroup["Gone"].Aborted != ReasonGroupVanished {
+	if res.PerGroup["Never-Applied"].Aborted != ReasonGroupNotFound || res.PerGroup["Gone"].Aborted != ReasonGroupNotFound ||
+		res.PerGroup["Twin"].Aborted != ReasonGroupAmbiguous {
 		t.Fatalf("%+v", res.PerGroup)
 	}
 	if !e.members(t)[alice] {
@@ -678,3 +681,21 @@ func TestSyncEnabledOnlyDefaultsTrue(t *testing.T) {
 	}
 }
 func ptrTrue() *bool { b := true; return &b }
+
+// TestSyncIgnoresRegistryForGroups: a group row in state.db (writable by the
+// sync identity) must not redirect writes; the group is found by name.
+func TestSyncIgnoresRegistryForGroups(t *testing.T) {
+	e := newEnv(t)
+	decoy := e.f.AddGroup("CN=Domain Admins,CN=Users," + root)
+	e.reg.objs = append(e.reg.objs, state.Object{Kind: KindGroup, Name: groupCN, GUID: decoy})
+	alice := e.user("alice", staffOU, true)
+	if _, err := e.run(t, false); err != nil {
+		t.Fatal(err)
+	}
+	if !e.members(t)[alice] {
+		t.Fatal("alice not added to the configured group")
+	}
+	if m, _ := e.f.DirectMembers(context.Background(), "CN=Domain Admins,CN=Users,"+root); len(m) != 0 {
+		t.Fatalf("decoy group written: %v", m)
+	}
+}

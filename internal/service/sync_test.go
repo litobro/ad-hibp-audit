@@ -227,21 +227,32 @@ func TestHashesJobEvents(t *testing.T) {
 	}
 }
 
-func TestLastNightlyFromLedger(t *testing.T) {
+func TestLastNightlyFromSnapshot(t *testing.T) {
 	e := newSyncEnv(t)
 	if last, err := e.svc.lastNightly(); err != nil || !last.IsZero() {
-		t.Fatalf("no audit.db: %v %v", last, err)
+		t.Fatalf("no snapshot: %v %v", last, err)
 	}
-	adb, err := state.OpenAudit(e.svc.Paths.AuditDB(), false)
-	if err != nil {
+	// audit.db is never opened by the sync service: make it unreadable.
+	if err := os.WriteFile(e.svc.Paths.AuditDB(), []byte("not a database"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := adb.SetLastNightly(at(1, 31)); err != nil {
+	snap := state.Snapshot{Version: state.SnapshotVersion, WrittenAt: e.svc.Now(), Mode: state.ModeReportOnly,
+		LastNightly: at(1, 31), OpenFlags: []state.SnapshotFlag{}}
+	if err := state.WriteSnapshot(e.svc.Paths.Snapshot(), snap, nil); err != nil {
 		t.Fatal(err)
 	}
-	adb.Close()
 	if last, err := e.svc.lastNightly(); err != nil || !last.Equal(at(1, 31)) {
 		t.Fatalf("got %v %v", last, err)
+	}
+	st := e.svc.StatusInfo(context.Background())
+	if st.Mode != "report-only" || st.Flagged == nil || *st.Flagged != 0 {
+		t.Fatalf("status %+v", st)
+	}
+	// A snapshot from the future is rejected, not believed.
+	snap.LastNightly = e.svc.Now().Add(time.Hour)
+	state.WriteSnapshot(e.svc.Paths.Snapshot(), snap, nil)
+	if _, err := e.svc.lastNightly(); !errors.Is(err, state.ErrBadSnapshot) {
+		t.Fatalf("future snapshot: %v", err)
 	}
 }
 

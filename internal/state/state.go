@@ -1,8 +1,10 @@
 // Package state implements the two SQLite databases under state\: state.db
 // (written by the sync service) and audit.db (everything that decides
-// enforcement). Both use the pure-Go modernc.org/sqlite driver in rollback
-// journal mode (journal_mode=DELETE): each database lives in its writer's own
-// folder, and readers open it read-only without needing a -shm file.
+// enforcement), plus apply.db (the administrators' registry of what apply
+// created). All use the pure-Go modernc.org/sqlite driver in WAL mode. Each
+// database has exactly one writing identity and is never opened by the
+// other service: the sync service learns the audit's state from
+// snapshot.json instead.
 // Timestamps are stored as UTC Unix nanoseconds. File ACLs are applied by
 // "apply", not here.
 package state
@@ -44,8 +46,7 @@ func dsn(path string, readOnly bool) string {
 	return "file:" + esc + "?" + q
 }
 
-// open opens path and, unless readOnly, selects the rollback journal and
-// applies migrations.
+// open opens path and, unless readOnly, enables WAL and applies migrations.
 func open(path string, readOnly bool, migrations []string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dsn(path, readOnly))
 	if err != nil {
@@ -62,7 +63,7 @@ func open(path string, readOnly bool, migrations []string) (*sql.DB, error) {
 		}
 		return db, nil
 	}
-	if _, err := db.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
 		return fail(err)
 	}
 	if err := migrate(db, migrations); err != nil {
@@ -110,10 +111,12 @@ func guidOf(b []byte) (g ad.GUID, err error) {
 	return g, nil
 }
 
-// StateDB is state.db: the object registry and sync run history.
+// StateDB is state.db: the sync service's own runtime data (OU GUID
+// tracking and sync run history). Nothing apply decides is read from it.
 type StateDB struct{ db *sql.DB }
 
-// Object is a directory object created or adopted by apply.
+// Object is a registry row: in apply.db, something apply created or
+// adopted; in state.db, an OU the sync tracks by GUID.
 type Object struct {
 	Kind    string
 	Name    string
@@ -152,35 +155,14 @@ func OpenStateReadOnly(path string) (*StateDB, error) {
 
 func (s *StateDB) Close() error { return s.db.Close() }
 
-// Register records (or updates) an object by kind and name.
+// Register records (or updates) an object by kind and name. The sync
+// service uses it only to track the include and exclude OUs by GUID.
 func (s *StateDB) Register(kind, name string, g ad.GUID, adopted bool) error {
-	_, err := s.db.Exec(`INSERT INTO registry (kind, name, guid, adopted, created) VALUES (?,?,?,?,?)
-		ON CONFLICT(kind, name) DO UPDATE SET guid=excluded.guid, adopted=excluded.adopted`,
-		kind, name, g[:], adopted, time.Now().UnixNano())
-	return err
+	return register(s.db, kind, name, g, adopted)
 }
 
 // Registry lists registered objects in creation order.
-func (s *StateDB) Registry() ([]Object, error) {
-	rows, err := s.db.Query(`SELECT kind, name, guid, adopted FROM registry ORDER BY created, kind, name`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Object
-	for rows.Next() {
-		var o Object
-		var b []byte
-		if err := rows.Scan(&o.Kind, &o.Name, &b, &o.Adopted); err != nil {
-			return nil, err
-		}
-		if o.GUID, err = guidOf(b); err != nil {
-			return nil, err
-		}
-		out = append(out, o)
-	}
-	return out, rows.Err()
-}
+func (s *StateDB) Registry() ([]Object, error) { return registry(s.db) }
 
 // RecordSyncRun appends a sync run to the history.
 func (s *StateDB) RecordSyncRun(r SyncRun) error {

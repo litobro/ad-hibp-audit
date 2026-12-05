@@ -69,6 +69,7 @@ const (
 	opEventSource    = "eventsource"
 	opPath           = "path"
 	opMoveAside      = "move-aside"
+	opInitDB         = "init-db"
 	opLogonRight     = "logon-right"
 	opService        = "service"
 )
@@ -113,7 +114,7 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 	if err != nil {
 		return nil, nil, err
 	}
-	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, sids: map[string]string{}, groupDN: map[string]string{}, pending: map[string]bool{}}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, sids: map[string]string{}, groupDN: map[string]string{}, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
 	if err := df.run(); err != nil {
 		return nil, nil, err
 	}
@@ -174,18 +175,21 @@ func fingerprint(ctx context.Context, d ad.Admin, objs []state.Object) (string, 
 }
 
 type differ struct {
-	ctx      context.Context
-	m        *model
-	d        ad.Admin
-	reg      Registry
-	host     Host
-	opts     Options
-	objs     []state.Object
-	sids     map[string]string // lower sAMAccountName → SID, when it exists
-	groupDN  map[string]string // lower group name → DN (planned DN if pending)
-	pending  map[string]bool   // lower DN of objects this plan creates
-	changes  []Change
-	warnings []string
+	ctx  context.Context
+	m    *model
+	d    ad.Admin
+	reg  Registry
+	host Host
+	opts Options
+	objs []state.Object
+	// adminFixed: trustRegistry already planned the admin folder's ACL.
+	adminFixed bool
+	sids       map[string]string  // lower sAMAccountName → SID, when it exists
+	groupDN    map[string]string  // lower group name → DN (planned DN if pending)
+	groupGUID  map[string]ad.GUID // lower group name → objectGUID of an existing group
+	pending    map[string]bool    // lower DN of objects this plan creates
+	changes    []Change
+	warnings   []string
 }
 
 func (df *differ) add(c Change) { df.changes = append(df.changes, c) }
@@ -233,24 +237,59 @@ func (df *differ) run() error {
 	return nil
 }
 
-// trustRegistry ignores a registry whose folder apply did not create: a
-// state.db found in a pre-existing state\sync could have been planted, so
-// nothing in it is believed, and the paths step moves it aside.
+// trustRegistry decides whether apply.db can be believed. It must sit in
+// admin\ with that folder owned by SYSTEM, Administrators or
+// TrustedInstaller, not a reparse point, and carrying exactly the
+// admin-only ACL; apply.db itself must have a trusted owner. Otherwise its
+// contents are ignored and the first changes fix the folder's ACL and move
+// apply.db aside.
 func (df *differ) trustRegistry() error {
-	if len(df.objs) == 0 {
-		return nil
-	}
-	dir := syncDir(df.host.Root())
-	info, err := df.host.PathInfo(dir)
+	root := df.host.Root()
+	dir, db := adminDir(root), applyDBPath(root)
+	dinfo, err := df.host.PathInfo(dir)
 	if err != nil {
 		return fmt.Errorf("plan: %s: %w", dir, err)
 	}
-	if info.Exists && !info.Reparse && trustedOwner(info.Owner) && df.registered(KindPath, dir) != nil {
+	finfo, err := df.host.PathInfo(db)
+	if err != nil {
+		return fmt.Errorf("plan: %s: %w", db, err)
+	}
+	if !dinfo.Exists && !finfo.Exists {
 		return nil
 	}
-	df.warn("the registry in %s was not written by apply into a folder apply created: it is ignored, and state.db is moved aside", dir)
+	want, err := df.host.NormalizeSDDL(adminSDDL)
+	if err != nil {
+		return err
+	}
+	if dinfo.Exists && !dinfo.Reparse && trustedOwner(dinfo.Owner) && dinfo.SDDL == want &&
+		(!finfo.Exists || (!finfo.Reparse && trustedOwner(finfo.Owner))) {
+		return nil
+	}
+	if dinfo.Reparse || finfo.Reparse {
+		return fmt.Errorf("%w: %s or %s is a reparse point; remove it", ErrUntrustedPath, dir, db)
+	}
+	if len(df.objs) > 0 || finfo.Exists {
+		df.warn("%s is not in an administrators-only folder with a trusted owner: its registry is ignored and it is moved aside", db)
+	}
 	df.objs = nil
+	if dinfo.Exists {
+		if err := checkExisting(dir, dinfo, df.opts.ForceAdopt); err != nil {
+			return err
+		}
+		spec := PathSpec{Path: dir, Init: InitDir, SDDL: adminSDDL, Note: "apply.db: SYSTEM and Administrators only"}
+		df.add(Change{Kind: "path", Action: "set-acl", Target: dir, Detail: adminSDDL + " (before apply.db is moved aside)",
+			Op: &Op{Type: opPath, Path: &spec, ForceAdopt: !trustedOwner(dinfo.Owner), Adopt: true}})
+		df.adminFixed = true
+	}
+	df.moveAside(db, "not trusted as apply's registry")
 	return nil
+}
+
+// moveAside plans renaming path and any side files to *.preexisting-<ts>.
+func (df *differ) moveAside(path, why string) {
+	df.add(Change{Kind: "path", Action: "move-aside", Target: path,
+		Detail: why + ": renamed to *.preexisting-<timestamp> with any -wal, -shm and -journal",
+		Op:     &Op{Type: opMoveAside, Name: path}})
 }
 
 func (df *differ) kds() error {
@@ -388,28 +427,20 @@ func (df *differ) groups() error {
 			return err
 		}
 	}
+	rot, ok := df.groupGUID[strings.ToLower(df.m.Rotate.Group)]
+	for _, sh := range df.m.Shadow {
+		if g, has := df.groupGUID[strings.ToLower(sh)]; ok && has && g == rot {
+			return fmt.Errorf("plan: shadow group %s and rotate group %s are the same object (objectGUID %s)", sh, df.m.Rotate.Group, g)
+		}
+	}
 	return nil
 }
 
+// group finds a group by its domain-unique sAMAccountName, never from a
+// registry. Where apply.db holds a GUID for the name, it must be the same
+// object: a mismatch is an error.
 func (df *differ) group(name string, create bool) error {
-	if reg := df.registered(KindGroup, name); reg != nil {
-		dn, err := df.d.ResolveGUID(df.ctx, reg.GUID)
-		switch {
-		case errors.Is(err, ad.ErrNotFound):
-			df.warn("registered group %s (objectGUID %s) no longer exists", name, reg.GUID)
-		case err != nil:
-			return fmt.Errorf("plan: resolve group %s: %w", name, err)
-		default:
-			if cn := cnOf(dn); !strings.EqualFold(cn, name) {
-				df.warn("group %s was renamed to %s in AD (objectGUID %s): update the config to the new name; the audit stops until it matches", name, cn, reg.GUID)
-			}
-			if err := df.checkGrantable(name, dn); err != nil {
-				return err
-			}
-			df.groupDN[strings.ToLower(name)] = dn
-			return nil
-		}
-	}
+	reg := df.registered(KindGroup, name)
 	dn, err := df.d.FindGroup(df.ctx, name)
 	switch {
 	case err == nil:
@@ -417,15 +448,30 @@ func (df *differ) group(name string, create bool) error {
 		if err != nil {
 			return fmt.Errorf("plan: group %s: %w", name, err)
 		}
+		if reg != nil && reg.GUID != g {
+			return fmt.Errorf("plan: group %s is objectGUID %s but apply.db recorded %s: the name now belongs to another object; resolve by hand", name, g, reg.GUID)
+		}
 		if err := df.checkGrantable(name, dn); err != nil {
 			return err
 		}
-		df.adopt(KindGroup, name, dn, g, true)
+		if reg == nil {
+			df.adopt(KindGroup, name, dn, g, true)
+		}
 		df.groupDN[strings.ToLower(name)] = dn
+		df.groupGUID[strings.ToLower(name)] = g
 		return nil
+	case errors.Is(err, ad.ErrAmbiguous):
+		return fmt.Errorf("plan: group %s: %w", name, err)
 	case !errors.Is(err, ad.ErrNotFound):
 		return fmt.Errorf("plan: find group %s: %w", name, err)
-	case !create:
+	}
+	if reg != nil {
+		if old, err := df.d.ResolveGUID(df.ctx, reg.GUID); err == nil {
+			return fmt.Errorf("plan: group %s (objectGUID %s) is now %s: update the config to its new name", name, reg.GUID, old)
+		}
+		df.warn("group %s (objectGUID %s, recorded in apply.db) no longer exists: it will be created again", name, reg.GUID)
+	}
+	if !create {
 		return fmt.Errorf("plan: audit scope group %s does not exist (only shadow, baseline and rotate groups are created)", name)
 	}
 	parent := groupContainer + "," + df.m.DomainDN
@@ -455,6 +501,10 @@ func (df *differ) checkGrantable(name, dn string) error {
 	}
 	if info.AdminCount || ad.IsPrivilegedSID(info.SID) {
 		return fmt.Errorf("plan: group %s (%s) is privileged (adminCount=1 or a built-in admin group): refusing to grant member write on it", name, info.SID)
+	}
+	// DnsAdmins has no well-known RID; it is found by name.
+	if dns, err := df.d.FindGroup(df.ctx, "DnsAdmins"); err == nil && strings.EqualFold(strings.Join(splitDN(dns), ","), strings.Join(splitDN(dn), ",")) {
+		return fmt.Errorf("plan: group %s is DnsAdmins: refusing to grant member write on it", name)
 	}
 	return nil
 }
@@ -728,17 +778,22 @@ var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes
 // paths plans every managed folder and file. A missing path is created
 // with its descriptor in one step. An existing one must not be a reparse
 // point, and must be owned by SYSTEM, Administrators or TrustedInstaller
-// unless --force-adopt. A path apply did not create is adopted: names.key
-// is regenerated and the folder's contents are moved aside, since their
-// writer is unknown.
+// unless --force-adopt. A path apply.db does not record as apply's is
+// adopted: names.key is regenerated and the folder's contents are moved
+// aside, since their writer is unknown. Each folder's ACL is planned before
+// anything inside it is moved.
 func (df *differ) paths() error {
 	for _, p := range df.m.Paths {
+		if p.Path == adminDir(df.host.Root()) && df.adminFixed {
+			continue
+		}
 		info, err := df.host.PathInfo(p.Path)
 		if err != nil {
 			return fmt.Errorf("plan: %s: %w", p.Path, err)
 		}
 		spec := p
 		detail := df.displaySDDL(p.SDDL) + " (" + p.Note + ")"
+		adopt := false
 		if !info.Exists {
 			if p.Init == InitNone {
 				if strings.HasSuffix(p.Path, `\adhibp.yaml`) {
@@ -748,54 +803,99 @@ func (df *differ) paths() error {
 			}
 			df.add(Change{Kind: "path", Action: "create", Target: p.Path, Detail: initText[p.Init] + " created with its ACL; " + detail,
 				Op: &Op{Type: opPath, Path: &spec}})
-			continue
-		}
-		if err := checkExisting(p.Path, info, df.opts.ForceAdopt); err != nil {
-			return err
-		}
-		untrusted := !trustedOwner(info.Owner)
-		adopt := df.registered(KindPath, p.Path) == nil
-		regenerate := p.Init == InitRandom32 && (adopt || untrusted)
-		if adopt {
-			for _, c := range p.Contents {
-				f := p.Path + `\` + c
-				fi, err := df.host.PathInfo(f)
+		} else {
+			if err := checkExisting(p.Path, info, df.opts.ForceAdopt); err != nil {
+				return err
+			}
+			untrusted := !trustedOwner(info.Owner)
+			adopt = df.registered(KindPath, p.Path) == nil
+			regenerate := p.Init == InitRandom32 && (adopt || untrusted)
+			same := false
+			if want, ok := df.resolveSDDL(p.SDDL); ok {
+				norm, err := df.host.NormalizeSDDL(want)
 				if err != nil {
-					return fmt.Errorf("plan: %s: %w", f, err)
+					return fmt.Errorf("plan: SDDL for %s: %w", p.Path, err)
 				}
-				if fi.Exists {
-					df.add(Change{Kind: "path", Action: "move-aside", Target: f,
-						Detail: "found in a folder apply did not create: renamed to " + c + ".preexisting-<timestamp> (with any -journal)",
-						Op:     &Op{Type: opMoveAside, Name: f}})
+				same = norm == info.SDDL
+			}
+			if !same || adopt || untrusted || regenerate {
+				action := "set-acl"
+				switch {
+				case regenerate:
+					action = "regenerate"
+					detail = "new random contents; " + detail
+				case adopt:
+					action = "adopt"
+				}
+				if untrusted {
+					detail = "FORCED: owned by " + info.Owner + "; " + detail
+					df.warn("%s is owned by %s and is adopted only because of --force-adopt", p.Path, info.Owner)
+				}
+				df.add(Change{Kind: "path", Action: action, Target: p.Path, Detail: detail,
+					Op: &Op{Type: opPath, Path: &spec, Regenerate: regenerate, ForceAdopt: untrusted, Adopt: adopt}})
+			}
+			if adopt {
+				for _, c := range p.Contents {
+					f := p.Path + `\` + c
+					fi, err := df.host.PathInfo(f)
+					if err != nil {
+						return fmt.Errorf("plan: %s: %w", f, err)
+					}
+					if fi.Exists {
+						df.moveAside(f, "found in a folder apply did not create")
+					}
 				}
 			}
 		}
-		same := false
-		if want, ok := df.resolveSDDL(p.SDDL); ok {
-			norm, err := df.host.NormalizeSDDL(want)
-			if err != nil {
-				return fmt.Errorf("plan: SDDL for %s: %w", p.Path, err)
+		if p.DB != "" {
+			if err := df.database(p); err != nil {
+				return err
 			}
-			same = norm == info.SDDL
 		}
-		if same && !adopt && !untrusted && !regenerate {
-			continue
-		}
-		action := "set-acl"
-		switch {
-		case regenerate:
-			action = "regenerate"
-			detail = "new random contents; " + detail
-		case adopt:
-			action = "adopt"
-		}
-		if untrusted {
-			detail = "FORCED: owned by " + info.Owner + "; " + detail
-			df.warn("%s is owned by %s and is adopted only because of --force-adopt", p.Path, info.Owner)
-		}
-		df.add(Change{Kind: "path", Action: action, Target: p.Path, Detail: detail,
-			Op: &Op{Type: opPath, Path: &spec, Regenerate: regenerate, ForceAdopt: untrusted, Adopt: adopt}})
 	}
+	return nil
+}
+
+// created reports whether apply.db records path as created (not adopted)
+// by apply.
+func (df *differ) created(path string) bool {
+	o := df.registered(KindPath, path)
+	return o != nil && !o.Adopted
+}
+
+// database plans one service database. Only a file apply created, and
+// recorded in apply.db, with a trusted owner, is kept; anything else (the
+// main file or any side file) is moved aside and a new database created.
+func (df *differ) database(p PathSpec) error {
+	db := p.Path + `\` + p.DB
+	info, err := df.host.PathInfo(db)
+	if err != nil {
+		return fmt.Errorf("plan: %s: %w", db, err)
+	}
+	if info.Exists && info.Reparse {
+		return fmt.Errorf("%w: %s is a reparse point; remove it", ErrUntrustedPath, db)
+	}
+	if info.Exists && df.created(db) && trustedOwner(info.Owner) {
+		return nil
+	}
+	present := info.Exists
+	for _, sfx := range sideFiles {
+		fi, err := df.host.PathInfo(db + sfx)
+		if err != nil {
+			return fmt.Errorf("plan: %s: %w", db+sfx, err)
+		}
+		present = present || fi.Exists
+	}
+	if present {
+		why := "not recorded in apply.db as created by apply"
+		if info.Exists && df.created(db) {
+			why = "owned by " + info.Owner + ", not an administrator"
+		}
+		df.moveAside(db, why)
+	}
+	spec := p
+	df.add(Change{Kind: "path", Action: "create", Target: db, Detail: "empty " + string(p.DBKind) + " database, created by apply and recorded in apply.db",
+		Op: &Op{Type: opInitDB, Name: db, Path: &spec}})
 	return nil
 }
 

@@ -470,11 +470,10 @@ func (sd *SecurityDescriptor) HasACE(want ACE) bool {
 var ErrNilDACL = errors.New("ad: security descriptor has a NULL DACL")
 
 // isDenyType reports whether t is a deny ACE type, callback variants
-// included (ACCESS_DENIED_CALLBACK 0x0A, ACCESS_DENIED_CALLBACK_OBJECT 0x0C,
-// and 0x10).
+// included (ACCESS_DENIED_CALLBACK 0x0A, ACCESS_DENIED_CALLBACK_OBJECT 0x0C).
 func isDenyType(t byte) bool {
 	switch t {
-	case AceAccessDenied, AceAccessDeniedObject, 0x0A, 0x0C, 0x10:
+	case AceAccessDenied, AceAccessDeniedObject, 0x0A, 0x0C:
 		return true
 	}
 	return false

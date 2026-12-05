@@ -57,6 +57,10 @@ type AuditService struct {
 	PrevManifest func(root string) (*hashstore.Manifest, error)
 	OpenLedger   func(path string) (*state.AuditDB, error)
 	Run          func(ctx context.Context, d audit.Deps, kind audit.RunKind) (audit.Summary, error)
+	// PrepareSnapshot adjusts the temporary snapshot file before it replaces
+	// snapshot.json (on Windows: grants the sync gMSA read on that file
+	// only). Nil does nothing.
+	PrepareSnapshot func(tmp string) error
 }
 
 // NewAuditService wires the production dependencies.
@@ -70,6 +74,9 @@ func NewAuditService(cfg *config.Config, p Paths, bus Emitter, loc *time.Locatio
 		PrevManifest: hashstore.PreviousManifest,
 		OpenLedger:   func(path string) (*state.AuditDB, error) { return state.OpenAudit(path, false) },
 		Run:          audit.Run,
+		PrepareSnapshot: func(tmp string) error {
+			return grantSnapshotRead(tmp, cfg.Domain().Identities.Sync.GMSA)
+		},
 	}
 }
 
@@ -158,7 +165,25 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 			return fmt.Errorf("record nightly run: %w", err)
 		}
 	}
+	if err := a.writeSnapshot(ledger, sum); err != nil {
+		// The sync service then works from the previous snapshot; the
+		// ledger itself is unaffected.
+		a.logf("audit: write snapshot: %v", err)
+	}
 	return runErr
+}
+
+// writeSnapshot publishes the ledger state the sync service needs (design
+// ruling: the sync service never opens audit.db).
+func (a *AuditService) writeSnapshot(ledger *state.AuditDB, sum audit.Summary) error {
+	snap, err := ledger.Snapshot(a.Now(), map[string]int{
+		"scanned": sum.Scanned, "breached": sum.Breached, "flagged": sum.Flagged,
+		"cleared": sum.Cleared, "queued": sum.Queued, "errors": sum.Errors,
+	})
+	if err != nil {
+		return err
+	}
+	return state.WriteSnapshot(a.Paths.Snapshot(), snap, a.PrepareSnapshot)
 }
 
 // openReplicator reads the service's own gMSA password, derives its keys and

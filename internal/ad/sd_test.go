@@ -213,7 +213,7 @@ func TestWithAddedACERefusesNullDACL(t *testing.T) {
 }
 
 func TestWithAddedACECallbackDenyCountsAsDeny(t *testing.T) {
-	for _, typ := range []byte{0x0A, 0x0C, 0x10} {
+	for _, typ := range []byte{0x0A, 0x0C} {
 		cb := ACE{Type: typ, Raw: []byte{typ, 0, 8, 0, 1, 0, 0, 0}}
 		sd := &SecurityDescriptor{DACL: &ACL{ACEs: []ACE{cb, {Type: AceAccessAllowed, Mask: 2, SID: "S-1-5-18"}}}}
 		out, err := sd.WithAddedACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-11"})
@@ -223,5 +223,14 @@ func TestWithAddedACECallbackDenyCountsAsDeny(t *testing.T) {
 		if out.DACL.ACEs[0].Type != typ || out.DACL.ACEs[1].SID != "S-1-5-11" {
 			t.Errorf("type %#x: new ACE not placed after the callback deny: %+v", typ, out.DACL.ACEs)
 		}
+	}
+}
+
+// 0x10 is SYSTEM_ALARM_CALLBACK_OBJECT, not a deny: an allow goes before it.
+func TestWithAddedACEType0x10IsNotDeny(t *testing.T) {
+	sd := &SecurityDescriptor{DACL: &ACL{ACEs: []ACE{{Type: 0x10, Raw: []byte{0x10, 0, 8, 0, 1, 0, 0, 0}}}}}
+	out, err := sd.WithAddedACE(ACE{Type: AceAccessAllowed, Mask: 1, SID: "S-1-5-11"})
+	if err != nil || out.DACL.ACEs[0].SID != "S-1-5-11" {
+		t.Fatalf("%+v %v", out, err)
 	}
 }

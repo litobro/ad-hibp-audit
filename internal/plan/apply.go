@@ -33,7 +33,7 @@ func Apply(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d a
 //
 // Changes run in order and stop at the first failure. Every object is
 // registered right after it is created or adopted (held in memory by
-// StateRegistry until state\sync exists), so planning again after a
+// ApplyRegistry until admin\ exists), so planning again after a
 // failure lists only what is left.
 func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host, opts Options) error {
 	if p == nil || p.Format != planFormat {
@@ -72,7 +72,7 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 			return fmt.Errorf("plan: change %d (%s %s %s): %w", i+1, c.Action, c.Kind, c.Target, err)
 		}
 	}
-	if sr, ok := reg.(*StateRegistry); ok && len(sr.Pending()) > 0 {
+	if sr, ok := reg.(*ApplyRegistry); ok && len(sr.Pending()) > 0 {
 		return fmt.Errorf("plan: %d registrations could not be written to %s", len(sr.Pending()), sr.Path)
 	}
 	return nil
@@ -258,7 +258,14 @@ func (x *executor) run(c Change) error {
 		if err := x.host.EnsurePath(PathOp{Spec: *op.Path, Regenerate: op.Regenerate, ForceAdopt: op.ForceAdopt}, s); err != nil {
 			return err
 		}
-		return x.register(KindPath, op.Path.Path, ad.GUID{}, op.Adopt)
+		// A regenerated file is apply's own from now on.
+		return x.register(KindPath, op.Path.Path, ad.GUID{}, op.Adopt && !op.Regenerate)
+
+	case opInitDB:
+		if err := x.host.InitDatabase(op.Name, op.Path.DBKind); err != nil {
+			return err
+		}
+		return x.register(KindPath, op.Name, ad.GUID{}, false)
 
 	case opMoveAside:
 		return x.host.MoveAside(op.Name, ".preexisting-"+x.now().UTC().Format("20060102T150405Z"))

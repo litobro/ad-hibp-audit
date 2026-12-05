@@ -1,61 +1,67 @@
-Changes (29; [DA] needs Domain Admin):
+Changes (32; [DA] needs Domain Admin):
   1. create gmsa gmsa-hibp-sync$ [DA]
        in CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com; dNSHostName gmsa-hibp-sync.corp.contoso.com; AES only; may retrieve its password: PWAUDIT01$
   2. create gmsa gmsa-hibp-aud$ [DA]
        in CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com; dNSHostName gmsa-hibp-aud.corp.contoso.com; AES only; may retrieve its password: PWAUDIT01$, gmsa-hibp-aud$
   3. create path C:\ProgramData\adhibp
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>)(A;OIIO;FR;;;<gmsa-hibp-sync$>)(A;OIIO;FR;;;<gmsa-hibp-aud$>) (gMSAs traverse; new files readable by both)
-  4. create path C:\ProgramData\adhibp\state
+  4. create path C:\ProgramData\adhibp\admin
+       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (apply.db: SYSTEM and Administrators only)
+  5. create path C:\ProgramData\adhibp\state
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse only)
-  5. create path C:\ProgramData\adhibp\state\sync
-       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;<gmsa-hibp-aud$>) (state.db, relay.cursor, smtp.secret: sync modifies, audit reads)
-  6. create path C:\ProgramData\adhibp\state\audit
-       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;OICI;0x1200a9;;;<gmsa-hibp-sync$>) (audit.db: audit modifies, sync reads)
-  7. create path C:\ProgramData\adhibp\state\names.key
+  6. create path C:\ProgramData\adhibp\state\sync
+       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>) (state.db, relay.cursor, smtp.secret: sync only)
+  7. create path C:\ProgramData\adhibp\state\sync\state.db
+       empty state database, created by apply and recorded in apply.db
+  8. create path C:\ProgramData\adhibp\state\audit
+       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;;0x100020;;;<gmsa-hibp-sync$>) (audit.db: audit only; sync may traverse (it reads snapshot.json alone))
+  9. create path C:\ProgramData\adhibp\state\audit\audit.db
+       empty audit database, created by apply and recorded in apply.db
+ 10. create path C:\ProgramData\adhibp\state\names.key
        32 random bytes created with its ACL; O:BAD:PAI(A;;FR;;;<gmsa-hibp-sync$>)(A;;FR;;;<gmsa-hibp-aud$>) (32 random bytes; both gMSAs read, nobody else)
-  8. create path C:\ProgramData\adhibp\hashes
+ 11. create path C:\ProgramData\adhibp\hashes
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;<gmsa-hibp-aud$>) (sync writes, audit reads)
-  9. create path C:\ProgramData\adhibp\reports
+ 12. create path C:\ProgramData\adhibp\reports
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;OICI;0x1200a9;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;BA) (audit writes; sync and Administrators read)
- 10. create path C:\ProgramData\adhibp\events
+ 13. create path C:\ProgramData\adhibp\events
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse)
- 11. create path C:\ProgramData\adhibp\events\audit
+ 14. create path C:\ProgramData\adhibp\events\audit
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;OICI;0x1200a9;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;BA) (audit writes; sync and Administrators read)
- 12. create path C:\ProgramData\adhibp\spool
+ 15. create path C:\ProgramData\adhibp\spool
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse)
- 13. create path C:\ProgramData\adhibp\spool\sync
+ 16. create path C:\ProgramData\adhibp\spool\sync
        folder created with its ACL; O:BAD:PAI(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>) (sync only)
- 14. create path C:\ProgramData\adhibp\spool\audit
+ 17. create path C:\ProgramData\adhibp\spool\audit
        folder created with its ACL; O:BAD:PAI(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>) (audit only)
- 15. create group PSO-Baseline [DA]
+ 18. create group PSO-Baseline [DA]
        global security group CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com
- 16. create group PSO-Rotate [DA]
+ 19. create group PSO-Rotate [DA]
        global security group CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com
- 17. register ou OU=Staff,DC=corp,DC=contoso,DC=com
+ 20. register ou OU=Staff,DC=corp,DC=contoso,DC=com
        record objectGUID 000002a0-0000-0000-0000-000000000000 (no directory change)
- 18. create pso PSO-Baseline [DA]
+ 21. create pso PSO-Baseline [DA]
        precedence 20, min length 15, complexity false, history 24, max age never, min age 0, lockout 10 / 15m / 15m, reversible false; applies to PSO-Baseline
- 19. create pso PSO-Rotate [DA]
+ 22. create pso PSO-Rotate [DA]
        precedence 10, min length 15, complexity false, history 24, max age 14d, min age 0, lockout 10 / 15m / 15m, reversible false; applies to PSO-Rotate
- 20. grant ace domain head [DA]
+ 23. grant ace domain head [DA]
        DS-Replication-Get-Changes to gmsa-hibp-aud$ (OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
- 21. grant ace domain head [DA]
+ 24. grant ace domain head [DA]
        DS-Replication-Get-Changes-All to gmsa-hibp-aud$ (OA;;CR;1131f6ad-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
- 22. grant ace group PSO-Baseline
+ 25. grant ace group PSO-Baseline
        write member to gmsa-hibp-sync$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-sync$>)
- 23. grant ace group PSO-Rotate
+ 26. grant ace group PSO-Rotate
        write member to gmsa-hibp-aud$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-aud$>)
- 24. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+ 27. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
        write pwdLastSet on descendant users to gmsa-hibp-aud$ (OA;CIIO;WP;bf967a0a-0de6-11d0-a285-00aa003049e2;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
- 25. create eventlog Application/adhibp
+ 28. create eventlog Application/adhibp
        register the Event Log source
- 26. grant logon-right gmsa-hibp-sync$
+ 29. grant logon-right gmsa-hibp-sync$
        Log on as a service (SeServiceLogonRight), local policy
- 27. grant logon-right gmsa-hibp-aud$
+ 30. grant logon-right gmsa-hibp-aud$
        Log on as a service (SeServiceLogonRight), local policy
- 28. create service adhibp-sync
+ 31. create service adhibp-sync
        start auto-delayed; account CORP\gmsa-hibp-sync$; command "C:\Program Files\adhibp\adhibp.exe" service sync --status-group S-1-5-21-1000-2000-3000-1102; recovery restart 1m, restart 5m, restart 15m (reset 1d)
- 29. create service adhibp-audit
+ 32. create service adhibp-audit
        start demand; account CORP\gmsa-hibp-aud$; command "C:\Program Files\adhibp\adhibp.exe" service audit; recovery restart 1m, restart 5m, restart 15m (reset 1d); sddl D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;<gmsa-hibp-sync$>)
 
 Warnings (1):

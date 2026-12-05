@@ -60,10 +60,12 @@ type GroupInfo struct {
 	AdminCount bool
 }
 
-// PrivilegedRIDs are the RIDs of groups whose membership is tier 0: Domain
-// Admins, Schema Admins, Enterprise Admins, Administrators, Server
-// Operators, Print Operators, Backup Operators.
-var PrivilegedRIDs = map[uint32]bool{512: true, 518: true, 519: true, 544: true, 548: true, 549: true, 551: true}
+// PrivilegedRIDs are the RIDs of groups whose membership is tier 0:
+// Domain Admins (512), Schema Admins (518), Enterprise Admins (519), Group
+// Policy Creator Owners (520), Administrators (544), Account Operators
+// (548), Server Operators (549), Print Operators (550) and Backup Operators
+// (551). DnsAdmins has no well-known RID; plan resolves it by name.
+var PrivilegedRIDs = map[uint32]bool{512: true, 518: true, 519: true, 520: true, 544: true, 548: true, 549: true, 550: true, 551: true}
 
 // IsPrivilegedSID reports whether sid ends in a privileged RID.
 func IsPrivilegedSID(sid string) bool {
