@@ -33,6 +33,14 @@ func isEnforcement(a Action) bool {
 	return a == Flag || a == FlagNoGrace || a == EnforceRetry || a == Adopt
 }
 
+// isRemoval reports whether a decision only removes: a clear or close
+// (including a deleted account's close) takes the account out of the
+// rotate group and closes its flag. Removals run in every mode on a
+// complete run (I-5); nothing else writes outside enforced mode.
+func isRemoval(a *account) bool {
+	return a.dec.Action == Clear || a.dec.Action == Close || a.deleted
+}
+
 // isNewFlag reports whether a decision would create a new flag: Flag or
 // FlagNoGrace with no open ledger row. Retries and adoptions are not new.
 func isNewFlag(a *account) bool {
@@ -41,7 +49,10 @@ func isNewFlag(a *account) bool {
 
 // apply carries out the decisions under the enforcement mode (section 6.5).
 // Outside enforced mode it emits the same events with mode=report-only and
-// makes no directory or ledger writes.
+// writes only removals: on a complete run, clears and closes still remove
+// the account from the rotate group and close its flag, so turning
+// enforcement off releases users who changed to a clean password. Their
+// 1101 carries outcome=applied.
 func (r *runner) apply() error {
 	if r.inGroup == nil {
 		return nil // rotate group unreadable: no decisions were made
@@ -75,7 +86,7 @@ func (r *runner) apply() error {
 		case (d.Action == Clear || a.deleted) && r.partial:
 			a.outcome = outDeferred // a partial run never clears or closes deleted accounts
 			continue
-		case !enforcing:
+		case !enforcing && !isRemoval(a):
 			a.outcome = outDryRun
 			r.emitDecision(a, false, nil)
 			continue
@@ -231,7 +242,8 @@ func (r *runner) hypotheticalBreaker() error {
 	return nil
 }
 
-// enforce performs one decision's writes in enforced mode (ruling 5).
+// enforce performs one decision's writes (ruling 5): every action in
+// enforced mode, removals only (Clear, Close) in the other modes.
 func (r *runner) enforce(a *account) error {
 	switch a.dec.Action {
 	case Flag, EnforceRetry:
@@ -267,7 +279,12 @@ func (r *runner) enforce(a *account) error {
 		if a.dec.Action == Clear {
 			r.sum.Cleared++
 		}
-		r.emitDecision(a, true, nil)
+		var extra map[string]string
+		if r.mode != state.ModeEnforced {
+			// mode=report-only alone would read as a dry run.
+			extra = map[string]string{"outcome": outApplied}
+		}
+		r.emitDecision(a, true, extra)
 	}
 	return nil
 }

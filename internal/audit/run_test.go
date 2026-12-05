@@ -460,40 +460,69 @@ func TestVersionOlder(t *testing.T) {
 
 // --- modes (ruling 6) ---
 
-func TestRunReportOnlyNoWrites(t *testing.T) {
-	e := newEnv(t)
-	b := e.addUser(true, 90*24*time.Hour, nil)
-	old := e.addUser(false, time.Hour, nil) // changed since flag, clean: a clear in enforced mode
-	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
-	gone := ad.GUID{0x02, 0x99}
-	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
-		t.Fatal(err)
-	}
+// Outside enforced mode the only writes are removals (I-5): a complete
+// run still clears clean flagged users and closes deleted accounts' flags,
+// but never flags, resets or adds anyone.
+func TestRunReportOnlyWritesOnlyRemovals(t *testing.T) {
+	for _, mode := range []state.Mode{state.ModeReportOnly, state.ModeAuto} {
+		e := newEnv(t)
+		if mode != state.ModeReportOnly {
+			e.setMode(mode, 0)
+		}
+		b := e.addUser(true, 90*24*time.Hour, nil)
+		old := e.addUser(false, time.Hour, nil) // changed since flag, clean
+		e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+		gone := ad.GUID{0x02, 0x99}
+		if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+			t.Fatal(err)
+		}
 
-	s := e.mustRun(Nightly)
-	if len(e.dir.Calls) != 0 {
-		t.Fatalf("report-only wrote to the directory: %v", e.dir.Calls)
-	}
-	ev := e.bus.byID(events.EvFlagged)
-	if len(ev) != 1 || ev[0].Account != b.SAM || ev[0].Fields["mode"] != "report-only" {
-		t.Fatalf("1100 events = %+v", ev)
-	}
-	for _, c := range e.bus.byID(events.EvCleared) {
-		if c.Fields["mode"] != "report-only" {
-			t.Fatalf("1101 without mode=report-only: %+v", c)
+		s := e.mustRun(Nightly)
+		for _, c := range e.dir.Calls {
+			if !strings.HasPrefix(c, "remove:") {
+				t.Fatalf("%s: wrote more than removals: %v", mode, e.dir.Calls)
+			}
+		}
+		ev := e.bus.byID(events.EvFlagged)
+		if len(ev) != 1 || ev[0].Account != b.SAM || ev[0].Fields["mode"] != "report-only" {
+			t.Fatalf("%s: 1100 events = %+v", mode, ev)
+		}
+		if f := e.flagOf(b.GUID); f != nil || e.members()[b.GUID] {
+			t.Fatalf("%s: new breach was flagged: %+v", mode, f)
+		}
+		if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusClosed || f.CloseReason != "clean" || e.members()[old.GUID] {
+			t.Fatalf("%s: clean flagged user not released: %+v", mode, f)
+		}
+		if f := e.flagOf(gone); f == nil || f.Status != state.StatusClosed || f.CloseReason != "deleted" {
+			t.Fatalf("%s: deleted account's flag not closed: %+v", mode, f)
+		}
+		cl := e.bus.byID(events.EvCleared)
+		if len(cl) != 2 {
+			t.Fatalf("%s: 1101 events = %+v", mode, cl)
+		}
+		for _, c := range cl {
+			if c.Fields["outcome"] != "applied" {
+				t.Fatalf("%s: 1101 without outcome=applied: %+v", mode, c)
+			}
+		}
+		if s.Flagged != 0 || s.Cleared != 1 || s.Breached != 1 || !s.Clean {
+			t.Fatalf("%s: summary = %+v", mode, s)
 		}
 	}
-	if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusFlagged {
-		t.Fatalf("report-only cleared a flag: %+v", f)
+}
+
+func TestRunReportOnlyPartialNoClears(t *testing.T) {
+	e := newEnv(t)
+	bad := e.addUser(false, 90*24*time.Hour, nil)
+	e.repl.fail[bad.GUID] = true
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	s := e.mustRun(Nightly)
+	if !s.Partial || len(e.dir.Calls) != 0 {
+		t.Fatalf("partial report-only run wrote: %v (%+v)", e.dir.Calls, s)
 	}
-	if f := e.flagOf(gone); f == nil || f.Status != state.StatusFlagged {
-		t.Fatalf("report-only closed a deleted account's flag: %+v", f)
-	}
-	if f := e.flagOf(b.GUID); f != nil {
-		t.Fatalf("report-only wrote a ledger row: %+v", f)
-	}
-	if s.Flagged != 0 || s.Cleared != 0 || s.Breached != 1 || !s.Clean {
-		t.Fatalf("summary = %+v", s)
+	if f := e.flagOf(old.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[old.GUID] {
+		t.Fatalf("partial report-only run cleared: %+v", f)
 	}
 }
 
