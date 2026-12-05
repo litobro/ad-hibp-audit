@@ -385,7 +385,9 @@ func (e *emitter) op(op *Op) error {
 			e.v(op.Path.Path), psq(string(op.Path.Init)), e.v(op.Path.SDDL), psBool(op.Regenerate), psBool(op.ForceAdopt))
 	case opInitDB:
 		fmt.Fprintf(e, "# %s is created by adhibp apply, which records it in apply.db; a database\n"+
-			"# it did not record is moved aside. Run adhibp apply before starting the services.\n", e.comment(op.Name))
+			"# it did not record is kept only if it passes the trust checks. Run adhibp apply before starting the services.\n", e.comment(op.Name))
+	case opAdoptFile:
+		fmt.Fprintf(e, "# Registry only (no change here): adhibp apply records %s, which passed its trust checks, as kept.\n", e.comment(op.Name))
 	case opMoveAside:
 		fmt.Fprintf(e, "Move-AdhibpAside -Path %s\n", e.v(op.Name))
 	case opLogonRight:

@@ -48,6 +48,9 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 	if p.ForceAdopt != opts.ForceAdopt {
 		return fmt.Errorf("%w (the plan was made with force-adopt=%t, apply was given %t)", ErrStalePlan, p.ForceAdopt, opts.ForceAdopt)
 	}
+	if p.ResetLedger != opts.ResetLedger {
+		return fmt.Errorf("%w (the plan was made with reset-ledger=%t, apply was given %t)", ErrStalePlan, p.ResetLedger, opts.ResetLedger)
+	}
 	fresh, m, err := build(ctx, cfg, cfgHash, d, reg, host, opts)
 	if err != nil {
 		return err
@@ -279,6 +282,18 @@ func (x *executor) run(c Change) error {
 		}
 		return x.register(KindPath, op.Name, ad.GUID{}, false)
 
+	case opAdoptFile:
+		// Planning again just before this re-ran the full trust check; the
+		// file must still be there, no link, with a trusted owner.
+		info, err := x.host.PathInfo(op.Name)
+		if err != nil {
+			return err
+		}
+		if !info.Exists || info.Reparse || !trustedOwner(info.Owner) {
+			return fmt.Errorf("%w: %s changed since it was planned; run plan again", ErrUntrustedPath, op.Name)
+		}
+		return x.register(KindPath, op.Name, ad.GUID{}, true)
+
 	case opMoveAside:
 		if err := x.host.MoveAside(op.Name, ".preexisting-"+x.now().UTC().Format("20060102T150405Z")); err != nil {
 			return err
@@ -410,10 +425,27 @@ func ReadFile(path string) (*Plan, error) {
 	return &p, nil
 }
 
-// Render writes the plan for people: numbered changes, Domain Admin marks,
-// then warnings.
+// ResetsLedger lists the existing service data files (audit.db, state.db,
+// relay.cursor, smtp.secret) the plan moves aside under --reset-ledger.
+func (p *Plan) ResetsLedger() []string {
+	var out []string
+	for _, c := range p.Changes {
+		if c.Op != nil && c.Op.Type == opMoveAside && c.Op.Ledger {
+			out = append(out, c.Op.Name)
+		}
+	}
+	return out
+}
+
+// Render writes the plan for people: a banner if it discards the audit
+// ledger, numbered changes, Domain Admin marks, then warnings.
 func (p *Plan) Render(w io.Writer) error {
 	var b strings.Builder
+	for _, f := range p.ResetsLedger() {
+		if strings.HasSuffix(f, `\audit.db`) {
+			fmt.Fprintf(&b, "!!! --reset-ledger: this plan moves %s aside and starts a new ledger:\n!!! %s.\n\n", f, AuditResetWarning)
+		}
+	}
 	if len(p.Changes) == 0 {
 		b.WriteString("No changes.\n")
 	} else {

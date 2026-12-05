@@ -26,17 +26,18 @@ func Apply(args []string, out, errOut io.Writer) int { return runApply(args, def
 func runApply(args []string, e *env) int {
 	var c common
 	var ps1 string
-	var force bool
+	var force, reset bool
 	fs := e.newFlags("apply")
 	c.add(fs, true)
 	fs.StringVar(&ps1, "emit-ps1", "", "write an idempotent PowerShell script of the plan instead of applying it")
 	fs.BoolVar(&force, "force-adopt", false, "adopt managed paths whose owner is not SYSTEM or Administrators")
+	fs.BoolVar(&reset, "reset-ledger", false, "move aside service data files (audit.db, state.db, relay.cursor, smtp.secret) that fail the trust checks; discards the audit ledger (event 1900 reset_ledger)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return 2
 	}
 	if len(pos) > 1 {
-		return e.finish("apply", usagef("usage: adhibp apply [planfile] [--emit-ps1 out.ps1] -m <reason>"))
+		return e.finish("apply", usagef("usage: adhibp apply [planfile] [--emit-ps1 out.ps1] [--force-adopt] [--reset-ledger] -m <reason>"))
 	}
 	var reason string
 	if ps1 == "" { // emitting a script changes nothing
@@ -62,11 +63,12 @@ func runApply(args []string, e *env) int {
 	if err != nil {
 		return e.finish("apply", err)
 	}
+	opts := plan.Options{ForceAdopt: force, ResetLedger: reset}
 	var p *plan.Plan
 	if len(pos) == 1 {
 		p, err = plan.ReadFile(pos[0])
 	} else {
-		p, err = plan.BuildWith(ctx, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force})
+		p, err = plan.BuildWith(ctx, cfg, hash, adm, reg, host, opts)
 	}
 	if err != nil {
 		return e.finish("apply", hintRegistry(err))
@@ -78,10 +80,17 @@ func runApply(args []string, e *env) int {
 		fmt.Fprintf(e.out, "wrote %s (%d changes); it changes nothing until run\n", ps1, len(p.Changes))
 		return 0
 	}
-	if err := plan.ApplyWith(ctx, p, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force}); err != nil {
-		if !errors.Is(err, plan.ErrStalePlan) && !errors.Is(err, plan.ErrUntrustedRegistry) && !errors.Is(err, plan.ErrRegistryUnusable) {
+	// The plan applied is the same as p (ApplyWith refuses otherwise), so
+	// p says whether this apply discards service data files.
+	resets := len(p.ResetsLedger()) > 0
+	if err := plan.ApplyWith(ctx, p, cfg, hash, adm, reg, host, opts); err != nil {
+		if !errors.Is(err, plan.ErrStalePlan) && !errors.Is(err, plan.ErrUntrustedRegistry) && !errors.Is(err, plan.ErrRegistryUnusable) &&
+			!errors.Is(err, plan.ErrLedgerReset) {
 			// Changes may already have been made before the failure.
 			e.adminAction("apply", reason, "outcome", "partial")
+			if resets {
+				e.adminAction("reset_ledger", reason, "outcome", "partial")
+			}
 		}
 		if errors.Is(err, plan.ErrStalePlan) {
 			fmt.Fprintln(e.errOut, "hint: the directory, host or config changed since the plan was made. If the services are already running, the sync service can change group whenChanged between plan and apply; run plan again, then apply.")
@@ -89,6 +98,9 @@ func runApply(args []string, e *env) int {
 		return e.finish("apply", hintRegistry(err))
 	}
 	e.adminAction("apply", reason)
+	if resets {
+		e.adminAction("reset_ledger", reason)
+	}
 	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
 	return 0
 }

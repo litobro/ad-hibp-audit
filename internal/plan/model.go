@@ -62,6 +62,10 @@ var (
 	ErrPrecedenceTie = errors.New("plan: PSO precedence conflict")
 	// ErrUntrustedRegistry means apply.db failed the trust check.
 	ErrUntrustedRegistry = errors.New("plan: apply.db is not trusted")
+	// ErrLedgerReset means plan would have to move aside an existing service
+	// data file (the audit ledger, the sync state, the relay cursor or the
+	// SMTP secret), which needs --reset-ledger.
+	ErrLedgerReset = errors.New("plan: refusing to discard the ledger")
 	// ErrKDSMissing stops apply until a KDS root key exists.
 	ErrKDSMissing = errors.New("plan: no KDS root key: run Add-KdsRootKey -EffectiveImmediately on a domain controller and wait 10 hours before apply")
 )

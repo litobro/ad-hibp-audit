@@ -195,14 +195,14 @@ Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXHN5bmM=') -Init 'd
 
 # --- 7. create path C:\ProgramData\adhibp\state\sync\state.db
 # C:\ProgramData\adhibp\state\sync\state.db is created by adhibp apply, which records it in apply.db; a database
-# it did not record is moved aside. Run adhibp apply before starting the services.
+# it did not record is kept only if it passes the trust checks. Run adhibp apply before starting the services.
 
 # --- 8. create path C:\ProgramData\adhibp\state\audit
 Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXGF1ZGl0') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTtPSUNJOzB4MTMwMWJmOzs7e2F1ZGl0fSkoQTs7MHgxMDAwMjA7Ozt7c3luY30p') -Regenerate $false -ForceAdopt $false
 
 # --- 9. create path C:\ProgramData\adhibp\state\audit\audit.db
 # C:\ProgramData\adhibp\state\audit\audit.db is created by adhibp apply, which records it in apply.db; a database
-# it did not record is moved aside. Run adhibp apply before starting the services.
+# it did not record is kept only if it passes the trust checks. Run adhibp apply before starting the services.
 
 # --- 10. create path C:\ProgramData\adhibp\state\names.key
 Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXG5hbWVzLmtleQ==') -Init 'random32' -Sddl (D 'TzpCQUQ6UEFJKEE7O0ZSOzs7e3N5bmN9KShBOztGUjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false

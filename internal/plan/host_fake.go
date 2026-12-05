@@ -150,7 +150,8 @@ func (h *FakeHost) InitDatabase(path string, kind DBKind, seedMode string) error
 		return errors.New("fake host: database exists")
 	}
 	h.nextID++
-	h.Paths[path] = FakePath{ID: h.nextID}
+	// Created owned by Administrators, inheriting its folder's ACL.
+	h.Paths[path] = FakePath{ID: h.nextID, SDDL: "O:S-1-5-32-544D:"}
 	before := h.observe(path)
 	race := h.InitRace
 	h.mu.Unlock()

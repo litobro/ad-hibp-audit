@@ -15,11 +15,12 @@ func Plan(args []string, out, errOut io.Writer) int { return runPlan(args, defau
 func runPlan(args []string, e *env) int {
 	var c common
 	var outFile string
-	var force bool
+	var force, reset bool
 	fs := e.newFlags("plan")
 	c.add(fs, false)
 	fs.StringVar(&outFile, "out", "", "save the plan to this file for apply")
 	fs.BoolVar(&force, "force-adopt", false, "plan to adopt managed paths whose owner is not SYSTEM or Administrators")
+	fs.BoolVar(&reset, "reset-ledger", false, "plan to move aside service data files (audit.db, state.db, relay.cursor, smtp.secret) that fail the trust checks; discards the audit ledger")
 	if _, err := parse(fs, args); err != nil {
 		return 2
 	}
@@ -41,7 +42,7 @@ func runPlan(args []string, e *env) int {
 	if err != nil {
 		return e.finish("plan", err)
 	}
-	p, err := plan.BuildWith(ctx, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force})
+	p, err := plan.BuildWith(ctx, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force, ResetLedger: reset})
 	if err != nil {
 		return e.finish("plan", err)
 	}
@@ -53,7 +54,14 @@ func runPlan(args []string, e *env) int {
 		if err := p.WriteFile(outFile); err != nil {
 			return e.finish("plan", err)
 		}
-		fmt.Fprintf(e.out, "plan saved to %s; apply it with: adhibp apply %s -m <reason>\n", outFile, outFile)
+		flags := ""
+		if force {
+			flags += " --force-adopt"
+		}
+		if reset {
+			flags += " --reset-ledger"
+		}
+		fmt.Fprintf(e.out, "plan saved to %s; apply it with: adhibp apply %s%s -m <reason>\n", outFile, outFile, flags)
 	}
 	return 0
 }

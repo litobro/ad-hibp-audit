@@ -167,7 +167,16 @@ func TestAdoptedFolderContentsMovedAsideAndKeyRegenerated(t *testing.T) {
 	e.host.Paths[sync+`\state.db-journal`] = FakePath{}
 	e.host.Paths[sync+`\relay.cursor`] = FakePath{}
 	e.host.Paths[root+`\state\names.key`] = FakePath{Generation: 1}
-	p := e.build(t)
+	// state.db and relay.cursor fail the trust checks (explicit entries):
+	// replacing them needs --reset-ledger.
+	if _, err := buildWith(e, Options{}); !errors.Is(err, ErrLedgerReset) {
+		t.Fatalf("plan without --reset-ledger: err = %v", err)
+	}
+	opts := Options{ResetLedger: true}
+	p, err := buildWith(e, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if c := find(p, "path", "move-aside", sync+`\state.db`); c == nil {
 		t.Fatalf("state.db not moved aside: %+v", p.Changes)
 	}
@@ -189,7 +198,7 @@ func TestAdoptedFolderContentsMovedAsideAndKeyRegenerated(t *testing.T) {
 	if c := find(p, "path", "regenerate", root+`\state\names.key`); c == nil || !c.Op.Regenerate {
 		t.Fatal("names.key not regenerated")
 	}
-	if err := e.apply(t, p); err != nil {
+	if err := ApplyWith(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host, opts); err != nil {
 		t.Fatal(err)
 	}
 	var moved int
@@ -209,8 +218,8 @@ func TestAdoptedFolderContentsMovedAsideAndKeyRegenerated(t *testing.T) {
 	}
 }
 
-// TestDatabaseProvenance: only a database apply created and recorded in
-// apply.db, with a trusted owner, is kept.
+// TestDatabaseProvenance: a database apply.db records is kept while its
+// owner is trusted; one that fails that needs --reset-ledger to be replaced.
 func TestDatabaseProvenance(t *testing.T) {
 	db := `C:\ProgramData\adhibp\state\audit\audit.db`
 	t.Run("side file without main", func(t *testing.T) {
@@ -237,7 +246,13 @@ func TestDatabaseProvenance(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.host.Paths[db] = FakePath{Owner: "S-1-5-21-1000-2000-3000-1500"}
-		p := e.build(t)
+		if _, err := buildWith(e, Options{}); !errors.Is(err, ErrLedgerReset) {
+			t.Fatalf("plan without --reset-ledger: err = %v", err)
+		}
+		p, err := buildWith(e, Options{ResetLedger: true})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if c := find(p, "path", "move-aside", db); c == nil || !strings.Contains(c.Detail, "owned by") {
 			t.Fatalf("%+v", p.Changes)
 		}

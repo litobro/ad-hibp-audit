@@ -207,7 +207,7 @@ func TestInitDatabaseRaceDecision(t *testing.T) {
 }
 
 // TestInitRaceNotRecorded: a failed init is not recorded, so the next plan
-// moves the file aside.
+// does not keep the file (it needs --reset-ledger to move it aside).
 func TestInitRaceNotRecorded(t *testing.T) {
 	e := newEnv(t)
 	e.host.InitRace = func(h *FakeHost, path string) {
@@ -221,7 +221,12 @@ func TestInitRaceNotRecorded(t *testing.T) {
 		t.Fatalf("apply err = %v", err)
 	}
 	e.host.InitRace = nil
-	p, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host)
+	// The planted journal fails the trust checks: the file is neither kept
+	// nor replaced without --reset-ledger.
+	if _, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host); !errors.Is(err, ErrLedgerReset) {
+		t.Fatalf("plan: err = %v", err)
+	}
+	p, err := BuildWith(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host, Options{ResetLedger: true})
 	if err != nil {
 		t.Fatal(err)
 	}

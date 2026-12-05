@@ -110,11 +110,14 @@ type PathSpec struct {
 	SDDL string `json:"sddl"`
 	// Note says why the ACL is what it is (shown in the plan).
 	Note string `json:"note,omitempty"`
-	// Contents names files in this folder that apply moves aside when it
-	// adopts a folder it did not create: their writer is unknown.
+	// Contents names service data files in this folder. When apply adopts
+	// a folder it did not record, each is kept if it passes the trust
+	// checks (owner trusted or the folder's gMSA), else moved aside only
+	// with --reset-ledger.
 	Contents []string `json:"contents,omitempty"`
 	// DB is the database in this folder. apply creates it and records it in
-	// apply.db; one it did not record is moved aside with its side files.
+	// apply.db; one it did not record is adopted if it passes the trust
+	// checks, else moved aside with its side files only with --reset-ledger.
 	DB     string `json:"db,omitempty"`
 	DBKind DBKind `json:"db_kind,omitempty"`
 }

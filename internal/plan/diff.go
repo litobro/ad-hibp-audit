@@ -26,6 +26,8 @@ type Plan struct {
 	DC string `json:"dc"`
 	// ForceAdopt records --force-adopt; apply must be given the same.
 	ForceAdopt bool `json:"force_adopt,omitempty"`
+	// ResetLedger records --reset-ledger; apply must be given the same.
+	ResetLedger bool `json:"reset_ledger,omitempty"`
 	// SyncGMSA and AuditGMSA (sAMAccountNames) resolve the {sync} and
 	// {audit} tokens in ACL templates.
 	SyncGMSA  string   `json:"sync_gmsa"`
@@ -42,6 +44,11 @@ type Options struct {
 	// ForceAdopt lets plan adopt managed paths that already exist with an
 	// owner other than SYSTEM, Administrators or TrustedInstaller.
 	ForceAdopt bool
+	// ResetLedger lets plan move aside service data files (audit.db,
+	// state.db, relay.cursor, smtp.secret) that exist, are not recorded in
+	// apply.db and fail the trust checks. Without it plan refuses
+	// (ErrLedgerReset): moving them aside discards the audit ledger.
+	ResetLedger bool
 }
 
 // Change is one step. Op carries what apply and --emit-ps1 need.
@@ -69,6 +76,7 @@ const (
 	opEventSource    = "eventsource"
 	opPath           = "path"
 	opMoveAside      = "move-aside"
+	opAdoptFile      = "adopt-file"
 	opInitDB         = "init-db"
 	opLogonRight     = "logon-right"
 	opService        = "service"
@@ -97,6 +105,9 @@ type Op struct {
 	Account     string          `json:"account,omitempty"`
 	// Mode is the enforcement mode a new audit database is seeded with.
 	Mode string `json:"mode,omitempty"`
+	// Ledger marks a move-aside that discards an existing service data file
+	// (--reset-ledger).
+	Ledger bool `json:"ledger,omitempty"`
 }
 
 // Build compares the config with the directory and host and returns the
@@ -124,7 +135,7 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, Changes: df.changes,
+	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, ResetLedger: opts.ResetLedger, Changes: df.changes,
 		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
 		Warnings: append(m.warnings, df.warnings...)}, m, nil
 }
@@ -192,6 +203,9 @@ type differ struct {
 	pending    map[string]bool    // lower DN of objects this plan creates
 	changes    []Change
 	warnings   []string
+	// refused lists service data files that can be neither kept nor, without
+	// --reset-ledger, moved aside.
+	refused []string
 }
 
 func (df *differ) add(c Change) { df.changes = append(df.changes, c) }
@@ -251,6 +265,13 @@ func (df *differ) run() error {
 		if err := s(); err != nil {
 			return err
 		}
+	}
+	if len(df.refused) > 0 {
+		return fmt.Errorf("%w: these files exist but fail the trust checks, so they cannot be kept; "+
+			"replacing them would discard what they hold:\n  - %s\n"+
+			"Fix them by hand and plan again (if a -wal or -shm file is the problem, stop the adhibp services first: SQLite removes them on close), "+
+			"or plan and apply with --reset-ledger -m <reason> to move them aside and start new ones",
+			ErrLedgerReset, strings.Join(df.refused, "\n  - "))
 	}
 	return nil
 }
@@ -329,29 +350,50 @@ func checkRegistry(host Host) (registryTrust, error) {
 		return t, nil
 	}
 	for _, f := range files {
-		name := f.path[strings.LastIndex(f.path, `\`)+1:]
-		switch {
-		case !trustedOwner(f.info.Owner):
-			t.reason = name + " owned by " + f.info.Owner
-		case f.info.NullDACL:
-			t.reason = name + " has a NULL DACL"
-		case len(f.info.Writers) > 0:
-			t.reason = name + " is writable by " + strings.Join(f.info.Writers, ", ")
-		default:
-			wantFile, err := host.NormalizeSDDL("O:" + f.info.Owner + "D:")
-			if err != nil {
-				return t, err
-			}
-			if f.info.SDDL != wantFile {
-				t.reason = name + " has explicit ACL entries"
-			}
-		}
-		if t.reason != "" {
-			return t, nil
+		if t.reason, err = fileProblem(host, baseName(f.path), f.info, none, none); err != nil || t.reason != "" {
+			return t, err
 		}
 	}
 	t.trusted = true
 	return t, nil
+}
+
+func none(string) bool { return false }
+
+func baseName(path string) string { return path[strings.LastIndex(path, `\`)+1:] }
+
+// fileProblem is the direct trust check of an existing file, the one
+// checkRegistry applies to apply.db: not a reparse point, a trusted owner
+// (or one ownerOK accepts), a real DACL, no writer but those writerOK
+// accepts (inherited entries included), and no explicit entries: only what
+// its folder, whose protected DACL apply sets, passes down. It returns ""
+// when the file passes, otherwise why not.
+func fileProblem(host Host, name string, info PathInfo, ownerOK, writerOK func(sid string) bool) (string, error) {
+	switch {
+	case info.Reparse:
+		return name + " is a reparse point", nil
+	case !trustedOwner(info.Owner) && !ownerOK(info.Owner):
+		return name + " owned by " + info.Owner, nil
+	case info.NullDACL:
+		return name + " has a NULL DACL", nil
+	}
+	var bad []string
+	for _, w := range info.Writers {
+		if !writerOK(w) {
+			bad = append(bad, w)
+		}
+	}
+	if len(bad) > 0 {
+		return name + " is writable by " + strings.Join(bad, ", "), nil
+	}
+	want, err := host.NormalizeSDDL("O:" + info.Owner + "D:")
+	if err != nil {
+		return "", err
+	}
+	if info.SDDL != want {
+		return name + " has explicit ACL entries", nil
+	}
+	return "", nil
 }
 
 // distrust ignores apply.db without reading it: the first changes fix
@@ -380,6 +422,61 @@ func (df *differ) moveAside(path, why string) {
 	df.add(Change{Kind: "path", Action: "move-aside", Target: path,
 		Detail: why + ": renamed to *.preexisting-<timestamp> with any -wal, -shm and -journal",
 		Op:     &Op{Type: opMoveAside, Name: path}})
+}
+
+// ledgerLoss says what moving a service data file aside discards.
+func ledgerLoss(path string) string {
+	switch baseName(path) {
+	case "audit.db":
+		return "the audit ledger: flags, exceptions, offences and the enforcement mode"
+	case "state.db":
+		return "the sync state"
+	case "relay.cursor":
+		return "the relay position: events already relayed are sent again or skipped"
+	case "smtp.secret":
+		return "the SMTP password: alert email stops until it is set again"
+	}
+	return "service data"
+}
+
+// AuditResetWarning is the warning a plan that moves audit.db aside carries.
+const AuditResetWarning = "this discards flags, exceptions, offences and the enforcement mode"
+
+// ledgerFile decides an existing service data file that apply.db does not
+// record as kept: it is kept if problem is empty; otherwise it is moved
+// aside with --reset-ledger, and refused without it.
+func (df *differ) ledgerFile(path, problem string) {
+	if problem == "" {
+		return
+	}
+	if !df.opts.ResetLedger {
+		df.refused = append(df.refused, fmt.Sprintf("%s: %s (it holds %s)", path, problem, ledgerLoss(path)))
+		return
+	}
+	if baseName(path) == "audit.db" {
+		df.warn("--reset-ledger: %s is moved aside and a new one created with the config's mode (%s): %s", path, df.m.SeedMode, AuditResetWarning)
+	} else {
+		df.warn("--reset-ledger: %s is moved aside: this discards %s", path, ledgerLoss(path))
+	}
+	df.add(Change{Kind: "path", Action: "move-aside", Target: path,
+		Detail: "--reset-ledger (" + problem + "): renamed to *.preexisting-<timestamp> with any -wal, -shm and -journal",
+		Op:     &Op{Type: opMoveAside, Name: path, Ledger: true}})
+}
+
+// serviceSID is the SID of the gMSA that writes the files in folder p ("" if
+// unknown or none).
+func (df *differ) serviceSID(p PathSpec) string {
+	switch {
+	case p.DBKind == DBState:
+		return df.sids[strings.ToLower(df.m.Identities[0].SAM)]
+	case p.DBKind == DBAudit:
+		return df.sids[strings.ToLower(df.m.Identities[1].SAM)]
+	}
+	return ""
+}
+
+func isSID(sid string) func(string) bool {
+	return func(s string) bool { return sid != "" && strings.EqualFold(s, sid) }
 }
 
 func (df *differ) kds() error {
@@ -874,9 +971,11 @@ var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes
 // with its descriptor in one step. An existing one must not be a reparse
 // point, and must be owned by SYSTEM, Administrators or TrustedInstaller
 // unless --force-adopt. A path apply.db does not record as apply's is
-// adopted: names.key is regenerated and the folder's contents are moved
-// aside, since their writer is unknown. Each folder's ACL is planned before
-// anything inside it is moved.
+// adopted: names.key is regenerated, and the service data files in the
+// folder (relay.cursor, smtp.secret; databases in database) are kept if
+// they pass the direct trust checks, otherwise moved aside only with
+// --reset-ledger. Each folder's ACL is planned before anything inside it
+// is moved.
 func (df *differ) paths() error {
 	for _, p := range df.m.Paths {
 		if p.Path == adminDir(df.host.Root()) && df.adminFixed {
@@ -930,20 +1029,30 @@ func (df *differ) paths() error {
 					Op: &Op{Type: opPath, Path: &spec, Regenerate: regenerate, ForceAdopt: untrusted, Adopt: adopt}})
 			}
 			if adopt {
+				// The service writes these files under its own gMSA, so that
+				// owner is accepted; anything else must pass as apply.db does.
+				svc := df.serviceSID(p)
 				for _, c := range p.Contents {
 					f := p.Path + `\` + c
 					fi, err := df.host.PathInfo(f)
 					if err != nil {
 						return fmt.Errorf("plan: %s: %w", f, err)
 					}
-					if fi.Exists {
-						df.moveAside(f, "found in a folder apply did not create")
+					if !fi.Exists {
+						continue
 					}
+					problem := "its folder is owned by " + info.Owner
+					if !untrusted {
+						if problem, err = fileProblem(df.host, c, fi, isSID(svc), isSID(svc)); err != nil {
+							return err
+						}
+					}
+					df.ledgerFile(f, problem)
 				}
 			}
 		}
 		if p.DB != "" {
-			if err := df.database(p); err != nil {
+			if err := df.database(p, info.Exists && !trustedOwner(info.Owner)); err != nil {
 				return err
 			}
 		}
@@ -951,17 +1060,15 @@ func (df *differ) paths() error {
 	return nil
 }
 
-// created reports whether apply.db records path as created (not adopted)
-// by apply.
-func (df *differ) created(path string) bool {
-	o := df.registered(KindPath, path)
-	return o != nil && !o.Adopted
-}
-
-// database plans one service database. Only a file apply created, and
-// recorded in apply.db, with a trusted owner, is kept; anything else (the
-// main file or any side file) is moved aside and a new database created.
-func (df *differ) database(p PathSpec) error {
+// database plans one service database. A file apply.db records (as
+// created by apply, or adopted by a plan that found it trusted) is kept
+// while its owner is trusted. A file it does not record (apply.db lost,
+// distrusted or never written) is adopted and kept if it and its side
+// files pass the direct trust checks (fileProblem; side files must have a
+// trusted owner, as checkInit requires of SQLite's own). Otherwise it can
+// be replaced only with --reset-ledger, which moves it aside; side files
+// with no database hold no ledger and are moved aside without it.
+func (df *differ) database(p PathSpec, folderForced bool) error {
 	db := p.Path + `\` + p.DB
 	info, err := df.host.PathInfo(db)
 	if err != nil {
@@ -970,23 +1077,53 @@ func (df *differ) database(p PathSpec) error {
 	if info.Exists && info.Reparse {
 		return fmt.Errorf("%w: %s is a reparse point; remove it", ErrUntrustedPath, db)
 	}
-	if info.Exists && df.created(db) && trustedOwner(info.Owner) {
+	reg := df.registered(KindPath, db)
+	if info.Exists && reg != nil && trustedOwner(info.Owner) {
 		return nil
 	}
-	present := info.Exists
+	sidesPresent := false
+	var problem string
+	if info.Exists {
+		switch {
+		case folderForced:
+			problem = "its folder has an untrusted owner"
+		case reg != nil:
+			problem = p.DB + " owned by " + info.Owner + ", not an administrator"
+		default:
+			svc := isSID(df.serviceSID(p))
+			if problem, err = fileProblem(df.host, p.DB, info, none, svc); err != nil {
+				return err
+			}
+		}
+	}
 	for _, sfx := range sideFiles {
 		fi, err := df.host.PathInfo(db + sfx)
 		if err != nil {
 			return fmt.Errorf("plan: %s: %w", db+sfx, err)
 		}
-		present = present || fi.Exists
-	}
-	if present {
-		why := "not recorded in apply.db as created by apply"
-		if info.Exists && df.created(db) {
-			why = "owned by " + info.Owner + ", not an administrator"
+		if !fi.Exists {
+			continue
 		}
-		df.moveAside(db, why)
+		sidesPresent = true
+		if info.Exists && problem == "" {
+			if problem, err = fileProblem(df.host, p.DB+sfx, fi, none, isSID(df.serviceSID(p))); err != nil {
+				return err
+			}
+		}
+	}
+	if info.Exists {
+		if problem == "" {
+			df.add(Change{Kind: "path", Action: "adopt", Target: db,
+				Detail: "kept: not recorded in apply.db, but it and its side files pass the trust checks (trusted owner, inherited ACL only, no reparse point); it keeps its own contents and mode",
+				Op:     &Op{Type: opAdoptFile, Name: db}})
+			return nil
+		}
+		df.ledgerFile(db, problem)
+		if !df.opts.ResetLedger {
+			return nil
+		}
+	} else if sidesPresent {
+		df.moveAside(db, "side files without the database")
 	}
 	spec := p
 	detail := "empty " + string(p.DBKind) + " database, created by apply and recorded in apply.db"
