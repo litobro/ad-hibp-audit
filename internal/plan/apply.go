@@ -452,9 +452,9 @@ func (p *Plan) Render(w io.Writer) error {
 		fmt.Fprintf(&b, "Changes (%d; [DA] needs Domain Admin):\n", len(p.Changes))
 	}
 	writeChanges(&b, p.Changes)
-	if len(p.Warnings) > 0 {
-		fmt.Fprintf(&b, "\nWarnings (%d):\n", len(p.Warnings))
-		for _, s := range p.Warnings {
+	if n := len(p.Warnings) + len(p.ExpiryWarnings); n > 0 {
+		fmt.Fprintf(&b, "\nWarnings (%d):\n", n)
+		for _, s := range append(slices.Clone(p.Warnings), p.ExpiryWarnings...) {
 			fmt.Fprintf(&b, "  ! %s\n", s)
 		}
 	}

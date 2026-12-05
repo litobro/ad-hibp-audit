@@ -128,6 +128,7 @@ type model struct {
 	StatusGroup string
 	Paths       []PathSpec
 	SeedMode    string // enforcement.mode, written into a new audit.db only
+	dom         *config.Domain
 	Services    []ServiceSpec
 	warnings    []string
 }
@@ -233,7 +234,7 @@ func psoSettings(p config.PSO) ad.PSOSettings {
 // buildModel derives the desired state.
 func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) (*model, error) {
 	dom := cfg.Domain()
-	m := &model{Domain: dom.Name, DomainDN: d.DomainDN(), StatusGroup: dom.StatusGroup}
+	m := &model{Domain: dom.Name, DomainDN: d.DomainDN(), StatusGroup: dom.StatusGroup, dom: dom}
 	dnsDomain := dnsFromDN(m.DomainDN)
 	if !strings.EqualFold(dnsDomain, strings.Trim(dom.Name, ".")) {
 		return nil, fmt.Errorf("plan: connected to %s but the config names %s", dnsDomain, dom.Name)

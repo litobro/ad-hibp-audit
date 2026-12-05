@@ -731,3 +731,21 @@ func TestWouldBeMembersIsReadOnly(t *testing.T) {
 		t.Fatal("a vanished exclude OU was ignored")
 	}
 }
+
+// TestWouldBeMembersOf: the same planner for named groups, whatever
+// audit.scope says (plan uses it for the baseline group).
+func TestWouldBeMembersOf(t *testing.T) {
+	e := newEnv(t)
+	e.dom.Audit.Scope = []string{"pso-baseline"}
+	e.user("alice", staffOU, true)
+	other := e.user("elsewhere", otherOU, true)
+	e.dom.Shadow = append(e.dom.Shadow, config.Shadow{Group: "PSO-Other", Include: []config.OURef{{OU: otherOU}}})
+	users, err := WouldBeMembersOf(context.Background(), e.d, e.dom, []string{"pso-other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || users[0].GUID != other {
+		t.Fatalf("would-be members %+v, want elsewhere only", users)
+	}
+	noWrites(t, e.f)
+}

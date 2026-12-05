@@ -274,8 +274,15 @@ func ruleMembers(ctx context.Context, d ad.Directory, rule config.Shadow, ous ma
 // Any OU that does not resolve, or any search error, is an error: the
 // caller fails closed.
 func WouldBeMembers(ctx context.Context, d ad.Directory, dom *config.Domain) ([]ad.User, error) {
+	return WouldBeMembersOf(ctx, d, dom, dom.Audit.Scope)
+}
+
+// WouldBeMembersOf is WouldBeMembers for the shadow rules of the named
+// groups (case-insensitive): the users those rules would put in them.
+// plan uses it to count the passwords the baseline PSO would expire.
+func WouldBeMembersOf(ctx context.Context, d ad.Directory, dom *config.Domain, groups []string) ([]ad.User, error) {
 	inScope := map[string]bool{}
-	for _, g := range dom.Audit.Scope {
+	for _, g := range groups {
 		inScope[strings.ToLower(g)] = true
 	}
 	seen := map[ad.GUID]bool{}

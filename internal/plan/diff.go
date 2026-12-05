@@ -14,6 +14,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
 
 // Plan is the list of changes that bring the domain and host to the config.
@@ -34,6 +35,10 @@ type Plan struct {
 	AuditGMSA string   `json:"audit_gmsa"`
 	Changes   []Change `json:"changes"`
 	Warnings  []string `json:"warnings"`
+	// ExpiryWarnings count passwords that would expire at once when a PSO
+	// takes effect (design section 3). The counts move as passwords age, so
+	// apply does not compare them; they never block it.
+	ExpiryWarnings []string `json:"expiry_warnings,omitempty"`
 }
 
 // planFormat is the plan file format version.
@@ -127,7 +132,7 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 	if err != nil {
 		return nil, nil, err
 	}
-	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, sids: map[string]string{}, groupDN: map[string]string{}, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: map[string]string{}, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
 	if err := df.run(); err != nil {
 		return nil, nil, err
 	}
@@ -137,7 +142,7 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 	}
 	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, ResetLedger: opts.ResetLedger, Changes: df.changes,
 		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
-		Warnings: append(m.warnings, df.warnings...)}, m, nil
+		Warnings: append(m.warnings, df.warnings...), ExpiryWarnings: df.expiry}, m, nil
 }
 
 // readDACL reads an object's security descriptor and refuses a NULL DACL
@@ -206,6 +211,9 @@ type differ struct {
 	// refused lists service data files that can be neither kept nor, without
 	// --reset-ledger, moved aside.
 	refused []string
+	// expiry holds the mass-expiry counts (Plan.ExpiryWarnings).
+	expiry []string
+	now    func() time.Time
 }
 
 func (df *differ) add(c Change) { df.changes = append(df.changes, c) }
@@ -763,6 +771,13 @@ func (df *differ) psos() error {
 		if err != nil {
 			return err
 		}
+		var cur *ad.PSOInfo
+		for i := range all {
+			if g != (ad.GUID{}) && all[i].GUID == g {
+				cur = &all[i]
+			}
+		}
+		df.countExpiry(role.name, role.p, cur)
 		if g != (ad.GUID{}) {
 			if chosen[g] {
 				return fmt.Errorf("%w: one PSO (objectGUID %s) serves both baseline and rotate; they must be separate PSOs", ErrPrecedenceTie, g)
@@ -780,6 +795,72 @@ func (df *differ) psos() error {
 		}
 	}
 	return nil
+}
+
+// countExpiry warns how many passwords expire at once when the role's PSO
+// takes effect with the config's max age (AD expires a password whose
+// pwdLastSet is older than the max age that now applies to it). It only
+// reads, and a failed read is a warning too: it never blocks the plan.
+//   - Current members of the group (in chain) are counted when the PSO is
+//     new or its max age is being lowered (an adopted v1 rotate PSO dropping
+//     to grace_days).
+//   - For the baseline, the users its shadow rules would add who are not
+//     members yet are counted: the sync adds them all in its first non-dry
+//     run.
+//
+// pwdLastSet 0 (must change already) and never-expiring passwords are not
+// counted.
+func (df *differ) countExpiry(role string, p config.PSO, cur *ad.PSOInfo) {
+	maxAge := p.MaxAge.Std()
+	if maxAge <= 0 {
+		return
+	}
+	cutoff := df.now().Add(-maxAge)
+	stale := func(u ad.User) bool {
+		return !u.PwdNeverExpires && u.PwdLastSet > 0 && !fileTime(u.PwdLastSet).After(cutoff)
+	}
+	members := map[ad.GUID]bool{}
+	if dn := df.groupDN[strings.ToLower(p.Group)]; dn != "" && !df.pending[strings.ToLower(dn)] {
+		users, err := df.d.InChainUsers(df.ctx, dn)
+		if err != nil {
+			df.expiry = append(df.expiry, fmt.Sprintf("could not count the passwords the %s PSO would expire at once (members of %s): %v", role, p.Group, err))
+			return
+		}
+		n := 0
+		for _, u := range users {
+			members[u.GUID] = true
+			if stale(u) {
+				n++
+			}
+		}
+		if lowered := cur == nil || cur.Settings.MaxAge == 0 || cur.Settings.MaxAge > maxAge; lowered && n > 0 {
+			df.expiry = append(df.expiry, fmt.Sprintf("%d passwords of current members of %s will expire at once when apply sets the %s PSO's maximum password age to %s (their pwdLastSet is older than that)",
+				n, p.Group, role, fmtDur(maxAge, "never")))
+		}
+	}
+	if role != "baseline" {
+		return
+	}
+	users, err := syncer.WouldBeMembersOf(df.ctx, df.d, df.m.dom, []string{p.Group})
+	if err != nil {
+		df.expiry = append(df.expiry, fmt.Sprintf("could not count the passwords the baseline PSO would expire at once (shadow rules of %s): %v", p.Group, err))
+		return
+	}
+	n := 0
+	for _, u := range users {
+		if !members[u.GUID] && stale(u) {
+			n++
+		}
+	}
+	if n > 0 {
+		df.expiry = append(df.expiry, fmt.Sprintf("%d passwords will expire at once when the sync first writes the baseline group: in-scope users not yet in %s whose pwdLastSet is older than baseline.max_age (%s)",
+			n, p.Group, fmtDur(maxAge, "never")))
+	}
+}
+
+// fileTime converts a FILETIME (100 ns ticks since 1601) to a time.
+func fileTime(ft int64) time.Time {
+	return time.Unix(0, (ft-116444736000000000)*100)
 }
 
 // pso plans one PSO and returns the GUID of the existing PSO it manages
