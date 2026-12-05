@@ -291,3 +291,42 @@ func TestLastBreachedCount(t *testing.T) {
 		t.Fatalf("got %d %v", n, ok)
 	}
 }
+
+func TestMigrationV2BackfillsBacklogDone(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup string
+		want  bool
+	}{
+		{"enforced", `UPDATE mode SET mode='enforced'`, true},
+		{"enforced with flags", `UPDATE mode SET mode='enforced'; INSERT INTO flags (guid, sam, flagged_at, orig_pwd_last_set, expires_at, status) VALUES (x'01000000000000000000000000000000','u',1,1,1,'closed')`, true},
+		{"report-only with a flag", `INSERT INTO flags (guid, sam, flagged_at, orig_pwd_last_set, expires_at, status) VALUES (x'01000000000000000000000000000000','u',1,1,1,'flagged')`, true},
+		{"fresh report-only", ``, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "audit.db")
+			db, err := open(p, false, auditMigrations[:1]) // a v1 database
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.setup != "" {
+				if _, err := db.Exec(c.setup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db.Close()
+			a, err := OpenAudit(p, false) // migrates to the current version
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			if done, err := a.BacklogDone(); err != nil || done != c.want {
+				t.Fatalf("backlog_done = %v (%v), want %v", done, err, c.want)
+			}
+			if _, ok, _ := a.LastBreachedCount(); ok {
+				t.Fatal("last_breached_count set by migration")
+			}
+		})
+	}
+}
