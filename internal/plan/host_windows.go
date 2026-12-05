@@ -1,0 +1,496 @@
+//go:build windows
+
+package plan
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc/eventlog"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+type winHost struct{ root string }
+
+// NewHost returns the Windows host for the state directory root.
+func NewHost(root string) (Host, error) { return &winHost{root: root}, nil }
+
+func (h *winHost) Root() string { return h.root }
+
+func (h *winHost) BinaryPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = r
+	}
+	return filepath.Abs(exe)
+}
+
+func (h *winHost) BinaryWarning() string {
+	exe, err := h.BinaryPath()
+	if err != nil {
+		return "could not locate adhibp.exe: " + err.Error()
+	}
+	var warn []string
+	pf := os.Getenv("ProgramFiles")
+	if pf == "" || !strings.HasPrefix(strings.ToLower(exe), strings.ToLower(pf)+`\`) {
+		warn = append(warn, fmt.Sprintf("adhibp.exe runs from %s, outside %s", exe, pf))
+	}
+	for _, p := range []string{exe, filepath.Dir(exe)} {
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			warn = append(warn, fmt.Sprintf("cannot read the ACL of %s: %v", p, err))
+			continue
+		}
+		who, err := untrustedWriters(sdBytes(sd))
+		if err != nil {
+			warn = append(warn, fmt.Sprintf("cannot parse the ACL of %s: %v", p, err))
+		} else if len(who) > 0 {
+			warn = append(warn, fmt.Sprintf("%s is writable by %s", p, strings.Join(who, ", ")))
+		}
+	}
+	if len(warn) == 0 {
+		return ""
+	}
+	return "the tier-0 services would run a binary that others may replace: " + strings.Join(warn, "; ") +
+		` (copy adhibp.exe to C:\Program Files\adhibp\ and run apply from there)`
+}
+
+func (h *winHost) ComputerName() (string, error) { return windows.ComputerName() }
+
+func (h *winHost) DomainNetBIOS() (string, error) {
+	var name *uint16
+	var status uint32
+	if err := windows.NetGetJoinInformation(nil, &name, &status); err != nil {
+		return "", err
+	}
+	defer windows.NetApiBufferFree((*byte)(unsafe.Pointer(name)))
+	if status != windows.NetSetupDomainName {
+		return "", errors.New("this computer is not joined to a domain")
+	}
+	return windows.UTF16PtrToString(name), nil
+}
+
+// sdBytes copies a self-relative security descriptor out of Windows memory.
+func sdBytes(sd *windows.SECURITY_DESCRIPTOR) []byte {
+	return bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(sd)), sd.Length()))
+}
+
+// sddlOf renders normalized descriptor bytes as SDDL.
+func sddlOf(b []byte) string {
+	return (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&b[0])).String()
+}
+
+func (h *winHost) NormalizeSDDL(s string) (string, error) {
+	sd, err := windows.SecurityDescriptorFromString(s)
+	if err != nil {
+		return "", err
+	}
+	n, err := normalizeSD(sdBytes(sd), strings.HasPrefix(s, "O:"))
+	if err != nil {
+		return "", err
+	}
+	return sddlOf(n), nil
+}
+
+func (h *winHost) PathSDDL(path string) (string, bool, error) {
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	} else if err != nil {
+		return "", false, err
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return "", true, err
+	}
+	n, err := normalizeSD(sdBytes(sd), true)
+	if err != nil {
+		return "", true, err
+	}
+	return sddlOf(n), true, nil
+}
+
+func (h *winHost) EnsurePath(p PathSpec, sddl string) error {
+	_, err := os.Lstat(p.Path)
+	switch {
+	case err == nil:
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	case p.Init == InitNone:
+		return nil
+	case p.Init == InitDir:
+		if err := os.Mkdir(p.Path, 0o700); err != nil {
+			return err
+		}
+	default:
+		var content []byte
+		switch p.Init {
+		case InitEmptyDB:
+			content = emptyWALDatabase()
+		case InitRandom32:
+			content = make([]byte, 32)
+			if _, err := rand.Read(content); err != nil {
+				return err
+			}
+			defer clear(content)
+		}
+		f, err := os.OpenFile(p.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(content)
+		if cerr := f.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr != nil {
+			return werr
+		}
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("SDDL %q: %w", sddl, err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	ctl, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
+	if owner != nil {
+		info |= windows.OWNER_SECURITY_INFORMATION
+	}
+	if ctl&windows.SE_DACL_PROTECTED != 0 {
+		info |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+	} else {
+		info |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
+	}
+	return windows.SetNamedSecurityInfo(p.Path, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil)
+}
+
+func startTypeOf(c mgr.Config) StartType {
+	switch {
+	case c.StartType == mgr.StartAutomatic && c.DelayedAutoStart:
+		return StartAutoDelayed
+	case c.StartType == mgr.StartAutomatic:
+		return "auto"
+	case c.StartType == mgr.StartManual:
+		return StartDemand
+	case c.StartType == mgr.StartDisabled:
+		return "disabled"
+	}
+	return StartType(fmt.Sprintf("type %d", c.StartType))
+}
+
+func (h *winHost) Service(name string) (ServiceSpec, bool, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return ServiceSpec{}, false, err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return ServiceSpec{}, false, nil
+	}
+	if err != nil {
+		return ServiceSpec{}, false, err
+	}
+	defer s.Close()
+	c, err := s.Config()
+	if err != nil {
+		return ServiceSpec{}, true, err
+	}
+	out := ServiceSpec{Name: name, DisplayName: c.DisplayName, Description: c.Description, Command: c.BinaryPathName,
+		Account: c.ServiceStartName, StartType: startTypeOf(c)}
+	acts, err := s.RecoveryActions()
+	if err != nil {
+		return out, true, err
+	}
+	for _, a := range acts {
+		if a.Type == mgr.ServiceRestart {
+			out.Recovery = append(out.Recovery, a.Delay)
+		}
+	}
+	reset, err := s.ResetPeriod()
+	if err != nil {
+		return out, true, err
+	}
+	out.ResetPeriod = time.Duration(reset) * time.Second
+	sd, err := windows.GetSecurityInfo(s.Handle, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return out, true, err
+	}
+	n, err := normalizeSD(sdBytes(sd), false)
+	if err != nil {
+		return out, true, err
+	}
+	out.SDDL = sddlOf(n)
+	return out, true, nil
+}
+
+func (h *winHost) EnsureService(spec ServiceSpec) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	start := uint32(mgr.StartManual)
+	if spec.StartType == StartAutoDelayed {
+		start = mgr.StartAutomatic
+	}
+	s, err := m.OpenService(spec.Name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		name, _ := windows.UTF16PtrFromString(spec.Name)
+		disp, _ := windows.UTF16PtrFromString(spec.DisplayName)
+		cmd, _ := windows.UTF16PtrFromString(spec.Command)
+		acct, _ := windows.UTF16PtrFromString(spec.Account)
+		// A gMSA logs on with a NULL password.
+		hs, err := windows.CreateService(m.Handle, name, disp, windows.SERVICE_ALL_ACCESS, windows.SERVICE_WIN32_OWN_PROCESS,
+			start, windows.SERVICE_ERROR_NORMAL, cmd, nil, nil, nil, acct, nil)
+		if err != nil {
+			return fmt.Errorf("create service %s: %w", spec.Name, err)
+		}
+		s = &mgr.Service{Name: spec.Name, Handle: hs}
+	} else if err != nil {
+		return err
+	}
+	defer s.Close()
+	c := mgr.Config{ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: start, ErrorControl: mgr.ErrorNormal,
+		BinaryPathName: spec.Command, ServiceStartName: spec.Account, DisplayName: spec.DisplayName, Description: spec.Description,
+		DelayedAutoStart: spec.StartType == StartAutoDelayed}
+	if err := s.UpdateConfig(c); err != nil {
+		return fmt.Errorf("configure service %s: %w", spec.Name, err)
+	}
+	acts := make([]mgr.RecoveryAction, len(spec.Recovery))
+	for i, d := range spec.Recovery {
+		acts[i] = mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: d}
+	}
+	if err := s.SetRecoveryActions(acts, uint32(spec.ResetPeriod/time.Second)); err != nil {
+		return fmt.Errorf("recovery actions of %s: %w", spec.Name, err)
+	}
+	if spec.SDDL == "" {
+		return nil
+	}
+	sd, err := windows.SecurityDescriptorFromString(spec.SDDL)
+	if err != nil {
+		return fmt.Errorf("service SDDL %q: %w", spec.SDDL, err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetSecurityInfo(s.Handle, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+}
+
+// LSA policy access (ntsecapi.h).
+const (
+	policyLookupNames    = 0x800
+	policyCreateAccount  = 0x10
+	statusObjectNotFound = 0xC0000034
+	serviceLogonRight    = "SeServiceLogonRight"
+)
+
+var (
+	advapi32                   = windows.NewLazySystemDLL("advapi32.dll")
+	procLsaOpenPolicy          = advapi32.NewProc("LsaOpenPolicy")
+	procLsaClose               = advapi32.NewProc("LsaClose")
+	procLsaAddAccountRights    = advapi32.NewProc("LsaAddAccountRights")
+	procLsaEnumerateAccountRts = advapi32.NewProc("LsaEnumerateAccountRights")
+	procLsaFreeMemory          = advapi32.NewProc("LsaFreeMemory")
+	procLsaNtStatusToWinError  = advapi32.NewProc("LsaNtStatusToWinError")
+)
+
+type lsaUnicodeString struct {
+	Length, MaximumLength uint16
+	Buffer                *uint16
+}
+
+type lsaObjectAttributes struct {
+	Length                   uint32
+	RootDirectory            windows.Handle
+	ObjectName               *lsaUnicodeString
+	Attributes               uint32
+	SecurityDescriptor       uintptr
+	SecurityQualityOfService uintptr
+}
+
+func ntErr(op string, st uintptr) error {
+	code, _, _ := procLsaNtStatusToWinError.Call(st)
+	return fmt.Errorf("%s: %w", op, windows.Errno(code))
+}
+
+func openPolicy() (windows.Handle, error) {
+	var attrs lsaObjectAttributes
+	attrs.Length = uint32(unsafe.Sizeof(attrs))
+	var h windows.Handle
+	st, _, _ := procLsaOpenPolicy.Call(0, uintptr(unsafe.Pointer(&attrs)), policyLookupNames|policyCreateAccount, uintptr(unsafe.Pointer(&h)))
+	if st != 0 {
+		return 0, ntErr("LsaOpenPolicy", st)
+	}
+	return h, nil
+}
+
+func (h *winHost) HasLogonRight(sidStr string) (bool, error) {
+	sid, err := windows.StringToSid(sidStr)
+	if err != nil {
+		return false, err
+	}
+	pol, err := openPolicy()
+	if err != nil {
+		return false, err
+	}
+	defer procLsaClose.Call(uintptr(pol))
+	var rights *lsaUnicodeString
+	var n uint32
+	st, _, _ := procLsaEnumerateAccountRts.Call(uintptr(pol), uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&rights)), uintptr(unsafe.Pointer(&n)))
+	if st == statusObjectNotFound {
+		return false, nil
+	}
+	if st != 0 {
+		return false, ntErr("LsaEnumerateAccountRights", st)
+	}
+	defer procLsaFreeMemory.Call(uintptr(unsafe.Pointer(rights)))
+	for _, r := range unsafe.Slice(rights, n) {
+		name := string(utf16.Decode(unsafe.Slice(r.Buffer, r.Length/2)))
+		if strings.EqualFold(name, serviceLogonRight) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (h *winHost) GrantLogonRight(sidStr string) error {
+	sid, err := windows.StringToSid(sidStr)
+	if err != nil {
+		return err
+	}
+	pol, err := openPolicy()
+	if err != nil {
+		return err
+	}
+	defer procLsaClose.Call(uintptr(pol))
+	buf, _ := windows.UTF16FromString(serviceLogonRight)
+	right := lsaUnicodeString{Length: uint16(2 * (len(buf) - 1)), MaximumLength: uint16(2 * len(buf)), Buffer: &buf[0]}
+	st, _, _ := procLsaAddAccountRights.Call(uintptr(pol), uintptr(unsafe.Pointer(sid)), uintptr(unsafe.Pointer(&right)), 1)
+	if st != 0 {
+		return ntErr("LsaAddAccountRights", st)
+	}
+	return nil
+}
+
+// LogonRightFromGPO asks gpresult for the applied computer policy and looks
+// for a user-rights assignment of SeServiceLogonRight.
+func (h *winHost) LogonRightFromGPO() (bool, error) {
+	dir, err := os.MkdirTemp("", "adhibp-gpresult-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(dir)
+	out := filepath.Join(dir, "rsop.xml")
+	gp := filepath.Join(os.Getenv("SystemRoot"), "System32", "gpresult.exe")
+	if b, err := runQuiet(gp, "/scope", "computer", "/x", out, "/f"); err != nil {
+		return false, fmt.Errorf("gpresult: %v: %s", err, strings.TrimSpace(string(b)))
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		return false, err
+	}
+	text := string(raw)
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		u := make([]uint16, (len(raw)-2)/2)
+		for i := range u {
+			u[i] = uint16(raw[2+2*i]) | uint16(raw[3+2*i])<<8
+		}
+		text = string(utf16.Decode(u))
+	}
+	return strings.Contains(text, serviceLogonRight), nil
+}
+
+const eventLogMessageFile = `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll`
+
+func (h *winHost) EventSource(name string) (bool, error) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\EventLog\Application\`+name, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	k.Close()
+	return true, nil
+}
+
+// InstallEventSource registers the source the way New-EventLog does, with
+// the .NET message file that renders any event ID, or EventCreate.exe if
+// .NET 4 is missing.
+func (h *winHost) InstallEventSource(name string) error {
+	types := uint32(eventlog.Error | eventlog.Warning | eventlog.Info)
+	if _, err := os.Stat(os.ExpandEnv(strings.ReplaceAll(eventLogMessageFile, "%SystemRoot%", "${SystemRoot}"))); err == nil {
+		return eventlog.Install(name, eventLogMessageFile, true, types)
+	}
+	return eventlog.InstallAsEventCreate(name, types)
+}
+
+func (h *winHost) OtherServices() ([]string, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return nil, err
+	}
+	defer m.Disconnect()
+	names, err := m.ListServices()
+	if err != nil {
+		return nil, err
+	}
+	winDir := strings.ToLower(os.Getenv("SystemRoot")) + `\`
+	var out []string
+	for _, n := range names {
+		if n == SyncService || n == AuditService {
+			continue
+		}
+		s, err := m.OpenService(n)
+		if err != nil {
+			continue
+		}
+		c, cerr := s.Config()
+		st, qerr := s.Query()
+		s.Close()
+		if cerr != nil || qerr != nil || c.StartType != mgr.StartAutomatic || st.State != 4 /* running */ {
+			continue
+		}
+		bin := strings.ToLower(strings.Trim(c.BinaryPathName, `" `))
+		if winDir != `\` && strings.HasPrefix(bin, winDir) {
+			continue
+		}
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func runQuiet(name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.CombinedOutput()
+}

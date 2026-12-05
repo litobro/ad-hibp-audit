@@ -62,6 +62,20 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// MarshalYAML implements yaml.Marshaler: 0, whole days as Nd, otherwise a
+// Go duration string, so the output loads back through UnmarshalYAML.
+func (d Duration) MarshalYAML() (any, error) {
+	v := time.Duration(d)
+	switch {
+	case v == 0:
+		return "0", nil
+	case v%(24*time.Hour) == 0:
+		return strconv.FormatInt(int64(v/(24*time.Hour)), 10) + "d", nil
+	default:
+		return v.String(), nil
+	}
+}
+
 // Std returns the value as a time.Duration.
 func (d Duration) Std() time.Duration { return time.Duration(d) }
 
@@ -82,6 +96,9 @@ func (s *Severity) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// MarshalYAML implements yaml.Marshaler so the value loads back.
+func (s Severity) MarshalYAML() (any, error) { return "severity>=" + strconv.Itoa(int(s)), nil }
+
 // Config is the top-level configuration (design section 7.2).
 type Config struct {
 	Version  int      `yaml:"version"`
@@ -100,6 +117,10 @@ type Domain struct {
 	Shadow      []Shadow    `yaml:"shadow"`
 	Audit       Audit       `yaml:"audit"`
 	Enforcement Enforcement `yaml:"enforcement"`
+	// StatusGroup is the sAMAccountName of the help-desk group allowed to
+	// read the status pipe (optional; Administrators always can). apply
+	// passes its SID to the sync service as --status-group.
+	StatusGroup string `yaml:"status_group,omitempty"`
 }
 
 // DC selects domain controllers.

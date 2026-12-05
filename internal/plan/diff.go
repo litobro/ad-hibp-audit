@@ -1,0 +1,754 @@
+package plan
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+)
+
+// Plan is the list of changes that bring the domain and host to the config.
+type Plan struct {
+	Format        int    `json:"format"`
+	CfgHash       string `json:"cfg_hash"`
+	ADFingerprint string `json:"ad_fingerprint"`
+	// SyncGMSA and AuditGMSA (sAMAccountNames) resolve the {sync} and
+	// {audit} tokens in ACL templates.
+	SyncGMSA  string   `json:"sync_gmsa"`
+	AuditGMSA string   `json:"audit_gmsa"`
+	Changes   []Change `json:"changes"`
+	Warnings  []string `json:"warnings"`
+}
+
+// planFormat is the plan file format version.
+const planFormat = 1
+
+// Change is one step. Op carries what apply and --emit-ps1 need.
+type Change struct {
+	Kind    string `json:"kind"`
+	Action  string `json:"action"`
+	Target  string `json:"target"`
+	Detail  string `json:"detail"`
+	NeedsDA bool   `json:"needs_da"`
+	Op      *Op    `json:"op,omitempty"`
+}
+
+// Op types.
+const (
+	opKDS            = "kds-root-key"
+	opGMSACreate     = "gmsa-create"
+	opGMSARetrievers = "gmsa-retrievers"
+	opAdopt          = "adopt"
+	opRegister       = "register"
+	opGroupCreate    = "group-create"
+	opPSOCreate      = "pso-create"
+	opPSOUpdate      = "pso-update"
+	opPSOLink        = "pso-link"
+	opACE            = "ace"
+	opEventSource    = "eventsource"
+	opPath           = "path"
+	opLogonRight     = "logon-right"
+	opService        = "service"
+)
+
+// Op is the machine-readable part of a change. Principals are named by
+// sAMAccountName and resolved to SIDs when the change runs, because a gMSA
+// created earlier in the same apply has no SID at plan time.
+type Op struct {
+	Type        string          `json:"type"`
+	Kind        string          `json:"kind,omitempty"` // registry kind (adopt, register)
+	Name        string          `json:"name,omitempty"`
+	DN          string          `json:"dn,omitempty"`
+	ParentDN    string          `json:"parent_dn,omitempty"`
+	GUID        string          `json:"guid,omitempty"` // object found at plan time (adopt, register)
+	DNSHostName string          `json:"dns_host_name,omitempty"`
+	Retrievers  []string        `json:"retrievers,omitempty"`
+	PSO         *ad.PSOSettings `json:"pso,omitempty"`
+	GroupDN     string          `json:"group_dn,omitempty"`
+	ACE         *ACESpec        `json:"ace,omitempty"`
+	Path        *PathSpec       `json:"path,omitempty"`
+	Service     *ServiceSpec    `json:"service,omitempty"`
+	Account     string          `json:"account,omitempty"`
+}
+
+// Build compares the config with the directory and host and returns the
+// plan. cfgHash is config.Hash of the file cfg was loaded from.
+func Build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host) (*Plan, error) {
+	p, _, err := build(ctx, cfg, cfgHash, d, reg, host)
+	return p, err
+}
+
+func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host) (*Plan, *model, error) {
+	m, err := buildModel(ctx, cfg, d, host)
+	if err != nil {
+		return nil, nil, err
+	}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, sids: map[string]string{}, groupDN: map[string]string{}, pending: map[string]bool{}}
+	if err := df.run(); err != nil {
+		return nil, nil, err
+	}
+	fp, err := Fingerprint(ctx, d, reg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, Changes: df.changes,
+		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
+		Warnings: append(m.warnings, df.warnings...)}, m, nil
+}
+
+// Fingerprint hashes the sorted whenChanged of every directory object in
+// the registry and the domain head's security descriptor. whenChanged is
+// per-DC, so plan and apply must bind to the same DC (dc.prefer).
+func Fingerprint(ctx context.Context, d ad.Admin, reg Registry) (string, error) {
+	objs, err := reg.Registry()
+	if err != nil {
+		return "", fmt.Errorf("plan: read registry: %w", err)
+	}
+	seen := map[ad.GUID]bool{}
+	var lines []string
+	for _, o := range objs {
+		if !adKinds[o.Kind] || o.GUID == (ad.GUID{}) || seen[o.GUID] {
+			continue
+		}
+		seen[o.GUID] = true
+		w, err := d.WhenChanged(ctx, o.GUID)
+		if errors.Is(err, ad.ErrNotFound) {
+			w = "missing"
+		} else if err != nil {
+			return "", fmt.Errorf("plan: whenChanged of %s %s: %w", o.Kind, o.Name, err)
+		}
+		lines = append(lines, o.GUID.String()+"="+w)
+	}
+	sort.Strings(lines)
+	sd, err := d.ReadSD(ctx, d.DomainDN())
+	if err != nil {
+		return "", fmt.Errorf("plan: read domain head security descriptor: %w", err)
+	}
+	b, err := sd.Marshal()
+	if err != nil {
+		return "", err
+	}
+	sdSum := sha256.Sum256(b)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n") + "\nsd=" + hex.EncodeToString(sdSum[:])))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+type differ struct {
+	ctx      context.Context
+	m        *model
+	d        ad.Admin
+	reg      Registry
+	host     Host
+	objs     []state.Object
+	sids     map[string]string // lower sAMAccountName → SID, when it exists
+	groupDN  map[string]string // lower group name → DN (planned DN if pending)
+	pending  map[string]bool   // lower DN of objects this plan creates
+	changes  []Change
+	warnings []string
+}
+
+func (df *differ) add(c Change) { df.changes = append(df.changes, c) }
+
+func (df *differ) warn(format string, a ...any) {
+	df.warnings = append(df.warnings, fmt.Sprintf(format, a...))
+}
+
+func (df *differ) registered(kind, name string) *state.Object {
+	for i, o := range df.objs {
+		if o.Kind == kind && strings.EqualFold(o.Name, name) {
+			return &df.objs[i]
+		}
+	}
+	return nil
+}
+
+func (df *differ) sid(sam string) (string, error) {
+	k := strings.ToLower(sam)
+	if s, ok := df.sids[k]; ok {
+		return s, nil
+	}
+	s, err := df.d.SIDOf(df.ctx, sam)
+	if err != nil {
+		return "", err
+	}
+	df.sids[k] = s
+	return s, nil
+}
+
+func (df *differ) run() error {
+	var err error
+	if df.objs, err = df.reg.Registry(); err != nil {
+		return fmt.Errorf("plan: read registry: %w", err)
+	}
+	steps := []func() error{df.kds, df.gmsas, df.groups, df.ous, df.psos, df.aces, df.eventSource, df.paths, df.logonRights, df.services}
+	for _, s := range steps {
+		if err := s(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (df *differ) kds() error {
+	keys, err := df.d.KDSRootKeys(df.ctx)
+	if err != nil {
+		return fmt.Errorf("plan: read KDS root keys: %w", err)
+	}
+	if len(keys) == 0 {
+		df.add(Change{Kind: "kds-root-key", Action: "create", Target: "forest",
+			Detail: "no KDS root key: Add-KdsRootKey -EffectiveImmediately, then wait 10 hours before apply creates gMSAs", NeedsDA: true,
+			Op: &Op{Type: opKDS}})
+		df.warn("no KDS root key exists: apply stops at the first change until one has been created and is 10 hours old")
+		return nil
+	}
+	now := time.Now()
+	var newest time.Time
+	for _, k := range keys {
+		if now.Sub(k.Created) >= kdsMinAge && !k.UseStart.After(now) {
+			return nil
+		}
+		if k.Created.After(newest) {
+			newest = k.Created
+		}
+	}
+	df.warn("the KDS root key is only %s old: gMSA passwords may not be retrievable until it is 10 hours old",
+		now.Sub(newest).Round(time.Minute))
+	return nil
+}
+
+func (df *differ) gmsas() error {
+	for _, id := range df.m.Identities {
+		info, err := df.d.FindGMSA(df.ctx, id.SAM)
+		reg := df.registered(KindGMSA, id.SAM)
+		if errors.Is(err, ad.ErrNotFound) {
+			if reg != nil {
+				df.warn("registered gMSA %s (objectGUID %s) no longer exists: it will be created again", id.SAM, reg.GUID)
+			}
+			for _, r := range id.Retrievers {
+				if strings.EqualFold(r, id.SAM) {
+					continue
+				}
+				if _, err := df.sid(r); err != nil {
+					return fmt.Errorf("plan: password retriever %s of %s: %w", r, id.SAM, err)
+				}
+			}
+			df.add(Change{Kind: "gmsa", Action: "create", Target: id.SAM, NeedsDA: true,
+				Detail: fmt.Sprintf("in %s; dNSHostName %s.%s; AES only; may retrieve its password: %s",
+					id.ParentDN, id.Name, id.DNSDomain, strings.Join(id.Retrievers, ", ")),
+				Op: &Op{Type: opGMSACreate, Name: id.Name, ParentDN: id.ParentDN, DNSHostName: id.Name + "." + id.DNSDomain, Retrievers: id.Retrievers}})
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("plan: find gMSA %s: %w", id.SAM, err)
+		}
+		df.sids[strings.ToLower(id.SAM)] = info.SID
+		if reg == nil {
+			df.adopt(KindGMSA, id.SAM, info.DN, info.GUID, true)
+		} else if reg.GUID != info.GUID {
+			return fmt.Errorf("plan: gMSA %s has objectGUID %s but the registry holds %s: refusing to guess", id.SAM, info.GUID, reg.GUID)
+		}
+		want := map[string]string{} // SID → name
+		for _, r := range id.Retrievers {
+			s, err := df.sid(r)
+			if err != nil {
+				return fmt.Errorf("plan: password retriever %s of %s: %w", r, id.SAM, err)
+			}
+			want[s] = r
+		}
+		if !sameSet(info.Retrievers, keys(want)) {
+			cur := make([]string, 0, len(info.Retrievers))
+			for _, s := range info.Retrievers {
+				if n, ok := want[s]; ok {
+					cur = append(cur, n)
+				} else {
+					cur = append(cur, s)
+				}
+			}
+			df.add(Change{Kind: "gmsa", Action: "update", Target: id.SAM, NeedsDA: true,
+				Detail: fmt.Sprintf("PrincipalsAllowedToRetrieveManagedPassword %s → %s", list(cur), strings.Join(id.Retrievers, ", ")),
+				Op:     &Op{Type: opGMSARetrievers, Name: id.Name, DN: info.DN, Retrievers: id.Retrievers}})
+		}
+	}
+	return nil
+}
+
+func list(s []string) string {
+	if len(s) == 0 {
+		return "(none)"
+	}
+	return strings.Join(s, ", ")
+}
+
+func keys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func sameSet(a, b []string) bool {
+	x, y := slices.Clone(a), slices.Clone(b)
+	for i := range x {
+		x[i] = strings.ToUpper(x[i])
+	}
+	for i := range y {
+		y[i] = strings.ToUpper(y[i])
+	}
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(slices.Compact(x), slices.Compact(y))
+}
+
+// adopt records an existing, unregistered object.
+func (df *differ) adopt(kind, name, dn string, g ad.GUID, warn bool) {
+	if warn {
+		df.warn("%s %s exists but is not in the registry: apply adopts it; check its owner, ACL and members first", kind, name)
+	}
+	df.add(Change{Kind: kind, Action: "adopt", Target: name, Detail: fmt.Sprintf("%s (objectGUID %s)", dn, g),
+		Op: &Op{Type: opAdopt, Kind: kind, Name: name, DN: dn, GUID: g.String()}})
+}
+
+func (df *differ) groups() error {
+	for _, name := range df.m.Groups {
+		if err := df.group(name, true); err != nil {
+			return err
+		}
+	}
+	for _, name := range df.m.ScopeOnly {
+		if err := df.group(name, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (df *differ) group(name string, create bool) error {
+	if reg := df.registered(KindGroup, name); reg != nil {
+		dn, err := df.d.ResolveGUID(df.ctx, reg.GUID)
+		switch {
+		case errors.Is(err, ad.ErrNotFound):
+			df.warn("registered group %s (objectGUID %s) no longer exists", name, reg.GUID)
+		case err != nil:
+			return fmt.Errorf("plan: resolve group %s: %w", name, err)
+		default:
+			if cn := cnOf(dn); !strings.EqualFold(cn, name) {
+				df.warn("group %s was renamed to %s in AD (objectGUID %s): update the config to the new name; the audit stops until it matches", name, cn, reg.GUID)
+			}
+			df.groupDN[strings.ToLower(name)] = dn
+			return nil
+		}
+	}
+	dn, err := df.d.FindGroup(df.ctx, name)
+	switch {
+	case err == nil:
+		g, err := df.d.GUIDOf(df.ctx, dn)
+		if err != nil {
+			return fmt.Errorf("plan: group %s: %w", name, err)
+		}
+		df.adopt(KindGroup, name, dn, g, true)
+		df.groupDN[strings.ToLower(name)] = dn
+		return nil
+	case !errors.Is(err, ad.ErrNotFound):
+		return fmt.Errorf("plan: find group %s: %w", name, err)
+	case !create:
+		return fmt.Errorf("plan: audit scope group %s does not exist (only shadow, baseline and rotate groups are created)", name)
+	}
+	parent := groupContainer + "," + df.m.DomainDN
+	dn = "CN=" + escapeRDN(name) + "," + parent
+	df.groupDN[strings.ToLower(name)] = dn
+	df.pending[strings.ToLower(dn)] = true
+	df.add(Change{Kind: "group", Action: "create", Target: name, NeedsDA: true,
+		Detail: "global security group " + dn, Op: &Op{Type: opGroupCreate, Name: name, ParentDN: parent, DN: dn}})
+	return nil
+}
+
+func escapeRDN(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `,`, `\,`, `+`, `\+`, `"`, `\"`, `<`, `\<`, `>`, `\>`, `;`, `\;`, `=`, `\=`)
+	s = r.Replace(s)
+	if strings.HasPrefix(s, " ") || strings.HasPrefix(s, "#") {
+		s = `\` + s
+	}
+	return s
+}
+
+func (df *differ) ous() error {
+	for _, ou := range df.m.IncludeOUs {
+		g, err := df.d.GUIDOf(df.ctx, ou)
+		if errors.Is(err, ad.ErrNotFound) {
+			return fmt.Errorf("plan: include OU %s does not exist", ou)
+		}
+		if err != nil {
+			return fmt.Errorf("plan: OU %s: %w", ou, err)
+		}
+		reg := df.registered(KindOU, ou)
+		if reg != nil && reg.GUID == g {
+			continue
+		}
+		if reg != nil {
+			df.warn("OU %s now has objectGUID %s, but the registry holds %s (deleted and recreated?): the sync refuses it until it is registered again",
+				ou, g, reg.GUID)
+		}
+		df.add(Change{Kind: "ou", Action: "register", Target: ou, Detail: fmt.Sprintf("record objectGUID %s (no directory change)", g),
+			Op: &Op{Type: opRegister, Kind: KindOU, Name: ou, DN: ou, GUID: g.String()}})
+	}
+	return nil
+}
+
+func containsFold(list []string, s string) bool {
+	for _, x := range list {
+		if strings.EqualFold(strings.Join(splitDN(x), ","), strings.Join(splitDN(s), ",")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (df *differ) psos() error {
+	all, err := df.d.ListPSOs(df.ctx)
+	if err != nil {
+		return fmt.Errorf("plan: list PSOs: %w", err)
+	}
+	b, r := df.m.Baseline.Precedence, df.m.Rotate.Precedence
+	if b == r {
+		return fmt.Errorf("%w: baseline and rotate both have precedence %d", ErrPrecedenceTie, b)
+	}
+	if r > b {
+		return fmt.Errorf("%w: rotate precedence %d must be lower (stronger) than baseline %d, or flagged users keep the baseline policy", ErrPrecedenceTie, r, b)
+	}
+	chosen := map[ad.GUID]bool{}
+	for _, role := range []struct {
+		name string
+		p    config.PSO
+	}{{"baseline", df.m.Baseline}, {"rotate", df.m.Rotate}} {
+		g, err := df.pso(role.name, role.p, all)
+		if err != nil {
+			return err
+		}
+		if g != (ad.GUID{}) {
+			if chosen[g] {
+				return fmt.Errorf("%w: one PSO (objectGUID %s) serves both baseline and rotate; they must be separate PSOs", ErrPrecedenceTie, g)
+			}
+			chosen[g] = true
+		}
+	}
+	for _, p := range all {
+		if chosen[p.GUID] {
+			continue
+		}
+		if p.Settings.Precedence == b || p.Settings.Precedence == r {
+			return fmt.Errorf("%w: PSO %s already has precedence %d; PSO ties are broken by objectGUID, so choose a unique precedence",
+				ErrPrecedenceTie, p.Name, p.Settings.Precedence)
+		}
+	}
+	return nil
+}
+
+// pso plans one PSO and returns the GUID of the existing PSO it manages
+// (zero when it will be created).
+func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, error) {
+	groupDN := df.groupDN[strings.ToLower(p.Group)]
+	want := psoSettings(p)
+	byGUID := map[ad.GUID]*ad.PSOInfo{}
+	for i := range all {
+		byGUID[all[i].GUID] = &all[i]
+	}
+	var cands []*ad.PSOInfo
+	for _, o := range df.objs {
+		if o.Kind != KindPSO {
+			continue
+		}
+		info := byGUID[o.GUID]
+		if info == nil {
+			df.warn("registered PSO %s (objectGUID %s) no longer exists", o.Name, o.GUID)
+			continue
+		}
+		if containsFold(info.AppliesTo, groupDN) || strings.EqualFold(info.Name, p.Group) {
+			cands = append(cands, info)
+		}
+	}
+	if len(cands) > 1 {
+		names := make([]string, len(cands))
+		for i, c := range cands {
+			names[i] = c.Name
+		}
+		return ad.GUID{}, fmt.Errorf("plan: %d registered PSOs apply to the %s group %s (%s): resolve by hand", len(cands), role, p.Group, strings.Join(names, ", "))
+	}
+	var pick *ad.PSOInfo
+	if len(cands) == 1 {
+		pick = cands[0]
+	} else {
+		for i := range all {
+			if strings.EqualFold(all[i].Name, p.Group) {
+				pick = &all[i]
+				df.adopt(KindPSO, pick.Name, pick.DN, pick.GUID, true)
+				break
+			}
+		}
+	}
+	if pick == nil {
+		df.add(Change{Kind: "pso", Action: "create", Target: p.Group, NeedsDA: true,
+			Detail: describePSO(want) + "; applies to " + p.Group,
+			Op:     &Op{Type: opPSOCreate, Name: p.Group, ParentDN: ad.PSOContainer(df.m.DomainDN), PSO: &want, GroupDN: groupDN}})
+		return ad.GUID{}, nil
+	}
+	if diffs := psoDiff(pick.Settings, want); len(diffs) > 0 {
+		df.add(Change{Kind: "pso", Action: "update", Target: pick.Name, NeedsDA: true, Detail: strings.Join(diffs, "; "),
+			Op: &Op{Type: opPSOUpdate, Name: pick.Name, DN: pick.DN, PSO: &want}})
+	}
+	if !containsFold(pick.AppliesTo, groupDN) {
+		df.add(Change{Kind: "pso", Action: "link", Target: pick.Name, NeedsDA: true, Detail: "msDS-PSOAppliesTo += " + groupDN,
+			Op: &Op{Type: opPSOLink, Name: pick.Name, DN: pick.DN, GroupDN: groupDN}})
+	}
+	for _, a := range pick.AppliesTo {
+		if !strings.EqualFold(a, groupDN) {
+			df.warn("PSO %s also applies to %s", pick.Name, a)
+		}
+	}
+	return pick.GUID, nil
+}
+
+func fmtDur(d time.Duration, zero string) string {
+	switch {
+	case d == 0:
+		return zero
+	case d%(24*time.Hour) == 0:
+		return fmt.Sprintf("%dd", d/(24*time.Hour))
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", d/time.Hour)
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%dm", d/time.Minute)
+	}
+	return d.String()
+}
+
+func describePSO(s ad.PSOSettings) string {
+	return fmt.Sprintf("precedence %d, min length %d, complexity %t, history %d, max age %s, min age %s, lockout %d / %s / %s, reversible false",
+		s.Precedence, s.MinLength, s.Complexity, s.History, fmtDur(s.MaxAge, "never"), fmtDur(s.MinAge, "0"),
+		s.LockoutThreshold, fmtDur(s.LockoutDuration, "until unlocked"), fmtDur(s.LockoutWindow, "0"))
+}
+
+func psoDiff(cur, want ad.PSOSettings) []string {
+	var out []string
+	num := func(attr string, a, b int) {
+		if a != b {
+			out = append(out, fmt.Sprintf("%s %d → %d", attr, a, b))
+		}
+	}
+	flag := func(attr string, a, b bool) {
+		if a != b {
+			out = append(out, fmt.Sprintf("%s %t → %t", attr, a, b))
+		}
+	}
+	dur := func(attr string, a, b time.Duration, zero string) {
+		if a != b {
+			out = append(out, fmt.Sprintf("%s %s → %s", attr, fmtDur(a, zero), fmtDur(b, zero)))
+		}
+	}
+	num("msDS-PasswordSettingsPrecedence", cur.Precedence, want.Precedence)
+	num("msDS-MinimumPasswordLength", cur.MinLength, want.MinLength)
+	flag("msDS-PasswordComplexityEnabled", cur.Complexity, want.Complexity)
+	flag("msDS-PasswordReversibleEncryptionEnabled", cur.Reversible, want.Reversible)
+	num("msDS-PasswordHistoryLength", cur.History, want.History)
+	dur("msDS-MaximumPasswordAge", cur.MaxAge, want.MaxAge, "never")
+	dur("msDS-MinimumPasswordAge", cur.MinAge, want.MinAge, "0")
+	num("msDS-LockoutThreshold", cur.LockoutThreshold, want.LockoutThreshold)
+	dur("msDS-LockoutDuration", cur.LockoutDuration, want.LockoutDuration, "until unlocked")
+	dur("msDS-LockoutObservationWindow", cur.LockoutWindow, want.LockoutWindow, "0")
+	return out
+}
+
+func (df *differ) aces() error {
+	sync, audit := df.m.Identities[0], df.m.Identities[1]
+	specs := []ACESpec{
+		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "DS-Replication-Get-Changes",
+			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChanges},
+		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "DS-Replication-Get-Changes-All",
+			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChangesAll},
+	}
+	for _, g := range df.m.Shadow {
+		specs = append(specs, ACESpec{TargetDN: df.groupDN[strings.ToLower(g)], TargetName: "group " + g, Trustee: sync.SAM,
+			Right: "write member", Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrMember})
+	}
+	specs = append(specs, ACESpec{TargetDN: df.groupDN[strings.ToLower(df.m.Rotate.Group)], TargetName: "group " + df.m.Rotate.Group,
+		Trustee: audit.SAM, Right: "write member", Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrMember})
+	for _, t := range df.m.PwdTargets {
+		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "write pwdLastSet on descendant users",
+			Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true})
+	}
+	for _, a := range specs {
+		sid := df.sids[strings.ToLower(a.Trustee)]
+		if sid != "" && !df.pending[strings.ToLower(a.TargetDN)] {
+			sd, err := df.d.ReadSD(df.ctx, a.TargetDN)
+			if err != nil {
+				return fmt.Errorf("plan: read ACL of %s: %w", a.TargetDN, err)
+			}
+			if sd.HasACE(a.ace(sid)) {
+				continue
+			}
+		}
+		shown := sid
+		if shown == "" {
+			shown = "<" + a.Trustee + ">"
+		}
+		spec := a
+		df.add(Change{Kind: "ace", Action: "grant", Target: a.TargetName, NeedsDA: a.TargetDN == df.m.DomainDN,
+			Detail: fmt.Sprintf("%s to %s %s", a.Right, a.Trustee, a.ace(shown).SDDL()), Op: &Op{Type: opACE, ACE: &spec}})
+	}
+	return nil
+}
+
+func (df *differ) eventSource() error {
+	ok, err := df.host.EventSource(EventSourceName)
+	if err != nil {
+		return fmt.Errorf("plan: event source: %w", err)
+	}
+	if !ok {
+		df.add(Change{Kind: "eventlog", Action: "create", Target: "Application/" + EventSourceName,
+			Detail: "register the Event Log source", Op: &Op{Type: opEventSource, Name: EventSourceName}})
+	}
+	return nil
+}
+
+// resolveSDDL replaces {sync} and {audit}; ok is false if a gMSA has no SID yet.
+func (df *differ) resolveSDDL(t string) (string, bool) {
+	return substituteSIDs(t, df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)])
+}
+
+func substituteSIDs(t, syncSID, auditSID string) (string, bool) {
+	if (strings.Contains(t, "{sync}") && syncSID == "") || (strings.Contains(t, "{audit}") && auditSID == "") {
+		return "", false
+	}
+	return strings.NewReplacer("{sync}", syncSID, "{audit}", auditSID).Replace(t), true
+}
+
+// displaySDDL shows a template with account names in place of the tokens.
+func (df *differ) displaySDDL(t string) string {
+	return strings.NewReplacer("{sync}", "<"+df.m.Identities[0].SAM+">", "{audit}", "<"+df.m.Identities[1].SAM+">").Replace(t)
+}
+
+var initText = map[Init]string{InitDir: "folder", InitEmpty: "empty file", InitEmptyDB: "empty WAL-mode SQLite database",
+	InitRandom32: "32 random bytes", InitNone: "file"}
+
+func (df *differ) paths() error {
+	for _, p := range df.m.Paths {
+		cur, exists, err := df.host.PathSDDL(p.Path)
+		if err != nil {
+			return fmt.Errorf("plan: ACL of %s: %w", p.Path, err)
+		}
+		if !exists && p.Init == InitNone {
+			if strings.HasSuffix(p.Path, `\adhibp.yaml`) {
+				df.warn("%s does not exist: the services read their config there", p.Path)
+			}
+			continue
+		}
+		spec := p
+		detail := df.displaySDDL(p.SDDL) + " (" + p.Note + ")"
+		if !exists {
+			df.add(Change{Kind: "path", Action: "create", Target: p.Path, Detail: initText[p.Init] + "; " + detail, Op: &Op{Type: opPath, Path: &spec}})
+			continue
+		}
+		if want, ok := df.resolveSDDL(p.SDDL); ok {
+			norm, err := df.host.NormalizeSDDL(want)
+			if err != nil {
+				return fmt.Errorf("plan: SDDL for %s: %w", p.Path, err)
+			}
+			if norm == cur {
+				continue
+			}
+		}
+		df.add(Change{Kind: "path", Action: "set-acl", Target: p.Path, Detail: detail, Op: &Op{Type: opPath, Path: &spec}})
+	}
+	return nil
+}
+
+func (df *differ) logonRights() error {
+	for _, id := range df.m.Identities {
+		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
+			ok, err := df.host.HasLogonRight(sid)
+			if err != nil {
+				return fmt.Errorf("plan: user rights of %s: %w", id.SAM, err)
+			}
+			if ok {
+				continue
+			}
+		}
+		df.add(Change{Kind: "logon-right", Action: "grant", Target: id.SAM, Detail: "Log on as a service (SeServiceLogonRight), local policy",
+			Op: &Op{Type: opLogonRight, Account: id.SAM}})
+	}
+	gpo, err := df.host.LogonRightFromGPO()
+	if err != nil {
+		df.warn("could not tell whether a GPO defines Log on as a service: %v", err)
+	} else if gpo {
+		df.warn("a GPO defines Log on as a service on this host and replaces local grants at the next refresh: add %s and %s to that GPO",
+			df.m.Identities[0].SAM, df.m.Identities[1].SAM)
+	}
+	return nil
+}
+
+func (df *differ) services() error {
+	for _, s := range df.m.Services {
+		cur, exists, err := df.host.Service(s.Name)
+		if err != nil {
+			return fmt.Errorf("plan: service %s: %w", s.Name, err)
+		}
+		spec := s
+		if !exists {
+			df.add(Change{Kind: "service", Action: "create", Target: s.Name, Detail: df.describeService(s), Op: &Op{Type: opService, Service: &spec}})
+			continue
+		}
+		var diffs []string
+		cmp := func(field, a, b string) {
+			if a != b {
+				diffs = append(diffs, fmt.Sprintf("%s %s → %s", field, a, b))
+			}
+		}
+		cmp("command", cur.Command, s.Command)
+		cmp("account", cur.Account, s.Account)
+		cmp("start", string(cur.StartType), string(s.StartType))
+		cmp("display name", cur.DisplayName, s.DisplayName)
+		cmp("description", cur.Description, s.Description)
+		cmp("recovery", fmtRecovery(cur.Recovery, cur.ResetPeriod), fmtRecovery(s.Recovery, s.ResetPeriod))
+		if s.SDDL != "" {
+			want, ok := df.resolveSDDL(s.SDDL)
+			norm := ""
+			if ok {
+				if norm, err = df.host.NormalizeSDDL(want); err != nil {
+					return fmt.Errorf("plan: SDDL for %s: %w", s.Name, err)
+				}
+			}
+			if !ok || norm != cur.SDDL {
+				diffs = append(diffs, "sddl → "+df.displaySDDL(s.SDDL))
+			}
+		}
+		if len(diffs) > 0 {
+			df.add(Change{Kind: "service", Action: "update", Target: s.Name, Detail: strings.Join(diffs, "; "), Op: &Op{Type: opService, Service: &spec}})
+		}
+	}
+	return nil
+}
+
+func fmtRecovery(r []time.Duration, reset time.Duration) string {
+	parts := make([]string, len(r))
+	for i, d := range r {
+		parts[i] = "restart " + fmtDur(d, "0")
+	}
+	return strings.Join(parts, ", ") + " (reset " + fmtDur(reset, "0") + ")"
+}
+
+func (df *differ) describeService(s ServiceSpec) string {
+	d := fmt.Sprintf("start %s; account %s; command %s; recovery %s", s.StartType, s.Account, s.Command, fmtRecovery(s.Recovery, s.ResetPeriod))
+	if s.SDDL != "" {
+		d += "; sddl " + df.displaySDDL(s.SDDL)
+	}
+	return d
+}

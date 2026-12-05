@@ -29,9 +29,10 @@ const (
 var userAttrs = strings.Split(userAttrList, ",")
 
 type ldapDir struct {
-	conn    *ldap.Conn
-	baseDN  string // defaultNamingContext
-	closeFn func()
+	conn     *ldap.Conn
+	baseDN   string // defaultNamingContext
+	configNC string // configurationNamingContext
+	closeFn  func()
 }
 
 var _ Directory = (*ldapDir)(nil)
@@ -49,6 +50,25 @@ func hostPort(server string) (host, addr string) {
 // LDAPS is required because AD only returns msDS-ManagedPassword over an
 // encrypted channel and the SASL GSSAPI binds used here set up no security layer.
 func Open(ctx context.Context, server, realm string) (Directory, error) {
+	d, err := open(ctx, server, realm)
+	if err != nil {
+		return nil, err // never a typed-nil interface
+	}
+	return d, nil
+}
+
+// OpenAdmin is Open for plan and apply: the same LDAPS connection and
+// Kerberos bind as the current (administrator) identity, with the write
+// operations of Admin.
+func OpenAdmin(ctx context.Context, server, realm string) (Admin, error) {
+	d, err := open(ctx, server, realm)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func open(ctx context.Context, server, realm string) (*ldapDir, error) {
 	host, addr := hostPort(server)
 	d := &net.Dialer{Timeout: dialTimeout}
 	if dl, ok := ctx.Deadline(); ok {
@@ -74,6 +94,7 @@ func Open(ctx context.Context, server, realm string) (Directory, error) {
 	if dir.baseDN == "" {
 		dir.baseDN = realmToDN(realm)
 	}
+	dir.configNC = root.GetAttributeValue("configurationNamingContext")
 	return dir, nil
 }
 
@@ -87,7 +108,7 @@ func realmToDN(realm string) string {
 
 func (d *ldapDir) rootDSE() (*ldap.Entry, error) {
 	res, err := d.conn.Search(ldap.NewSearchRequest("", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
-		"(objectClass=*)", []string{"defaultNamingContext", "dnsHostName"}, nil))
+		"(objectClass=*)", []string{"defaultNamingContext", "configurationNamingContext", "dnsHostName"}, nil))
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -156,22 +177,23 @@ func checkPage(res *ldap.SearchResult) (cookie []byte, err error) {
 // ForestDnsZones, Configuration) for subtree searches from the domain root.
 const domainScopeOID = "1.2.840.113556.1.4.1339"
 
-// searchRequest builds one page request: paging plus the domain-scope control.
-func searchRequest(base string, scope int, filter string, attrs []string, paging *ldap.ControlPaging) *ldap.SearchRequest {
-	return ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs,
-		[]ldap.Control{paging, &ldap.ControlString{ControlType: domainScopeOID, Criticality: false}})
+// searchRequest builds one page request: paging plus the domain-scope control
+// and any extra controls.
+func searchRequest(base string, scope int, filter string, attrs []string, paging *ldap.ControlPaging, extra ...ldap.Control) *ldap.SearchRequest {
+	ctls := append([]ldap.Control{paging, &ldap.ControlString{ControlType: domainScopeOID, Criticality: false}}, extra...)
+	return ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, ctls)
 }
 
 // search runs a paged search. Any error, referral, or missing paging control
 // yields (nil, err), never a partial result.
-func (d *ldapDir) search(ctx context.Context, base string, scope int, filter string, attrs []string) ([]*ldap.Entry, error) {
+func (d *ldapDir) search(ctx context.Context, base string, scope int, filter string, attrs []string, extra ...ldap.Control) ([]*ldap.Entry, error) {
 	var out []*ldap.Entry
 	paging := ldap.NewControlPaging(pageSize)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		req := searchRequest(base, scope, filter, attrs, paging)
+		req := searchRequest(base, scope, filter, attrs, paging, extra...)
 		res, err := d.conn.Search(req)
 		if err != nil {
 			return nil, mapErr(err)
@@ -188,8 +210,8 @@ func (d *ldapDir) search(ctx context.Context, base string, scope int, filter str
 	}
 }
 
-func (d *ldapDir) one(ctx context.Context, base string, scope int, filter string, attrs []string) (*ldap.Entry, error) {
-	es, err := d.search(ctx, base, scope, filter, attrs)
+func (d *ldapDir) one(ctx context.Context, base string, scope int, filter string, attrs []string, extra ...ldap.Control) (*ldap.Entry, error) {
+	es, err := d.search(ctx, base, scope, filter, attrs, extra...)
 	if err != nil {
 		return nil, err
 	}

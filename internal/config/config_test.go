@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func example(t *testing.T) string {
@@ -187,5 +189,34 @@ func TestShadowEnabledOnlyDefault(t *testing.T) {
 	}
 	if !(Shadow{}).OnlyEnabled() {
 		t.Fatal("nil EnabledOnly must mean true")
+	}
+}
+
+func TestDurationMarshalRoundTrip(t *testing.T) {
+	c, err := loadMutated(t, "version: 2", "version: 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Domains[0].StatusGroup = "HelpDesk"
+	b, err := yaml.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"max_age: 7d", "duration: 15m0s", "status_group: HelpDesk"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("marshalled config lacks %q:\n%s", want, b)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "r.yaml")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	back, err := Load(p)
+	if err != nil {
+		t.Fatalf("reload: %v\n%s", err, b)
+	}
+	if back.Hashes.MaxAge != c.Hashes.MaxAge || back.Domain().Policies.Baseline.Lockout != c.Domain().Policies.Baseline.Lockout ||
+		back.Domain().StatusGroup != "HelpDesk" {
+		t.Fatal("round trip changed values")
 	}
 }

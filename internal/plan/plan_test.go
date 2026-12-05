@@ -1,0 +1,629 @@
+package plan
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+const (
+	domainDN = "DC=corp,DC=contoso,DC=com"
+	staffOU  = "OU=Staff," + domainDN
+	usersCN  = "CN=Users," + domainDN
+)
+
+// memReg is an in-memory registry that keeps insertion order.
+type memReg struct{ objs []state.Object }
+
+func (r *memReg) Registry() ([]state.Object, error) { return slices.Clone(r.objs), nil }
+
+func (r *memReg) Register(kind, name string, g ad.GUID, adopted bool) error {
+	for i, o := range r.objs {
+		if o.Kind == kind && o.Name == name {
+			r.objs[i].GUID, r.objs[i].Adopted = g, adopted
+			return nil
+		}
+	}
+	r.objs = append(r.objs, state.Object{Kind: kind, Name: name, GUID: g, Adopted: adopted})
+	return nil
+}
+
+type env struct {
+	cfgPath string
+	cfg     *config.Config
+	hash    string
+	ad      *ad.FakeAdmin
+	reg     Registry
+	host    *FakeHost
+}
+
+func userGUID(n byte) ad.GUID { return ad.GUID{0xC0, n} }
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	src, err := os.ReadFile("testdata/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "adhibp.yaml")
+	if err := os.WriteFile(p, src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &env{cfgPath: p, reg: &memReg{}, host: NewFakeHost()}
+	e.load(t)
+	f := ad.NewFakeAdmin(domainDN)
+	f.AddPrincipal("PWAUDIT01$")
+	f.AddPrincipal("HelpDesk")
+	f.AddOU(staffOU)
+	f.AddOU("OU=Service Accounts," + staffOU)
+	f.AddOU(usersCN)
+	f.AddUser(ad.User{GUID: userGUID(1), SAM: "alice", DN: "CN=alice," + staffOU, Enabled: true})
+	f.AddUser(ad.User{GUID: userGUID(2), SAM: "bob", DN: "CN=bob,OU=Sales," + staffOU, Enabled: true})
+	f.AddUser(ad.User{GUID: userGUID(3), SAM: "svc-app", DN: "CN=svc-app,OU=Service Accounts," + staffOU, Enabled: true})
+	f.SetKDSKeys(ad.KDSKey{Created: time.Now().Add(-30 * 24 * time.Hour), UseStart: time.Now().Add(-30 * 24 * time.Hour)})
+	e.ad = f
+	return e
+}
+
+func (e *env) load(t *testing.T) {
+	t.Helper()
+	c, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := config.Hash(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.cfg, e.hash = c, h
+}
+
+func (e *env) build(t *testing.T) *Plan {
+	t.Helper()
+	p, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	return p
+}
+
+func (e *env) apply(t *testing.T, p *Plan) error {
+	t.Helper()
+	return Apply(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host)
+}
+
+func golden(t *testing.T, name string, got []byte) {
+	t.Helper()
+	path := filepath.Join("testdata", name)
+	if *update {
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%v (run with -update to create)", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s differs from golden (run with -update to accept):\n%s", name, got)
+	}
+}
+
+func find(p *Plan, kind, action, target string) *Change {
+	for i, c := range p.Changes {
+		if c.Kind == kind && c.Action == action && c.Target == target {
+			return &p.Changes[i]
+		}
+	}
+	return nil
+}
+
+func TestPlanFromScratchGolden(t *testing.T) {
+	e := newEnv(t)
+	p := e.build(t)
+	var out bytes.Buffer
+	if err := p.Render(&out); err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "scratch.golden", out.Bytes())
+
+	aud := find(p, "gmsa", "create", "gmsa-hibp-aud$")
+	if aud == nil || !slices.Equal(aud.Op.Retrievers, []string{"PWAUDIT01$", "gmsa-hibp-aud$"}) || !aud.NeedsDA {
+		t.Fatalf("audit gMSA change: %+v", aud)
+	}
+	if s := find(p, "gmsa", "create", "gmsa-hibp-sync$"); s == nil || !slices.Equal(s.Op.Retrievers, []string{"PWAUDIT01$"}) {
+		t.Fatalf("sync gMSA change: %+v", s)
+	}
+	var repl int
+	for _, c := range p.Changes {
+		if c.Kind == "ace" && c.Target == "domain head" {
+			repl++
+			if !c.NeedsDA || c.Op.ACE.Trustee != "gmsa-hibp-aud$" || c.Op.ACE.Mask != ad.RightDSControlAccess {
+				t.Errorf("replication ACE %+v", c)
+			}
+		}
+	}
+	if repl != 2 {
+		t.Errorf("want 2 replication ACEs, got %d", repl)
+	}
+	pwd := find(p, "ace", "grant", staffOU)
+	if pwd == nil || !pwd.Op.ACE.InheritUsers || pwd.Op.ACE.ObjectType != ad.AttrPwdLastSet || pwd.Op.ACE.Trustee != "gmsa-hibp-aud$" {
+		t.Fatalf("pwdLastSet ACE %+v", pwd)
+	}
+	rot := find(p, "pso", "create", "PSO-Rotate")
+	if rot == nil || rot.Op.PSO.MaxAge != 14*24*time.Hour || rot.Op.PSO.MinAge != 0 || rot.Op.PSO.MinLength != 15 || rot.Op.PSO.Precedence != 10 {
+		t.Fatalf("rotate PSO %+v", rot)
+	}
+	sync := find(p, "service", "create", SyncService)
+	if sync == nil || !strings.Contains(sync.Op.Service.Command, "--status-group S-1-5-21-") || sync.Op.Service.StartType != StartAutoDelayed ||
+		sync.Op.Service.Account != `CORP\gmsa-hibp-sync$` {
+		t.Fatalf("sync service %+v", sync)
+	}
+	audit := find(p, "service", "create", AuditService)
+	if audit == nil || audit.Op.Service.StartType != StartDemand || !strings.Contains(audit.Op.Service.SDDL, "(A;;LCRP;;;{sync})") {
+		t.Fatalf("audit service %+v", audit)
+	}
+	var ps bytes.Buffer
+	if err := EmitPS1(p, &ps); err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "scratch.ps1.golden", ps.Bytes())
+}
+
+func TestApplyFromScratchThenPlanIsEmpty(t *testing.T) {
+	e := newEnv(t)
+	dir := t.TempDir()
+	st, err := state.OpenState(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e.reg = st
+	p := e.build(t)
+	if err := e.apply(t, p); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	again := e.build(t)
+	if len(again.Changes) != 0 {
+		var b bytes.Buffer
+		again.Render(&b)
+		t.Fatalf("second plan not empty:\n%s", b.String())
+	}
+
+	ctx := context.Background()
+	aud, err := e.ad.FindGMSA(ctx, "gmsa-hibp-aud$")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, _ := e.ad.SIDOf(ctx, "PWAUDIT01$")
+	if !slices.Equal(aud.Retrievers, []string{host, aud.SID}) {
+		t.Fatalf("audit retrievers %v, want host and self", aud.Retrievers)
+	}
+	syn, _ := e.ad.FindGMSA(ctx, "gmsa-hibp-sync$")
+	if !slices.Equal(syn.Retrievers, []string{host}) {
+		t.Fatalf("sync retrievers %v", syn.Retrievers)
+	}
+	head, _ := e.ad.ReadSD(ctx, domainDN)
+	for _, r := range []ad.GUID{ad.RightReplGetChanges, ad.RightReplGetChangesAll} {
+		if !head.HasACE(ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent, ObjectType: r, SID: aud.SID}) {
+			t.Errorf("domain head lacks %s for audit", r)
+		}
+		if head.HasACE(ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent, ObjectType: r, SID: syn.SID}) {
+			t.Errorf("sync gMSA got replication right %s", r)
+		}
+	}
+	rot, _ := e.ad.ReadSD(ctx, "CN=PSO-Rotate,"+usersCN)
+	member := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent, ObjectType: ad.AttrMember}
+	if a := member; true {
+		a.SID = aud.SID
+		if !rot.HasACE(a) {
+			t.Error("rotate group: audit cannot write member")
+		}
+		a.SID = syn.SID
+		if rot.HasACE(a) {
+			t.Error("rotate group: sync can write member")
+		}
+	}
+	base, _ := e.ad.ReadSD(ctx, "CN=PSO-Baseline,"+usersCN)
+	if a := member; true {
+		a.SID = syn.SID
+		if !base.HasACE(a) {
+			t.Error("shadow group: sync cannot write member")
+		}
+	}
+	svc := e.host.Services[AuditService]
+	if !strings.Contains(svc.SDDL, "(A;;LCRP;;;"+syn.SID+")") || strings.Contains(svc.SDDL, "{") {
+		t.Fatalf("audit service SDDL %q", svc.SDDL)
+	}
+	auditDB := e.host.Paths[`C:\ProgramData\adhibp\state\audit.db-wal`]
+	if auditDB.Init != InitEmpty || !strings.Contains(auditDB.SDDL, "(A;;0x12019f;;;"+aud.SID+")") || !strings.Contains(auditDB.SDDL, "(A;;FR;;;"+syn.SID+")") ||
+		!strings.Contains(auditDB.SDDL, "(D;;SD;;;WD)") {
+		t.Fatalf("audit.db-wal ACL %q", auditDB.SDDL)
+	}
+	if k := e.host.Paths[`C:\ProgramData\adhibp\state\names.key`]; k.Init != InitRandom32 || strings.Contains(k.SDDL, ";BA)") {
+		t.Fatalf("names.key %+v", k)
+	}
+	if !e.host.Rights[syn.SID] || !e.host.Rights[aud.SID] || !e.host.Sources[EventSourceName] {
+		t.Fatal("logon rights or event source missing")
+	}
+	objs, _ := st.Registry()
+	kinds := map[string]int{}
+	for _, o := range objs {
+		kinds[o.Kind]++
+	}
+	if kinds[KindGroup] != 2 || kinds[KindPSO] != 2 || kinds[KindGMSA] != 2 || kinds[KindOU] != 1 || kinds[KindService] != 2 {
+		t.Fatalf("registry kinds %v", kinds)
+	}
+}
+
+func TestPlanAdoptsExisting(t *testing.T) {
+	e := newEnv(t)
+	f := e.ad
+	bg := f.AddGroupNamed("PSO-Baseline", usersCN)
+	rg := f.AddGroupNamed("PSO-Rotate", usersCN)
+	base, rot := e.cfg.Domain().ResolvedPolicies()
+	bs, rs := psoSettings(base), psoSettings(rot)
+	rs.MaxAge = 15 * 24 * time.Hour
+	bp := f.AddPSO("PSO-Baseline", bs, "CN=PSO-Baseline,"+usersCN)
+	rp := f.AddPSO("PSO-Rotate", rs, "CN=PSO-Rotate,"+usersCN)
+	for _, r := range []struct {
+		kind, name string
+		g          ad.GUID
+	}{{KindGroup, "PSO-Baseline", bg}, {KindGroup, "PSO-Rotate", rg}, {KindPSO, "PSO-Baseline", bp}, {KindPSO, "PSO-Rotate", rp}} {
+		e.reg.Register(r.kind, r.name, r.g, true)
+	}
+	p := e.build(t)
+	var psoChanges []Change
+	for _, c := range p.Changes {
+		if c.Kind == "group" || c.Kind == "pso" {
+			psoChanges = append(psoChanges, c)
+		}
+	}
+	if len(psoChanges) != 1 {
+		t.Fatalf("want exactly one group/PSO change, got %+v", psoChanges)
+	}
+	c := psoChanges[0]
+	if c.Action != "update" || c.Target != "PSO-Rotate" || c.Detail != "msDS-MaximumPasswordAge 15d → 14d" {
+		t.Fatalf("change %+v", c)
+	}
+	if got := c.Target + " " + c.Detail; got != "PSO-Rotate msDS-MaximumPasswordAge 15d → 14d" {
+		t.Fatal(got)
+	}
+	for _, w := range p.Warnings {
+		if strings.Contains(w, "not in the registry") {
+			t.Errorf("registered objects reported as unregistered: %s", w)
+		}
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.build(t); len(got.Changes) != 0 {
+		t.Fatalf("plan after apply: %+v", got.Changes)
+	}
+	pso, _ := f.ListPSOs(context.Background())
+	for _, x := range pso {
+		if x.Name == "PSO-Rotate" && (x.Settings.MaxAge != 14*24*time.Hour || x.Settings.MinAge != 0) {
+			t.Fatalf("rotate PSO after apply %+v", x.Settings)
+		}
+	}
+	if slices.Contains(f.AdminCalls, "create-group:PSO-Rotate") || slices.Contains(f.AdminCalls, "create-pso:PSO-Rotate") {
+		t.Fatalf("adopted objects were recreated: %v", f.AdminCalls)
+	}
+}
+
+func TestPlanAdoptsUnregisteredWithWarning(t *testing.T) {
+	e := newEnv(t)
+	e.ad.AddGroupNamed("PSO-Rotate", usersCN)
+	p := e.build(t)
+	if c := find(p, "group", "adopt", "PSO-Rotate"); c == nil {
+		t.Fatalf("no adopt change: %+v", p.Changes)
+	}
+	var warned bool
+	for _, w := range p.Warnings {
+		warned = warned || strings.Contains(w, "group PSO-Rotate exists but is not in the registry")
+	}
+	if !warned {
+		t.Fatal("no warning for unregistered group")
+	}
+}
+
+func TestPlanRejectsPrecedenceTie(t *testing.T) {
+	t.Run("other PSO", func(t *testing.T) {
+		e := newEnv(t)
+		e.ad.AddPSO("Legacy-Admins", ad.PSOSettings{Precedence: 10, MinLength: 20, LockoutWindow: time.Minute})
+		_, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host)
+		if !errors.Is(err, ErrPrecedenceTie) || !strings.Contains(err.Error(), "Legacy-Admins") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	for name, prec := range map[string]string{"equal": "precedence: 20, inherit", "rotate weaker": "precedence: 30, inherit"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			b, _ := os.ReadFile(e.cfgPath)
+			os.WriteFile(e.cfgPath, []byte(strings.Replace(string(b), "precedence: 10, inherit", prec, 1)), 0o600)
+			e.load(t)
+			_, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host)
+			if !errors.Is(err, ErrPrecedenceTie) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestPlanWarnsUnreachablePwdLastSet(t *testing.T) {
+	e := newEnv(t)
+	locked := "OU=Locked," + staffOU
+	e.ad.AddOU(locked)
+	e.ad.SetProtected(locked)
+	e.ad.AddUser(ad.User{GUID: userGUID(4), SAM: "carol", DN: "CN=carol," + locked, Enabled: true})
+	e.ad.AddUser(ad.User{GUID: userGUID(5), SAM: "dave", DN: "CN=dave," + staffOU, Enabled: true, AdminCount: true})
+	// A scope-group member outside every include OU anchors at its parent.
+	g := e.ad.AddGroupNamed("PSO-Baseline", usersCN)
+	e.reg.Register(KindGroup, "PSO-Baseline", g, true)
+	e.ad.AddUser(ad.User{GUID: userGUID(6), SAM: "erin", DN: "CN=erin,OU=Contractors," + domainDN, Enabled: true})
+	e.ad.AddMember("CN=PSO-Baseline,"+usersCN, userGUID(6))
+	p := e.build(t)
+	var w string
+	for _, x := range p.Warnings {
+		if strings.Contains(x, "pwdLastSet ACE cannot reach") {
+			w = x
+		}
+	}
+	if !strings.Contains(w, "carol (inheritance blocked at "+strings.ToLower(locked)+")") || !strings.Contains(w, "dave (adminCount=1") ||
+		!strings.Contains(w, "cannot reach 2 scope member(s)") {
+		t.Fatalf("warning %q", w)
+	}
+	if strings.Contains(w, "svc-app") || strings.Contains(w, "alice") {
+		t.Fatalf("reachable or excluded users listed: %q", w)
+	}
+	if find(p, "ace", "grant", "OU=Contractors,"+domainDN) == nil {
+		t.Fatal("no pwdLastSet ACE on the parent OU of an out-of-include scope member")
+	}
+}
+
+func TestApplyRefusesStalePlan(t *testing.T) {
+	t.Run("config changed", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		b, _ := os.ReadFile(e.cfgPath)
+		os.WriteFile(e.cfgPath, append(b, []byte("# edited\n")...), 0o600)
+		e.load(t)
+		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
+		}
+		if len(e.ad.AdminCalls) != 0 || len(e.host.Calls) != 0 {
+			t.Fatal("changes made")
+		}
+	})
+	t.Run("domain head ACL changed", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		ctx := context.Background()
+		sd, _ := e.ad.ReadSD(ctx, domainDN)
+		e.ad.WriteDACL(ctx, domainDN, sd.WithAddedACE(ad.ACE{Type: ad.AceAccessAllowed, Mask: 1, SID: "S-1-5-11"}))
+		e.ad.AdminCalls = nil
+		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
+		}
+		if len(e.ad.AdminCalls) != 0 {
+			t.Fatal("changes made")
+		}
+	})
+	t.Run("registered object changed", func(t *testing.T) {
+		e := newEnv(t)
+		g := e.ad.AddGroupNamed("PSO-Rotate", usersCN)
+		e.reg.Register(KindGroup, "PSO-Rotate", g, true)
+		p := e.build(t)
+		e.ad.Touch(g)
+		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("host changed", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		e.host.Services[SyncService] = ServiceSpec{Name: SyncService, Command: "other.exe"}
+		if err := e.apply(t, p); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("edited plan file", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.build(t)
+		path := filepath.Join(t.TempDir(), "plan.json")
+		if err := p.WriteFile(path); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(path)
+		os.WriteFile(path, bytes.Replace(b, []byte(`"trustee": "gmsa-hibp-aud$"`), []byte(`"trustee": "attacker"`), 1), 0o600)
+		q, err := ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.apply(t, q); !errors.Is(err, ErrStalePlan) {
+			t.Fatalf("err = %v", err)
+		}
+		if len(e.ad.AdminCalls) != 0 {
+			t.Fatal("changes made")
+		}
+	})
+	t.Run("fresh plan file applies", func(t *testing.T) {
+		e := newEnv(t)
+		path := filepath.Join(t.TempDir(), "plan.json")
+		if err := e.build(t).WriteFile(path); err != nil {
+			t.Fatal(err)
+		}
+		q, err := ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.apply(t, q); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestApplyStopsWithoutKDSRootKey(t *testing.T) {
+	e := newEnv(t)
+	e.ad.SetKDSKeys()
+	p := e.build(t)
+	if p.Changes[0].Kind != "kds-root-key" {
+		t.Fatalf("first change %+v", p.Changes[0])
+	}
+	if err := e.apply(t, p); !errors.Is(err, ErrKDSMissing) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(e.ad.AdminCalls) != 0 || len(e.host.Calls) != 0 {
+		t.Fatal("changes made")
+	}
+}
+
+func TestPlanWarnsYoungKDSKeyAndGPORight(t *testing.T) {
+	e := newEnv(t)
+	e.ad.SetKDSKeys(ad.KDSKey{Created: time.Now().Add(-2 * time.Hour), UseStart: time.Now().Add(-12 * time.Hour)})
+	e.host.GPORight = true
+	e.host.Others = []string{"SomeAgent"}
+	p := e.build(t)
+	all := strings.Join(p.Warnings, "\n")
+	for _, want := range []string{"KDS root key is only 2h0m0s old", "a GPO defines Log on as a service", "also runs other services: SomeAgent"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("warnings lack %q:\n%s", want, all)
+		}
+	}
+}
+
+func TestEmitPS1Idempotent(t *testing.T) {
+	e := newEnv(t)
+	e.ad.SetKDSKeys()
+	p := e.build(t)
+	var b bytes.Buffer
+	if err := EmitPS1(p, &b); err != nil {
+		t.Fatal(err)
+	}
+	s := b.String()
+	lines := strings.Split(s, "\n")
+	guards := map[string]string{
+		"New-ADGroup ":          "if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {",
+		"New-ADServiceAccount ": "if (-not (Get-ADServiceAccount -Filter 'sAMAccountName -eq $sam')) {",
+		"New-ADObject ":         "if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {",
+		"New-EventLog ":         "if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {",
+		"Add-KdsRootKey ":       "if (-not (Get-KdsRootKey)) {",
+		"New-Item ":             "if (-not (Test-Path -LiteralPath $Path)) {",
+	}
+	for create, guard := range guards {
+		n := 0
+		for i, l := range lines {
+			if !strings.Contains(l, create) || strings.HasPrefix(strings.TrimSpace(l), "#") {
+				continue
+			}
+			n++
+			ok := false
+			for j := i - 1; j >= 0 && j >= i-4; j-- {
+				ok = ok || strings.Contains(lines[j], guard)
+			}
+			if !ok {
+				t.Errorf("line %d %q is not guarded by %q", i+1, l, guard)
+			}
+		}
+		if n == 0 {
+			t.Errorf("script never calls %q", create)
+		}
+	}
+	if c := strings.Count(s, "if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n'))"); c != 2 {
+		t.Errorf("want 2 Get-ADGroup guards (baseline, rotate), got %d", c)
+	}
+	for _, want := range []string{
+		"Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @('PWAUDIT01$', 'gmsa-hibp-aud$')",
+		"Add-AdhibpAce -Path 'DC=corp,DC=contoso,DC=com' -Sam 'gmsa-hibp-aud$' -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'",
+		"'msDS-MaximumPasswordAge' = [long]-12096000000000",
+		"[AdhibpLsa]::Grant((Get-AdhibpSid 'gmsa-hibp-sync$'), 'SeServiceLogonRight')",
+		"-Sddl 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)",
+		"$e.InheritanceType -eq $rule.InheritanceType", // ACE helper checks before adding
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("script lacks %q", want)
+		}
+	}
+}
+
+func TestUninstallReverseOrder(t *testing.T) {
+	e := newEnv(t)
+	st, err := state.OpenState(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e.reg = st
+	g := e.ad.AddGroupNamed("PSO-Rotate", usersCN)
+	if err := st.Register(KindGroup, "PSO-Rotate", g, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatal(err)
+	}
+	objs, _ := st.Registry()
+	cs, err := Uninstall(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != len(objs) {
+		t.Fatalf("%d changes for %d objects", len(cs), len(objs))
+	}
+	for i, c := range cs {
+		o := objs[len(objs)-1-i]
+		if c.Kind != o.Kind || c.Target != o.Name {
+			t.Fatalf("change %d = %s %s, want %s %s", i, c.Kind, c.Target, o.Kind, o.Name)
+		}
+	}
+	if cs[0].Kind != KindService || cs[0].Target != AuditService || cs[0].Action != "delete" {
+		t.Fatalf("first removal %+v", cs[0])
+	}
+	if last := cs[len(cs)-1]; last.Kind != KindGroup || last.Target != "PSO-Rotate" || last.Action != "keep" {
+		t.Fatalf("last %+v: the adopted group was registered first and is kept", last)
+	}
+	for _, c := range cs {
+		if c.Kind == KindOU && c.Action != "keep" {
+			t.Fatalf("OU not kept: %+v", c)
+		}
+		if c.Kind == KindGMSA && c.Action != "delete" {
+			t.Fatalf("created gMSA not deleted: %+v", c)
+		}
+	}
+	var b bytes.Buffer
+	RenderChanges(&b, cs)
+	golden(t, "uninstall.golden", b.Bytes())
+}
+
+func TestPlanFileRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	p := e.build(t)
+	path := filepath.Join(t.TempDir(), "p.json")
+	if err := p.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	q, err := ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i, ok := sameChanges(p.Changes, q.Changes); !ok || q.CfgHash != p.CfgHash || q.ADFingerprint != p.ADFingerprint {
+		t.Fatalf("round trip differs at %d", i)
+	}
+	os.WriteFile(path, []byte(`{"format":1,"bogus":true}`), 0o600)
+	if _, err := ReadFile(path); err == nil {
+		t.Fatal("unknown field accepted")
+	}
+}
