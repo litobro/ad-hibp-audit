@@ -141,8 +141,13 @@ Requirements:
   disabled accounts, so disabled users would prove nothing. Lock both down for
   the duration:
   - logon hours set to none (the KDC also refuses Kerberos outside logon hours);
-  - no group memberships beyond the baseline group the sync adds;
+  - no group memberships other than the test baseline group you add by hand
+  (next point);
   - "Account is sensitive and cannot be delegated" set.
+- Both test users are members of the audit scope group (for example
+  `PSO-Test-Baseline`), added **by hand**. In report-only mode the sync is a
+  dry run: it reports the adds it would make and writes nothing, so it never
+  puts them in the group.
 - Test user A has a known-breached password of at least 15 characters that the
   baseline PSO accepts. If the PSO rejects every breached password you try,
   temporarily relax the **test** PSO, not a production one. Test user B has a
@@ -159,9 +164,12 @@ Requirements:
 
    Wait for `adhibp-audit` to stop (`adhibp status`, or the 1001 event).
 2. Look at the result:
-   - the report in `<root>\reports\` has a line for each test user;
-   - `adhibp status <user A>` shows an open flag from the audit snapshot;
-   - `adhibp status <user B>` shows "not flagged".
+   - the report in `<root>\reports\` has a line for each test user, with
+     `"breached":true` for A and `"breached":false` for B;
+   - the Application log has a 1100 event for A with `mode=report-only`, and
+     none for B;
+   - `adhibp status <user A>` still reads "not flagged": report-only mode
+     writes no ledger entry, so there is no open flag in the snapshot.
 3. Check the directory. User A is **not** in the rotate group and its
    `pwdLastSet` is unchanged: report-only mode changes nothing.
 4. Run a second audit the same way, without restarting any service:
@@ -177,8 +185,9 @@ Requirements:
 
 ### Pass and fail
 
-- Pass: user A is reported as breached with no group change; user B is not
-  flagged; each `run audit --outside-window` produced one 1900 event with
+- Pass: user A has a `breached:true` report line and a 1100 event with
+  `mode=report-only`, with no group change; user B is not reported as
+  breached; each `run audit --outside-window` produced one 1900 event with
   `detail=outside_window`, and both runs ended with 1001 and no replication
   error; no `no_password` for in-scope accounts.
 - Fail: A not reported as breached (the hash did not match, or the password is
@@ -188,8 +197,8 @@ Requirements:
 
 ### Cleanup
 
-Disable both test users, or reset A to a random password and then disable it.
-Restore any PSO setting you relaxed. Remove the logon-hours restriction only if
+Remove both test users from the scope group. Disable both test users, or
+reset A to a random password and then disable it. Restore any PSO setting you relaxed. Remove the logon-hours restriction only if
 you will reuse the accounts.
 
 
@@ -224,17 +233,21 @@ Requirements:
    Admin is marked.
 3. `adhibp apply check3.plan -m "check 3"`. Then run `adhibp plan` again. It
    must list no changes.
-4. Run `adhibp uninstall --plan`. It lists everything `apply` created, in
-   removal order. Remove those objects by hand (the command lists them but
-   does not remove them), then delete the config and the state folder.
+4. Leave everything in place. Checks 2 and 5 need the services and test
+   objects. Do the teardown (`adhibp uninstall --plan`, then remove what it
+   lists, by hand, and delete the config and the state folder) at the end of
+   check 5, not now. Run `adhibp uninstall --plan` here only to read it.
 
 ### Windows smoke tests on the real host
 
 Run these after step 3, with the services installed, from an elevated prompt as
 a local administrator:
 
-1. `adhibp status`, `adhibp secrets set smtp -m "check 3"` (give any password)
-   and `adhibp run sync -m "check 3"` all succeed. This proves that the pipe
+1. `adhibp status`, `adhibp secrets set smtp -m "check 3"` and
+   `adhibp run sync -m "check 3"` all succeed. Use your real SMTP password if
+   you have one. If you give a dummy, replace it with the real one (or with
+   a fresh `secrets set smtp`) before the services send mail, and delete
+   `state\sync\smtp.secret` at teardown. This proves that the pipe
    client's check of the server's SID can open the process token of the gMSA
    service process, and that the server's `identify` step works with the
    client's SecurityIdentification-level open.
@@ -244,7 +257,14 @@ a local administrator:
    owned by BUILTIN\Administrators, and `admin\apply.db` likewise. Check the
    owner with `Get-Acl`. The `admin\` folder has a protected DACL: SYSTEM and
    Administrators only.
-4. `adhibp run audit --outside-window -m "check 3"` produces one 1900 event
+4. First get a current hash store: `adhibp run hashes -m "check 3"`, then
+   wait for it to finish (`adhibp status` shows the store version and age). It
+   downloads all 1,048,576 ranges, so plan for hours rather than minutes,
+   depending on your link and the API. The store holds 16 bytes per hash, which
+   for roughly a billion NTLM hashes is on the order of 16 to 20 GB, and the
+   job needs 10% more free disk than its estimate (it checks, and skips with
+   event 1300 if short). Then
+   `adhibp run audit --outside-window -m "check 3"` produces one 1900 event
    with `detail=outside_window` and a completed audit run (events 1000 and
    1001). Run it in report-only mode.
 5. Script-based installs: run `adhibp apply --emit-ps1 out.ps1` and read the
@@ -260,11 +280,12 @@ a local administrator:
   `apply`, a wrong owner or DACL, or an unelevated administrator who is not
   refused. Stop and report back.
 
-## Check 4: import-v1 against the live v1 tasks
+## Check 4: import-v1 and plan, review only
 
-Proves that the v2 config can adopt the v1 objects, and that `plan` then shows
-only the differences you expect. Do this on a copy of the real config path
-(`--out`), not over a working config.
+Proves that the v2 config can adopt the v1 objects, and that `plan` shows only
+the differences you expect. This check changes nothing in AD or on the host.
+Applying the imported config is a production change; it is done at cutover,
+after check 6.
 
 Requirements:
 
@@ -283,12 +304,10 @@ Requirements:
 2. Read the output. It lists the objects that `apply` will adopt, notes,
    warnings and the v1 tasks to disable once v2 runs. `import-v1` adopts
    nothing by itself and registers nothing; it only writes the config.
-3. `adhibp plan --config v2-import.yaml`. The only differences should be the
-   ones you expect, for example the rotate PSO's maximum age changing to
-   `grace_days`. Anything else needs an explanation before you go on.
-4. Run `adhibp apply --config v2-import.yaml -m "check 4"` only when the plan shows what you want.
-   Both `plan` and `apply` do the adopting, by objectGUID. Adopted objects are
-   not changed except for those listed.
+3. `adhibp plan --config v2-import.yaml`. Review the differences. The only
+   ones should be those you expect, for example the rotate PSO's maximum age
+   changing to `grace_days`. Anything else needs an explanation before you go
+   on. Do **not** run `apply`.
 
 ### Pass and fail
 
@@ -317,10 +336,17 @@ Requirements:
 
 ### Steps
 
-1. Run a hash update (`adhibp run hashes -m "check 5"`) and a sync, so the user
-   is in the baseline group and the store is current.
-2. `adhibp enforce on -m "check 5"`. Then
-   `adhibp run audit --outside-window -m "check 5"`.
+1. Run a hash update (`adhibp run hashes -m "check 5"`) if the store is not
+   current.
+2. `adhibp enforce on -m "check 5"` **before** the sync. The sync is a dry run
+   in report-only mode (it also writes nothing when the mode is `report-only`,
+   even through `run sync`), so it only adds the user to the baseline group
+   once enforcement is on. Then `adhibp run sync -m "check 5"` and confirm the
+   user is in the baseline group. (Alternatively, add the user to the group by
+   hand and skip the sync.) Only then
+   `adhibp run audit --outside-window -m "check 5"`. Enforcement is
+   mode-wide, so do this only while the config's include list and the
+   baseline group hold nothing but test users.
 3. Confirm the account is flagged: `adhibp status <test user>` reports it
    flagged with a deadline, and event 1100 is in the Application log.
 4. Check the directory:
@@ -335,6 +361,9 @@ Requirements:
 6. Run `adhibp run audit --outside-window -m "check 5"` again. The account is
    cleared, event 1101 is logged and the user leaves the rotate group.
 7. `adhibp enforce off -m "check 5 done"`.
+8. Teardown for checks 2 to 5: `adhibp uninstall --plan`, remove what it
+   lists by hand (in the order shown), delete the config and state folder,
+   the test users and the test OU, and any dummy SMTP secret.
 
 ### Pass and fail
 
@@ -355,8 +384,11 @@ DSInternals run on the same data.
 
 Requirements:
 
-- Checks 2 to 5 passed, and v2 is applied against the real scope with
-  enforcement **`report-only`**.
+- Checks 2 to 5 passed, the test installation is torn down, and the imported
+  config has been applied (Cutover step 1, which needs your change approval)
+  against the real scope with enforcement **`report-only`**. The audit scope
+  is the adopted v1 group, which v1 keeps populated. Check 6 is the first
+  night of the side-by-side run in Cutover step 2.
 - v1 still runs on its schedule. Neither tool may touch the other's groups:
   while v2 is in report-only mode, its sync is a dry run and writes nothing.
 - The same HIBP hash file for both runs, or hash files from the same night.
@@ -390,20 +422,28 @@ Requirements:
 
 ## Cutover
 
-Do this only after checks 1 to 6 pass.
+Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
 
-1. Run v1 and v2 side by side for **7 nights**. v2 stays in `report-only`.
+1. Apply the imported config. This is the first production change:
+   `adhibp apply --config v2-import.yaml -m "cutover"`, after you have read
+   `adhibp plan --config v2-import.yaml` again. It installs the services and
+   grants the rights in README section "Rights and objects `apply` creates",
+   and it changes the adopted v1 rotate PSO's maximum age to `grace_days`.
+   Disabling the v1 tasks in step 3 happens in the same change window: until
+   then both tools act on the same objects. Take the usual change approval
+   first.
+2. Run v1 and v2 side by side for **7 nights**. v2 stays in `report-only`.
    Each night, compare the flagged sets as in check 6 and read the events and
    the daily digest.
-2. After 7 clean nights, disable the v1 scheduled tasks that `import-v1` listed
+3. After 7 clean nights, disable the v1 scheduled tasks that `import-v1` listed
    ("disable these v1 scheduled tasks once v2 runs"). Disable them; do not
    delete them yet.
-3. `adhibp enforce on -m "cutover"`. The first enforced run follows the
+4. `adhibp enforce on -m "cutover"`. The first enforced run follows the
    configured backlog (`all`, or `waves` with `per_day`).
-4. Watch the first enforced nights: events 1100 and 1200, the daily digest,
+5. Watch the first enforced nights: events 1100 and 1200, the daily digest,
    and the rotate group size. If anything looks wrong, `adhibp enforce off -m
    "<why>"` returns to report-only without removing existing flags.
-5. After a few stable weeks, delete the v1 tasks.
+6. After a few stable weeks, delete the v1 tasks.
 
 Record the dates, results and alert IDs for every step in your change record.
 
