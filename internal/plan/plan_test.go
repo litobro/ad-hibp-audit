@@ -806,20 +806,56 @@ func TestSeedAuditMode(t *testing.T) {
 	}
 }
 
-// TestLayoutHasAdminOnlyCLISpool: the CLI spools undelivered syslog events
-// in spool\cli, readable by SYSTEM and Administrators only.
-func TestLayoutHasAdminOnlyCLISpool(t *testing.T) {
-	var got *PathSpec
-	for _, p := range layout(`C:\ProgramData\adhibp`) {
-		if p.Path == `C:\ProgramData\adhibp\spool\cli` {
-			p := p
-			got = &p
+// TestLayoutHasAdminOnlyCLIFolders: the CLI spools undelivered syslog
+// events in spool\cli and writes its JSON lines to events\cli, both
+// SYSTEM and Administrators only.
+func TestLayoutHasAdminOnlyCLIFolders(t *testing.T) {
+	for _, want := range []string{`C:\ProgramData\adhibp\spool\cli`, `C:\ProgramData\adhibp\events\cli`} {
+		var got *PathSpec
+		for _, p := range layout(`C:\ProgramData\adhibp`) {
+			if p.Path == want {
+				p := p
+				got = &p
+			}
+		}
+		if got == nil || got.Init != InitDir {
+			t.Fatalf("%s: %+v", want, got)
+		}
+		if got.SDDL != "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" {
+			t.Fatalf("%s SDDL %q", want, got.SDDL)
 		}
 	}
-	if got == nil || got.Init != InitDir {
-		t.Fatalf("spool\\cli: %+v", got)
+}
+
+func TestCheckAdminFolder(t *testing.T) {
+	h := NewFakeHost()
+	root := h.Root()
+	dir := root + `\events\cli`
+	h.Paths[root] = FakePath{Dir: true}
+	h.Paths[root+`\events`] = FakePath{Dir: true}
+	if err := CheckAdminFolder(h, dir); err == nil {
+		t.Fatal("a missing folder passed")
 	}
-	if got.SDDL != "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" {
-		t.Fatalf("spool\\cli SDDL %q", got.SDDL)
+	h.Paths[dir] = FakePath{Dir: true}
+	if err := CheckAdminFolder(h, dir); err != nil {
+		t.Fatalf("trusted folder: %v", err)
+	}
+	for name, fp := range map[string]FakePath{
+		"writer":    {Dir: true, Writers: []string{"S-1-5-21-1-2-3-1105"}},
+		"reparse":   {Dir: true, Reparse: true},
+		"owner":     {Dir: true, Owner: "S-1-5-21-1-2-3-1105"},
+		"null dacl": {Dir: true, NullDACL: true},
+		"file":      {},
+	} {
+		h.Paths[dir] = fp
+		if err := CheckAdminFolder(h, dir); err == nil {
+			t.Errorf("%s passed", name)
+		}
+	}
+	// A reparse point higher up redirects the folder too.
+	h.Paths[dir] = FakePath{Dir: true}
+	h.Paths[root+`\events`] = FakePath{Dir: true, Reparse: true}
+	if err := CheckAdminFolder(h, dir); err == nil {
+		t.Error("reparse parent passed")
 	}
 }

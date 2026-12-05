@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
 )
 
 // withOutputs rewrites the harness config with a syslog target and a JSON
@@ -66,8 +67,9 @@ func TestCLIEventsReachSyslogAndJSONL(t *testing.T) {
 			}()
 		}
 	}()
-	jsonl := filepath.Join(t.TempDir(), "events")
-	h.withOutputs("tcp://"+ln.Addr().String(), jsonl)
+	svcJSONL := filepath.Join(t.TempDir(), "events")
+	h.withOutputs("tcp://"+ln.Addr().String(), svcJSONL)
+	h.trustedCLIEvents()
 	h.e.emit = h.e.deliverEvent
 
 	if code := runEnforce(h.sargs("on", "-m", "cutover"), h.e); code != 0 {
@@ -83,13 +85,59 @@ func TestCLIEventsReachSyslogAndJSONL(t *testing.T) {
 			t.Fatalf("syslog received %q", all.String())
 		}
 	}
-	files, _ := filepath.Glob(filepath.Join(jsonl, "events-*.jsonl"))
+	// JSON lines go to the CLI's own events\cli folder only, never to the
+	// service-writable outputs.jsonl.dir.
+	files, _ := filepath.Glob(filepath.Join(h.paths().CLIEvents(), "events-*.jsonl"))
 	if len(files) != 1 {
 		t.Fatalf("jsonl files %v", files)
 	}
 	b, _ := os.ReadFile(files[0])
 	if !strings.Contains(string(b), `"id":1900`) || !strings.Contains(string(b), `"id":1910`) {
 		t.Fatalf("jsonl:\n%s", b)
+	}
+	if other, _ := filepath.Glob(filepath.Join(svcJSONL, "*")); len(other) != 0 {
+		t.Fatalf("CLI wrote into outputs.jsonl.dir: %v", other)
+	}
+}
+
+// trustedCLIEvents creates events\cli on disk and on the fake host as apply
+// would: an Administrators-owned folder nobody else can write.
+func (h *harness) trustedCLIEvents() {
+	h.t.Helper()
+	if err := os.MkdirAll(h.paths().CLIEvents(), 0o700); err != nil {
+		h.t.Fatal(err)
+	}
+	h.host.Paths[h.root+`\events`] = plan.FakePath{Dir: true}
+	h.host.Paths[h.root+`\events\cli`] = plan.FakePath{Dir: true}
+}
+
+// TestCLIJSONLRefusesAnUntrustedFolder: a folder a gMSA can write, or a
+// reparse point, could redirect the administrator's write. JSON lines are
+// skipped with a note; the action and the other outputs go on.
+func TestCLIJSONLRefusesAnUntrustedFolder(t *testing.T) {
+	cases := map[string]plan.FakePath{
+		"writable by a gMSA": {Dir: true, Writers: []string{"S-1-5-21-1000-2000-3000-1105"}},
+		"reparse point":      {Dir: true, Reparse: true},
+		"untrusted owner":    {Dir: true, Owner: "S-1-5-21-1000-2000-3000-1105"},
+	}
+	for name, fp := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.writeConfig(nil)
+			h.newLedger().Close()
+			h.trustedCLIEvents()
+			h.host.Paths[h.root+`\events\cli`] = fp
+			h.e.emit = h.e.deliverEvent
+			if code := runEnforce(h.sargs("on", "-m", "cutover"), h.e); code != 0 {
+				t.Fatalf("exit %d: %s", code, h.err.String())
+			}
+			if files, _ := filepath.Glob(filepath.Join(h.paths().CLIEvents(), "*")); len(files) != 0 {
+				t.Fatalf("JSON lines written to an untrusted folder: %v", files)
+			}
+			if !strings.Contains(h.err.String(), "JSON lines skipped") {
+				t.Fatalf("no note on stderr: %q", h.err.String())
+			}
+		})
 	}
 }
 

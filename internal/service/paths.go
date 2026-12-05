@@ -49,6 +49,11 @@ func (p Paths) Reports() string  { return filepath.Join(p.Root, "reports") }
 // service reads to relay alerts by email.
 func (p Paths) AuditEvents() string { return filepath.Join(p.Root, "events", "audit") }
 
+// CLIEvents is the CLI's own JSON lines folder (SYSTEM and Administrators
+// only). The CLI never writes into a service's events folder or
+// outputs.jsonl.dir, which a gMSA may be able to write.
+func (p Paths) CLIEvents() string { return filepath.Join(p.Root, "events", "cli") }
+
 // RelayCursor is the sync service's position in AuditEvents.
 func (p Paths) RelayCursor() string { return filepath.Join(p.SyncDir(), "relay.cursor") }
 

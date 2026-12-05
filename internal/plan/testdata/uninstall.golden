@@ -34,33 +34,35 @@
        with its contents
  18. delete path C:\ProgramData\adhibp\spool
        with its contents
- 19. delete path C:\ProgramData\adhibp\events\audit
+ 19. delete path C:\ProgramData\adhibp\events\cli
        with its contents
- 20. delete path C:\ProgramData\adhibp\events
+ 20. delete path C:\ProgramData\adhibp\events\audit
        with its contents
- 21. delete path C:\ProgramData\adhibp\reports
+ 21. delete path C:\ProgramData\adhibp\events
        with its contents
- 22. delete path C:\ProgramData\adhibp\hashes
+ 22. delete path C:\ProgramData\adhibp\reports
        with its contents
- 23. delete path C:\ProgramData\adhibp\state\names.key
+ 23. delete path C:\ProgramData\adhibp\hashes
        with its contents
- 24. delete path C:\ProgramData\adhibp\state\audit\audit.db
+ 24. delete path C:\ProgramData\adhibp\state\names.key
        with its contents
- 25. delete path C:\ProgramData\adhibp\state\audit
+ 25. delete path C:\ProgramData\adhibp\state\audit\audit.db
        with its contents
- 26. delete path C:\ProgramData\adhibp\state\sync\state.db
+ 26. delete path C:\ProgramData\adhibp\state\audit
        with its contents
- 27. delete path C:\ProgramData\adhibp\state\sync
+ 27. delete path C:\ProgramData\adhibp\state\sync\state.db
        with its contents
- 28. delete path C:\ProgramData\adhibp\state
+ 28. delete path C:\ProgramData\adhibp\state\sync
        with its contents
- 29. delete path C:\ProgramData\adhibp\admin
+ 29. delete path C:\ProgramData\adhibp\state
        with its contents
- 30. delete path C:\ProgramData\adhibp
+ 30. delete path C:\ProgramData\adhibp\admin
        with its contents
- 31. delete gmsa gmsa-hibp-aud$ [DA]
+ 31. delete path C:\ProgramData\adhibp
+       with its contents
+ 32. delete gmsa gmsa-hibp-aud$ [DA]
        objectGUID 000006a0-0000-0000-0000-000000000000
- 32. delete gmsa gmsa-hibp-sync$ [DA]
+ 33. delete gmsa gmsa-hibp-sync$ [DA]
        objectGUID 000005a0-0000-0000-0000-000000000000
- 33. keep group PSO-Rotate
+ 34. keep group PSO-Rotate
        adopted (objectGUID 000001f0-0000-0000-0000-000000000000): forget it, leave it in place

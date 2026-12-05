@@ -1,4 +1,4 @@
-Changes (33; [DA] needs Domain Admin):
+Changes (34; [DA] needs Domain Admin):
   1. create gmsa gmsa-hibp-sync$ [DA]
        in CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com; dNSHostName gmsa-hibp-sync.corp.contoso.com; AES only; may retrieve its password: PWAUDIT01$
   2. create gmsa gmsa-hibp-aud$ [DA]
@@ -27,43 +27,45 @@ Changes (33; [DA] needs Domain Admin):
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse)
  14. create path C:\ProgramData\adhibp\events\audit
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;OICI;0x1200a9;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;BA) (audit writes; sync and Administrators read)
- 15. create path C:\ProgramData\adhibp\spool
+ 15. create path C:\ProgramData\adhibp\events\cli
+       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (CLI admin events as JSON lines: SYSTEM and Administrators only)
+ 16. create path C:\ProgramData\adhibp\spool
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse)
- 16. create path C:\ProgramData\adhibp\spool\sync
+ 17. create path C:\ProgramData\adhibp\spool\sync
        folder created with its ACL; O:BAD:PAI(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>) (sync only)
- 17. create path C:\ProgramData\adhibp\spool\audit
+ 18. create path C:\ProgramData\adhibp\spool\audit
        folder created with its ACL; O:BAD:PAI(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>) (audit only)
- 18. create path C:\ProgramData\adhibp\spool\cli
+ 19. create path C:\ProgramData\adhibp\spool\cli
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (CLI admin events awaiting syslog: SYSTEM and Administrators only)
- 19. create group PSO-Baseline [DA]
+ 20. create group PSO-Baseline [DA]
        global security group CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com
- 20. create group PSO-Rotate [DA]
+ 21. create group PSO-Rotate [DA]
        global security group CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com
- 21. register ou OU=Staff,DC=corp,DC=contoso,DC=com
+ 22. register ou OU=Staff,DC=corp,DC=contoso,DC=com
        record objectGUID 000002a0-0000-0000-0000-000000000000 (no directory change)
- 22. create pso PSO-Baseline [DA]
+ 23. create pso PSO-Baseline [DA]
        precedence 20, min length 15, complexity false, history 24, max age never, min age 0, lockout 10 / 15m / 15m, reversible false; applies to PSO-Baseline
- 23. create pso PSO-Rotate [DA]
+ 24. create pso PSO-Rotate [DA]
        precedence 10, min length 15, complexity false, history 24, max age 14d, min age 0, lockout 10 / 15m / 15m, reversible false; applies to PSO-Rotate
- 24. grant ace domain head [DA]
-       DS-Replication-Get-Changes to gmsa-hibp-aud$ (OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
  25. grant ace domain head [DA]
+       DS-Replication-Get-Changes to gmsa-hibp-aud$ (OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
+ 26. grant ace domain head [DA]
        DS-Replication-Get-Changes-All to gmsa-hibp-aud$ (OA;;CR;1131f6ad-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
- 26. grant ace group PSO-Baseline
+ 27. grant ace group PSO-Baseline
        write member to gmsa-hibp-sync$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-sync$>)
- 27. grant ace group PSO-Rotate
+ 28. grant ace group PSO-Rotate
        write member to gmsa-hibp-aud$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-aud$>)
- 28. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+ 29. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
        write pwdLastSet on descendant users to gmsa-hibp-aud$ (OA;CIIO;WP;bf967a0a-0de6-11d0-a285-00aa003049e2;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
- 29. create eventlog Application/adhibp
+ 30. create eventlog Application/adhibp
        register the Event Log source
- 30. grant logon-right gmsa-hibp-sync$
+ 31. grant logon-right gmsa-hibp-sync$
        Log on as a service (SeServiceLogonRight), local policy
- 31. grant logon-right gmsa-hibp-aud$
+ 32. grant logon-right gmsa-hibp-aud$
        Log on as a service (SeServiceLogonRight), local policy
- 32. create service adhibp-sync
+ 33. create service adhibp-sync
        start auto-delayed; account CORP\gmsa-hibp-sync$; command "C:\Program Files\adhibp\adhibp.exe" service sync --status-group S-1-5-21-1000-2000-3000-1102; recovery restart 1m, restart 5m, restart 15m (reset 1d)
- 33. create service adhibp-audit
+ 34. create service adhibp-audit
        start demand; account CORP\gmsa-hibp-aud$; command "C:\Program Files\adhibp\adhibp.exe" service audit; recovery restart 1m, restart 5m, restart 15m (reset 1d); sddl D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;<gmsa-hibp-sync$>)
 
 Warnings (1):

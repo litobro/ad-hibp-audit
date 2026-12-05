@@ -2,11 +2,13 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 )
 
@@ -30,65 +32,77 @@ func (e *env) outputLocation() (root, cfgPath string) {
 	return root, service.Paths{Root: root}.Config()
 }
 
-// siemOutputs reads the syslog targets and JSON lines folder from the
-// config. An unreadable config gives none: the platform channel still
-// records the event.
-func siemOutputs(cfgPath string) (config.Outputs, string) {
+// syslogOutputs reads the syslog targets from the config. An unreadable
+// config gives none: the platform channel still records the event.
+func syslogOutputs(cfgPath string) config.Outputs {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return config.Outputs{AccountNames: "plain"}, ""
+		return config.Outputs{AccountNames: "plain"}
 	}
-	oc := config.Outputs{Syslog: cfg.Outputs.Syslog, AccountNames: cfg.Outputs.AccountNames}
-	dir := ""
-	if cfg.Outputs.JSONL != nil {
-		dir = cfg.Outputs.JSONL.Dir
-	}
-	return oc, dir
+	return config.Outputs{Syslog: cfg.Outputs.Syslog, AccountNames: cfg.Outputs.AccountNames}
 }
 
 // deliverEvent records a CLI event (design section 8). The Event Log is the
 // primary channel on Windows (stderr elsewhere); the same event also goes to
-// the configured syslog targets and JSON lines folder so admin actions reach
-// the SIEM. Delivery is best effort and bounded by cliCloseWait: it never
-// fails or blocks the action, and a broken output never takes the others
-// down.
+// the configured syslog targets and, as a JSON line, to the CLI's own
+// events\cli folder, so admin actions reach the SIEM. JSON lines are never
+// written into outputs.jsonl.dir or a service's events folder: a gMSA may be
+// able to write there and redirect the administrator's write. Delivery is
+// best effort and bounded by cliCloseWait: it never fails or blocks the
+// action, and a broken output never takes the others down.
 func (e *env) deliverEvent(ev events.Event) {
 	root, cfgPath := e.outputLocation()
 	spool := service.Paths{Root: root}.Spool("cli")
-	siem, jsonlDir := siemOutputs(cfgPath)
-	hasSIEM := len(siem.Syslog) > 0 || jsonlDir != ""
+	sys := syslogOutputs(cfgPath)
 	if !platformEventLog {
 		fmt.Fprintln(e.errOut, events.CEF(ev, "cli"))
 	}
-	all := siem
+	all := sys
 	all.EventLog = platformEventLog
-	if sendEvent(ev, all, spool, jsonlDir) == nil {
-		return
-	}
-	if platformEventLog {
-		if err := sendEvent(ev, config.Outputs{EventLog: true, AccountNames: siem.AccountNames}, "", ""); err != nil {
-			fmt.Fprintf(e.errOut, "adhibp: event log unavailable (%v); event %d: %s\n", err, ev.ID, ev.Name)
+	if sendEvent(ev, all, spool) != nil {
+		if platformEventLog {
+			if err := sendEvent(ev, config.Outputs{EventLog: true, AccountNames: sys.AccountNames}, ""); err != nil {
+				fmt.Fprintf(e.errOut, "adhibp: event log unavailable (%v); event %d: %s\n", err, ev.ID, ev.Name)
+			}
+		}
+		if len(sys.Syslog) > 0 {
+			if err := sendEvent(ev, sys, spool); err != nil {
+				fmt.Fprintf(e.errOut, "adhibp: event %d not sent to syslog: %v\n", ev.ID, err)
+			}
 		}
 	}
-	if hasSIEM {
-		if err := sendEvent(ev, siem, spool, jsonlDir); err != nil {
-			fmt.Fprintf(e.errOut, "adhibp: event %d not sent to syslog or JSON lines: %v\n", ev.ID, err)
-		}
+	if err := e.writeCLIJSONL(root, events.ApplyNames(ev, sys.AccountNames, nil)); err != nil {
+		fmt.Fprintf(e.errOut, "adhibp: event %d: JSON lines skipped: %v\n", ev.ID, err)
 	}
+}
+
+// writeCLIJSONL appends ev to events\cli\events-YYYY-MM-DD.jsonl after
+// checking the folder with the plan host's rules (trusted owner, no reparse
+// point, no untrusted writer). The file is opened without following a
+// reparse point.
+func (e *env) writeCLIJSONL(root string, ev events.Event) error {
+	if e.newHost == nil {
+		return fmt.Errorf("no host checks available")
+	}
+	h, err := e.newHost(root)
+	if err != nil {
+		return err
+	}
+	if err := plan.CheckAdminFolder(h, plan.CLIEventsDir(root)); err != nil {
+		return err
+	}
+	name := filepath.Join(service.Paths{Root: root}.CLIEvents(), "events-"+ev.Time.UTC().Format("2006-01-02")+".jsonl")
+	return appendNoFollow(name, append(events.JSON(ev), '\n'))
 }
 
 // sendEvent delivers ev through a bus built from oc and closes it within
 // cliCloseWait. Only a bus that cannot be built is an error; once built,
 // delivery is best effort.
-func sendEvent(ev events.Event, oc config.Outputs, spool, jsonlDir string) error {
-	if !oc.EventLog && len(oc.Syslog) == 0 && jsonlDir == "" {
+func sendEvent(ev events.Event, oc config.Outputs, spool string) error {
+	if !oc.EventLog && len(oc.Syslog) == 0 {
 		return nil
 	}
-	opts := []outputs.Option{outputs.WithCloseTimeout(cliCloseWait)}
-	if jsonlDir != "" {
-		opts = append(opts, outputs.WithJSONLDir(jsonlDir))
-	}
-	bus, err := outputs.NewBus(oc, spool, nil, opts...)
+	bus, err := outputs.NewBus(oc, spool, nil, outputs.WithCloseTimeout(cliCloseWait))
 	if err != nil {
 		return err
 	}
