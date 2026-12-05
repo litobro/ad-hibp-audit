@@ -2,6 +2,7 @@ package outputs
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -47,8 +48,11 @@ type syslogSink struct {
 	attempt int
 
 	wake chan struct{}
-	stop chan struct{}
+	ctx  context.Context
+	stop context.CancelFunc
 	done chan struct{}
+
+	onSpool func()
 }
 
 func newSyslogSink(idx int, sc config.Syslog, spoolDir string, o options) (*syslogSink, error) {
@@ -59,8 +63,9 @@ func newSyslogSink(idx int, sc config.Syslog, spoolDir string, o options) (*sysl
 	s := &syslogSink{
 		scheme: u.Scheme, addr: u.Host, host: o.host, version: o.version,
 		timeout: o.dialTimout, backoff: o.backoff, spoolCap: o.spoolCap,
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
+		wake: make(chan struct{}, 1), done: make(chan struct{}), onSpool: o.onSpool,
 	}
+	s.ctx, s.stop = context.WithCancel(o.ctx)
 	switch u.Scheme {
 	case "udp", "tcp", "tls":
 	default:
@@ -103,6 +108,10 @@ func newSyslogSink(idx int, sc config.Syslog, spoolDir string, o options) (*sysl
 		}
 		sum := sha256.Sum256([]byte(sc.Target))
 		s.spoolPath = filepath.Join(spoolDir, "syslog-"+strconv.Itoa(idx)+"-"+hex.EncodeToString(sum[:4])+".spool")
+		s.recoverSpool()
+		if st, err := os.Stat(s.spoolPath); err == nil && st.Size() > 0 {
+			s.poke()
+		}
 		go s.retryLoop()
 	} else {
 		close(s.done)
@@ -120,9 +129,10 @@ func (s *syslogSink) payload(e events.Event) []byte {
 func (s *syslogSink) dial() (net.Conn, error) {
 	d := net.Dialer{Timeout: s.timeout}
 	if s.scheme == "tls" {
-		return tls.DialWithDialer(&d, "tcp", s.addr, s.tlsCfg)
+		td := tls.Dialer{NetDialer: &d, Config: s.tlsCfg}
+		return td.DialContext(s.ctx, "tcp", s.addr)
 	}
-	return d.Dial(s.scheme, s.addr)
+	return d.DialContext(s.ctx, s.scheme, s.addr)
 }
 
 func (s *syslogSink) Write(e events.Event) {
@@ -141,13 +151,19 @@ func (s *syslogSink) Write(e events.Event) {
 	defer s.mu.Unlock()
 	// Preserve order: while a backlog exists, new events join it.
 	if st, err := os.Stat(s.spoolPath); err == nil && st.Size() > 0 {
-		s.appendSpool(frame)
-		s.poke()
+		s.spool(frame)
 		return
 	}
 	if err := s.send(frame); err != nil {
-		s.appendSpool(frame)
-		s.poke()
+		s.spool(frame)
+	}
+}
+
+func (s *syslogSink) spool(frame []byte) {
+	s.appendSpool(frame)
+	s.poke()
+	if s.onSpool != nil {
+		s.onSpool()
 	}
 }
 
@@ -199,15 +215,23 @@ func (s *syslogSink) appendSpool(frame []byte) {
 		return
 	}
 	_, _ = f.Write(frame)
+	_ = f.Sync()
 	_ = f.Close()
 }
 
 // readSpool splits the spool into octet-counted frames, ignoring a torn tail.
 func (s *syslogSink) readSpool() [][]byte {
+	f, _ := s.parseSpool()
+	return f
+}
+
+// parseSpool returns the complete frames and the byte length they occupy.
+func (s *syslogSink) parseSpool() ([][]byte, int) {
 	b, err := os.ReadFile(s.spoolPath)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
+	total := len(b)
 	var out [][]byte
 	for len(b) > 0 {
 		sp := bytes.IndexByte(b, ' ')
@@ -221,7 +245,17 @@ func (s *syslogSink) readSpool() [][]byte {
 		out = append(out, b[:sp+1+n])
 		b = b[sp+1+n:]
 	}
-	return out
+	return out, total - len(b)
+}
+
+// recoverSpool removes a leftover temp file and truncates a torn tail (a
+// partial frame from a crash) so later appends start on a frame boundary.
+func (s *syslogSink) recoverSpool() {
+	_ = os.Remove(s.spoolPath + ".tmp")
+	_, valid := s.parseSpool()
+	if st, err := os.Stat(s.spoolPath); err == nil && st.Size() > int64(valid) {
+		_ = os.Truncate(s.spoolPath, int64(valid))
+	}
 }
 
 func (s *syslogSink) writeSpool(frames [][]byte) {
@@ -243,6 +277,9 @@ func (s *syslogSink) drain() bool {
 	frames := s.readSpool()
 	sent := 0
 	for _, f := range frames {
+		if s.ctx.Err() != nil {
+			break
+		}
 		if err := s.send(f); err != nil {
 			break
 		}
@@ -256,7 +293,7 @@ func (s *syslogSink) retryLoop() {
 	defer close(s.done)
 	for {
 		select {
-		case <-s.stop:
+		case <-s.ctx.Done():
 			return
 		case <-s.wake:
 		}
@@ -273,7 +310,7 @@ func (s *syslogSink) retryLoop() {
 			s.mu.Unlock()
 			t := time.NewTimer(d)
 			select {
-			case <-s.stop:
+			case <-s.ctx.Done():
 				t.Stop()
 				return
 			case <-t.C:
@@ -283,9 +320,7 @@ func (s *syslogSink) retryLoop() {
 }
 
 func (s *syslogSink) Close() error {
-	if s.scheme != "udp" {
-		close(s.stop)
-	}
+	s.stop()
 	<-s.done
 	s.mu.Lock()
 	defer s.mu.Unlock()

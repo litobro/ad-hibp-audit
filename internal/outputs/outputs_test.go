@@ -108,30 +108,22 @@ func TestSyslogSpoolsWhenDown(t *testing.T) {
 	l.Close()
 
 	spool := t.TempDir()
+	spooled := make(chan struct{}, 8)
 	bus, err := NewBus(config.Outputs{AccountNames: "plain",
 		Syslog: []config.Syslog{{Target: "tcp://" + addr, Format: "json"}}},
-		spool, nil, WithBackoff(fastBackoff))
+		spool, nil, WithBackoff(fastBackoff), func(o *options) { o.onSpool = func() { spooled <- struct{}{} } })
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bus.Close()
 	bus.Emit(mustEvent(t, 1200, map[string]string{"new_flags": "9", "limit": "5"}))
 	bus.Emit(mustEvent(t, 1700, nil))
-
-	// Wait until the first event is on disk.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		m, _ := filepath.Glob(filepath.Join(spool, "*.spool"))
-		if len(m) == 1 {
-			if st, _ := os.Stat(m[0]); st != nil && st.Size() > 0 {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
+	for i := 0; i < 2; i++ {
+		select {
+		case <-spooled:
+		case <-time.After(5 * time.Second):
 			t.Fatal("event was not spooled")
 		}
-		runtime.Gosched()
-		time.Sleep(time.Millisecond)
 	}
 
 	l2, err := net.Listen("tcp", addr)
@@ -367,5 +359,83 @@ func TestUDPUnframed(t *testing.T) {
 	bus.Close()
 	if err != nil || !strings.HasPrefix(string(buf[:n]), "<39>1 ") {
 		t.Fatalf("udp: %v %q", err, buf[:n])
+	}
+}
+
+func TestSpoolTornTailRecovered(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	got := make(chan string, 8)
+	serveFrames(t, l, got)
+
+	spool := t.TempDir()
+	target := "tcp://" + l.Addr().String()
+	// Create the spool file name the sink will use by building it once.
+	b0, err := NewBus(config.Outputs{Syslog: []config.Syslog{{Target: target}}}, spool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b0.Close()
+	sink0 := b0.sinks[0].s.(*syslogSink)
+	f1, f2 := "5 hello", "5 world"
+	if err := os.WriteFile(sink0.spoolPath, []byte(f1+f2+"50 torn-par"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sink0.spoolPath+".tmp", []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bus, err := NewBus(config.Outputs{AccountNames: "plain",
+		Syslog: []config.Syslog{{Target: target, Format: "json"}}},
+		spool, nil, WithBackoff(fastBackoff))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+	if _, err := os.Stat(sink0.spoolPath + ".tmp"); err == nil {
+		t.Fatal("tmp file not removed")
+	}
+	// Backlog drains at start without a new event.
+	if a, b := waitFrame(t, got), waitFrame(t, got); a != "hello" || b != "world" {
+		t.Fatalf("backlog: %q %q", a, b)
+	}
+	bus.Emit(mustEvent(t, 1700, nil))
+	if m := waitFrame(t, got); !strings.Contains(m, `"id":1700`) {
+		t.Fatalf("new frame: %q", m)
+	}
+}
+
+func TestCloseBoundedWithHungSMTP(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close() // never speaks
+		}
+	}()
+	cfg := config.Outputs{AccountNames: "plain", Email: &config.Email{
+		SMTP: l.Addr().String(), TLS: "none", Auth: "none", From: "a@corp.contoso.com",
+		AdminTo: []string{"b@corp.contoso.com"}, Alerts: 7, Names: true}}
+	bus, err := NewBus(cfg, t.TempDir(), nil, WithCloseTimeout(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		bus.Emit(mustEvent(t, 1200, map[string]string{"new_flags": "9", "limit": "5"}))
+	}
+	start := time.Now()
+	bus.Close()
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Close took %v", d)
 	}
 }

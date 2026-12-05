@@ -3,6 +3,7 @@
 package outputs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -44,6 +45,9 @@ type options struct {
 	spoolCap   int64
 	backoff    func(attempt int) time.Duration
 	dialTimout time.Duration
+	ctx        context.Context
+	closeWait  time.Duration
+	onSpool    func()
 }
 
 // WithNamesKey sets the HMAC key used when account_names is "hashed". Without
@@ -70,12 +74,19 @@ func WithBackoff(f func(attempt int) time.Duration) Option {
 	return func(o *options) { o.backoff = f }
 }
 
+// WithCloseTimeout bounds how long Close waits for queues to drain
+// (default 5s); anything left is discarded.
+func WithCloseTimeout(d time.Duration) Option { return func(o *options) { o.closeWait = d } }
+
 // Bus delivers events to every configured output.
 type Bus struct {
 	mode  string
 	key   []byte
 	sinks []*queued
 	email *emailSink
+
+	cancel    context.CancelFunc
+	closeWait time.Duration
 
 	closeOnce sync.Once
 	closeMu   sync.RWMutex
@@ -89,7 +100,10 @@ func NewBus(cfg config.Outputs, spoolDir string, secrets SecretSource, opts ...O
 		version:    version.Version,
 		backoff:    defaultBackoff,
 		dialTimout: 5 * time.Second,
+		closeWait:  5 * time.Second,
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	o.ctx = ctx
 	for _, f := range opts {
 		f(&o)
 	}
@@ -105,7 +119,9 @@ func NewBus(cfg config.Outputs, spoolDir string, secrets SecretSource, opts ...O
 	b := &Bus{mode: mode, key: o.namesKey}
 
 	var built []sink
+	b.cancel, b.closeWait = cancel, o.closeWait
 	fail := func(err error) (*Bus, error) {
+		cancel()
 		for _, s := range built {
 			_ = s.Close()
 		}
@@ -139,7 +155,7 @@ func NewBus(cfg config.Outputs, spoolDir string, secrets SecretSource, opts ...O
 		built = append(built, es)
 	}
 	for _, s := range built {
-		b.sinks = append(b.sinks, newQueued(s))
+		b.sinks = append(b.sinks, newQueued(o.ctx, s))
 	}
 	return b, nil
 }
@@ -187,7 +203,26 @@ func (b *Bus) Close() error {
 		b.closed = true
 		b.closeMu.Unlock()
 		for _, q := range b.sinks {
-			if err := q.close(); err != nil {
+			close(q.ch)
+		}
+		timer := time.NewTimer(b.closeWait)
+		defer timer.Stop()
+		expired := false
+		for _, q := range b.sinks {
+			if !expired {
+				select {
+				case <-q.done:
+					continue
+				case <-timer.C:
+					expired = true
+					b.cancel() // abort in-flight sends; queued events are discarded
+				}
+			}
+			<-q.done
+		}
+		b.cancel()
+		for _, q := range b.sinks {
+			if err := q.s.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -202,11 +237,14 @@ type queued struct {
 	done chan struct{}
 }
 
-func newQueued(s sink) *queued {
+func newQueued(ctx context.Context, s sink) *queued {
 	q := &queued{s: s, ch: make(chan events.Event, queueSize), done: make(chan struct{})}
 	go func() {
 		defer close(q.done)
 		for e := range q.ch {
+			if ctx.Err() != nil {
+				continue // closing: discard
+			}
 			q.s.Write(e)
 		}
 	}()
@@ -218,12 +256,6 @@ func (q *queued) tryOffer(e events.Event) {
 	case q.ch <- e:
 	default:
 	}
-}
-
-func (q *queued) close() error {
-	close(q.ch)
-	<-q.done
-	return q.s.Close()
 }
 
 // levelFor maps a CEF severity to an Event Log level: >=7 error, 5-6

@@ -42,6 +42,7 @@ type emailSink struct {
 	host    string
 	port    int
 	timeout time.Duration
+	ctx     context.Context
 }
 
 func newEmailSink(c config.Email, mode string, secrets SecretSource, o options) (*emailSink, error) {
@@ -72,7 +73,7 @@ func newEmailSink(c config.Email, mode string, secrets SecretSource, o options) 
 		a = defaultAlertSeverity
 	}
 	return &emailSink{cfg: c, mode: mode, names: c.Names, alerts: a, secrets: secrets,
-		host: host, port: port, timeout: 30 * time.Second}, nil
+		host: host, port: port, timeout: 30 * time.Second, ctx: o.ctx}, nil
 }
 
 func (s *emailSink) client() (*mail.Client, error) {
@@ -115,9 +116,18 @@ func (s *emailSink) deliver(subject, body string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	ctx, cancel := context.WithTimeout(s.ctx, s.timeout)
 	defer cancel()
-	return c.DialAndSendWithContext(ctx, m)
+	// go-mail does not always abort a blocked read when ctx is cancelled, so
+	// wait on the result and abandon the send (it ends at its own timeout).
+	res := make(chan error, 1)
+	go func() { res <- c.DialAndSendWithContext(ctx, m) }()
+	select {
+	case err := <-res:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Write sends an immediate alert for severity at or above the threshold.
