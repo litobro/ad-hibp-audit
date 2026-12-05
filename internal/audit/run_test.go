@@ -476,8 +476,15 @@ func TestRunReportOnlyWritesOnlyRemovals(t *testing.T) {
 		if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
 			t.Fatal(err)
 		}
+		// A clean rotate-group member with no ledger row (v1's, side by
+		// side) is not touched outside enforced mode.
+		v1 := e.addUser(false, time.Hour, nil)
+		e.dir.AddMember(rotateDN, v1.GUID)
 
 		s := e.mustRun(Nightly)
+		if !e.members()[v1.GUID] {
+			t.Fatalf("%s: removed a rotate-group member with no ledger row", mode)
+		}
 		for _, c := range e.dir.Calls {
 			if !strings.HasPrefix(c, "remove:") {
 				t.Fatalf("%s: wrote more than removals: %v", mode, e.dir.Calls)
@@ -496,7 +503,12 @@ func TestRunReportOnlyWritesOnlyRemovals(t *testing.T) {
 		if f := e.flagOf(gone); f == nil || f.Status != state.StatusClosed || f.CloseReason != "deleted" {
 			t.Fatalf("%s: deleted account's flag not closed: %+v", mode, f)
 		}
-		cl := e.bus.byID(events.EvCleared)
+		var cl []events.Event
+		for _, c := range e.bus.byID(events.EvCleared) {
+			if c.Account != v1.SAM {
+				cl = append(cl, c)
+			}
+		}
 		if len(cl) != 2 {
 			t.Fatalf("%s: 1101 events = %+v", mode, cl)
 		}

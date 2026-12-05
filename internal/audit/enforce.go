@@ -33,12 +33,15 @@ func isEnforcement(a Action) bool {
 	return a == Flag || a == FlagNoGrace || a == EnforceRetry || a == Adopt
 }
 
-// isRemoval reports whether a decision only removes: a clear or close
-// (including a deleted account's close) takes the account out of the
-// rotate group and closes its flag. Removals run in every mode on a
-// complete run (I-5); nothing else writes outside enforced mode.
-func isRemoval(a *account) bool {
-	return a.dec.Action == Clear || a.dec.Action == Close || a.deleted
+// isLedgerRemoval reports whether a decision only releases an account this
+// ledger flagged: a clear or close (including a deleted account's close) of
+// an open flag takes the account out of the rotate group and closes the
+// flag. These run in every mode on a complete run (I-5); nothing else
+// writes outside enforced mode. Rotate-group members with no ledger row are
+// left alone outside enforced mode: in report-only they may belong to v1,
+// which still runs side by side.
+func isLedgerRemoval(a *account) bool {
+	return (a.dec.Action == Clear || a.dec.Action == Close || a.deleted) && (a.flag != nil || a.deleted)
 }
 
 // isNewFlag reports whether a decision would create a new flag: Flag or
@@ -49,8 +52,8 @@ func isNewFlag(a *account) bool {
 
 // apply carries out the decisions under the enforcement mode (section 6.5).
 // Outside enforced mode it emits the same events with mode=report-only and
-// writes only removals: on a complete run, clears and closes still remove
-// the account from the rotate group and close its flag, so turning
+// writes only removals: on a complete run, clears and closes of open flags
+// still remove the account from the rotate group and close its flag, so turning
 // enforcement off releases users who changed to a clean password. Their
 // 1101 carries outcome=applied.
 func (r *runner) apply() error {
@@ -86,7 +89,7 @@ func (r *runner) apply() error {
 		case (d.Action == Clear || a.deleted) && r.partial:
 			a.outcome = outDeferred // a partial run never clears or closes deleted accounts
 			continue
-		case !enforcing && !isRemoval(a):
+		case !enforcing && !isLedgerRemoval(a):
 			a.outcome = outDryRun
 			r.emitDecision(a, false, nil)
 			continue
@@ -243,7 +246,8 @@ func (r *runner) hypotheticalBreaker() error {
 }
 
 // enforce performs one decision's writes (ruling 5): every action in
-// enforced mode, removals only (Clear, Close) in the other modes.
+// enforced mode, removals of open flags only (Clear, Close) in the other
+// modes.
 func (r *runner) enforce(a *account) error {
 	switch a.dec.Action {
 	case Flag, EnforceRetry:
