@@ -237,6 +237,11 @@ func decideFlagged(in Input, f *state.Flag, priv bool) Decision {
 		return Decision{Action: None}
 	}
 	if !passwordChanged(in.User, f) {
+		if f.GroupOnly && in.Breached && priv {
+			// The forced expiry was denied last time: try it again, so a
+			// right granted later takes effect without manual action.
+			return Decision{Action: FlagNoGrace, Event: evPrivileged, Reason: "privileged: retrying forced expiry", Severity: privilegedSeverity}
+		}
 		return Decision{Action: None} // stays flagged
 	}
 	if in.Breached {

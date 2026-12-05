@@ -85,4 +85,8 @@ CREATE TABLE store_baseline (
 	prefix_bits INTEGER NOT NULL,
 	accepted_at INTEGER NOT NULL
 );
+`, `
+-- 1 when a privileged flag's pwdLastSet = 0 write was denied and the
+-- account was only added to the rotate group: the audit retries the write.
+ALTER TABLE flags ADD COLUMN group_only INTEGER NOT NULL DEFAULT 0;
 `}

@@ -734,26 +734,123 @@ func TestRunPrivilegedRetryKeepsOriginal(t *testing.T) {
 	}
 }
 
-func TestRunPrivilegedExpireDenied(t *testing.T) {
+// A denied pwdLastSet = 0 write falls back to the group add with the true
+// expiry (fix round 1): the account is still enforced, and 1102 says the
+// expiry was not forced. The next enforced run tries the write again.
+func TestRunPrivilegedExpireDeniedFallsBackToGroup(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 3*24*time.Hour, nil) // set 3 days ago: AD expires it in 11
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.dir.DenyPwdLastSet(u.GUID)
+	e.mustRun(Nightly)
+	if !e.members()[u.GUID] {
+		t.Fatalf("not added to the rotate group: %v", e.dir.Calls)
+	}
+	want := runNow.Add(11 * 24 * time.Hour)
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || !f.GroupOnly || !f.ExpiresAt.Equal(want) || f.OrigPwdLastSet != u.PwdLastSet {
+		t.Fatalf("flag = %+v, want flagged group_only expiring %v", f, want)
+	}
+	ev := e.bus.byID(events.EvPrivilegedFlag)
+	if len(ev) != 1 || ev[0].Severity != 9 || ev[0].Fields["outcome"] != "group_only" ||
+		ev[0].Fields["detail"] != "expire_denied" || ev[0].Fields["expires_at"] != want.Format(time.RFC3339) {
+		t.Fatalf("1102 = %+v", ev)
+	}
+	if n := len(e.bus.byID(events.EvEnforceFailed)); n != 0 {
+		t.Fatalf("%d 1107 events for an account that was enforced", n)
+	}
+
+	// The right is granted later: the next nightly forces the expiry.
+	e.dir.AllowPwdLastSet(u.GUID)
+	e.dir.Calls = nil
+	e.bus = &recBus{}
+	e.deps.Bus = e.bus
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.mustRun(Nightly)
+	if callIndex(e.dir.Calls, "expirepwd") < 0 {
+		t.Fatalf("forced expiry not retried: %v", e.dir.Calls)
+	}
+	f = e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || f.GroupOnly || !f.ExpiresAt.Equal(e.clock.now) || f.OrigPwdLastSet != u.PwdLastSet {
+		t.Fatalf("flag after the retry = %+v", f)
+	}
+	if ev := e.bus.byID(events.EvPrivilegedFlag); len(ev) != 1 || ev[0].Fields["outcome"] == "group_only" {
+		t.Fatalf("1102 after the retry = %+v", ev)
+	}
+
+	// Forced now: later runs write nothing more.
+	e.dir.Calls = nil
+	e.clock.now = runNow.Add(48 * time.Hour)
+	e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("writes after a forced expiry: %v", e.dir.Calls)
+	}
+}
+
+// A denied write on an old password: AD expires it at the group add, so
+// the true expiry is now, not a date in the past.
+func TestRunPrivilegedExpireDeniedOldPassword(t *testing.T) {
 	e := newEnv(t)
 	e.setMode(state.ModeEnforced, 1)
 	u := e.addUser(true, 90*24*time.Hour, nil)
 	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
 	e.dir.DenyPwdLastSet(u.GUID)
 	e.mustRun(Nightly)
-	if callIndex(e.dir.Calls, "add:") >= 0 || e.members()[u.GUID] {
-		t.Fatalf("group add after a denied expiry: %v", e.dir.Calls)
+	if f := e.flagOf(u.GUID); f == nil || !f.GroupOnly || !f.ExpiresAt.Equal(runNow) {
+		t.Fatalf("flag = %+v", f)
+	}
+}
+
+// Denied expiry and a failed group add: enforce_failed, 1107 at 9.
+func TestRunPrivilegedExpireDeniedGroupAddFails(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.dir.DenyPwdLastSet(u.GUID)
+	e.deps.Dir = &failAddDir{Fake: e.dir}
+	e.mustRun(Nightly)
+	if e.members()[u.GUID] {
+		t.Fatal("added to the rotate group")
 	}
 	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusEnforceFailed || f.OrigPwdLastSet != u.PwdLastSet {
 		t.Fatalf("flag = %+v, want enforce_failed", f)
 	}
 	ev := e.bus.byID(events.EvEnforceFailed)
-	if len(ev) != 1 || ev[0].Fields["reason"] != "expire_denied" || ev[0].Severity != 9 {
+	if len(ev) != 1 || ev[0].Fields["reason"] != "group_add_failed" || ev[0].Severity != 9 {
 		t.Fatalf("1107 = %+v", ev)
 	}
 	if n := len(e.bus.byID(events.EvPrivilegedFlag)); n != 0 {
 		t.Fatalf("%d 1102 events for an unenforced account", n)
 	}
+}
+
+// A network error on the expiry write keeps the enforce_failed path.
+func TestRunPrivilegedExpireErrorEnforceFailed(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, u.GUID)
+	e.deps.Dir = &staleDir{Fake: e.dir, stale: true}
+	e.mustRun(Nightly)
+	if e.members()[u.GUID] {
+		t.Fatal("added to the rotate group after a failed write")
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusEnforceFailed {
+		t.Fatalf("flag = %+v, want enforce_failed", f)
+	}
+	ev := e.bus.byID(events.EvEnforceFailed)
+	if len(ev) != 1 || ev[0].Fields["reason"] != "expire_failed" || ev[0].Severity != 9 {
+		t.Fatalf("1107 = %+v", ev)
+	}
+}
+
+// failAddDir fails every group add.
+type failAddDir struct{ *ad.Fake }
+
+func (d *failAddDir) AddMembers(context.Context, string, []ad.GUID) error {
+	return errors.New("injected add failure")
 }
 
 func TestRunDeletedLedgerAccountClosed(t *testing.T) {

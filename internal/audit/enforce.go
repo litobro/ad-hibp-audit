@@ -25,6 +25,7 @@ const (
 	outQueued     = "queued"     // backlog wave limit
 	outDeferred   = "deferred"   // clear skipped on a partial run
 	outFailed     = "failed"
+	outGroupOnly  = "group_only" // privileged: expiry not forced, group add only
 	outNone       = "none"
 )
 
@@ -347,25 +348,34 @@ func (r *runner) enforceFlag(a *account) error {
 
 // enforceNoGrace expires a privileged account's password now (pwdLastSet =
 // 0, must change at next logon) and then adds it to the rotate group. A
-// pwdLastSet already 0 is not written again. If the write is denied or
-// fails the account is not added to the group and is recorded as
-// enforce_failed (retried next run).
+// pwdLastSet already 0 is not written again.
+//
+// If the write is denied (typically AdminSDHolder: protected accounts do
+// not inherit the audit's pwdLastSet right), the account is still added to
+// the rotate group, so AD expires it at pwdLastSet + grace_days. The flag
+// records that true expiry and group_only, and 1102 carries
+// outcome=group_only, detail=expire_denied at severity 9. Later enforced
+// runs retry the write. Any other write error, or a failed group add, is
+// recorded as enforce_failed (1107) and retried next run. On a retry the
+// first attempt's original pwdLastSet is kept.
 func (r *runner) enforceNoGrace(a *account) error {
 	g := a.user.GUID
 	orig := a.user.PwdLastSet
 	if a.flag != nil { // retry: keep the original from the first attempt
 		orig = a.flag.OrigPwdLastSet
 	}
-	if a.user.PwdLastSet != 0 {
-		if err := r.d.Dir.ExpirePasswordNow(r.ctx, g); err != nil {
-			code := "expire_failed"
-			if errors.Is(err, ad.ErrAccessDenied) {
-				code = "expire_denied"
-			} else {
-				r.ldapErr = true
-				r.sum.Errors++
-			}
-			return r.enforceFailed(a, orig, code)
+	forced := a.user.PwdLastSet == 0
+	if !forced {
+		err := r.d.Dir.ExpirePasswordNow(r.ctx, g)
+		switch {
+		case err == nil:
+			forced = true
+		case errors.Is(err, ad.ErrAccessDenied):
+			// Fall back to the group add below.
+		default:
+			r.ldapErr = true
+			r.sum.Errors++
+			return r.enforceFailed(a, orig, "expire_failed")
 		}
 	}
 	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
@@ -374,24 +384,46 @@ func (r *runner) enforceNoGrace(a *account) error {
 		return r.enforceFailed(a, orig, "group_add_failed")
 	}
 	now := r.now()
+	expires := now
+	if !forced {
+		expires = r.groupExpiry(a.user.PwdLastSet, now)
+	}
 	var f state.Flag
 	if a.flag != nil {
 		f = *a.flag
-		f.SAM, f.ExpiresAt, f.Status = a.user.SAM, now, state.StatusFlagged
+		f.SAM, f.ExpiresAt, f.Status, f.GroupOnly = a.user.SAM, expires, state.StatusFlagged, !forced
 		if err := r.d.Ledger.UpdateFlag(f); err != nil {
 			return err
 		}
 	} else {
 		f = state.Flag{GUID: g, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: orig,
-			ExpiresAt: now, Status: state.StatusFlagged}
+			ExpiresAt: expires, Status: state.StatusFlagged, GroupOnly: !forced}
 		if err := r.d.Ledger.Flag(f); err != nil {
 			return err
 		}
 	}
 	a.outcome = outApplied
 	r.sum.Flagged++
-	r.emitFlagged(a, f, a.dec.Event, nil)
+	var extra map[string]string
+	if !forced {
+		extra = map[string]string{"outcome": outGroupOnly, "detail": "expire_denied"}
+	}
+	r.emitFlagged(a, f, a.dec.Event, extra)
 	return nil
+}
+
+// groupExpiry is when AD expires a password set at pwdLastSet once the
+// account is in the rotate group: pwdLastSet + grace_days, or now if that
+// has passed or pwdLastSet is unknown.
+func (r *runner) groupExpiry(pwdLastSet int64, now time.Time) time.Time {
+	if pwdLastSet <= 0 {
+		return now
+	}
+	exp := fileTimeToTime(pwdLastSet).Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
+	if exp.Before(now) {
+		return now
+	}
+	return exp
 }
 
 // adopt records an account found in the rotate group with no ledger row. It

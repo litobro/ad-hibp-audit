@@ -42,6 +42,10 @@ type Flag struct {
 	Status         string // flagged | enforce_failed | closed
 	CloseReason    string // set by CloseFlag
 	ClosedAt       time.Time
+	// GroupOnly marks a privileged flag whose expiry could not be forced
+	// (pwdLastSet = 0 denied): it is in the rotate group only and the
+	// audit retries the write.
+	GroupOnly bool
 }
 
 // Queued is a backlog queue entry.
@@ -84,14 +88,14 @@ func (a *AuditDB) Flag(f Flag) error {
 	if !validStatus(f.Status) {
 		return fmt.Errorf("state: invalid flag status %q", f.Status)
 	}
-	res, err := a.db.Exec(`INSERT INTO flags (guid, sam, flagged_at, orig_pwd_last_set, expires_at, offences, status, close_reason, closed_at)
-		VALUES (?,?,?,?,?,?,?,?,?)
+	res, err := a.db.Exec(`INSERT INTO flags (guid, sam, flagged_at, orig_pwd_last_set, expires_at, offences, status, close_reason, closed_at, group_only)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(guid) DO UPDATE SET sam=excluded.sam, flagged_at=excluded.flagged_at,
 			orig_pwd_last_set=excluded.orig_pwd_last_set, expires_at=excluded.expires_at,
 			offences=excluded.offences, status=excluded.status,
-			close_reason=excluded.close_reason, closed_at=excluded.closed_at
+			close_reason=excluded.close_reason, closed_at=excluded.closed_at, group_only=excluded.group_only
 		WHERE flags.status = 'closed'`,
-		f.GUID[:], f.SAM, ts(f.FlaggedAt), f.OrigPwdLastSet, ts(f.ExpiresAt), f.Offences, f.Status, f.CloseReason, ts(f.ClosedAt))
+		f.GUID[:], f.SAM, ts(f.FlaggedAt), f.OrigPwdLastSet, ts(f.ExpiresAt), f.Offences, f.Status, f.CloseReason, ts(f.ClosedAt), f.GroupOnly)
 	if err != nil {
 		return err
 	}
@@ -101,13 +105,13 @@ func (a *AuditDB) Flag(f Flag) error {
 	return nil
 }
 
-const flagCols = `guid, sam, flagged_at, orig_pwd_last_set, expires_at, offences, status, close_reason, closed_at`
+const flagCols = `guid, sam, flagged_at, orig_pwd_last_set, expires_at, offences, status, close_reason, closed_at, group_only`
 
 func scanFlag(sc interface{ Scan(...any) error }) (Flag, error) {
 	var f Flag
 	var g []byte
 	var fa, ea, ca int64
-	if err := sc.Scan(&g, &f.SAM, &fa, &f.OrigPwdLastSet, &ea, &f.Offences, &f.Status, &f.CloseReason, &ca); err != nil {
+	if err := sc.Scan(&g, &f.SAM, &fa, &f.OrigPwdLastSet, &ea, &f.Offences, &f.Status, &f.CloseReason, &ca, &f.GroupOnly); err != nil {
 		return f, err
 	}
 	var err error
@@ -150,13 +154,14 @@ func (a *AuditDB) FlagOf(g ad.GUID) (*Flag, error) {
 }
 
 // UpdateFlag rewrites the mutable fields of an existing row (sam, expiry,
-// offences, status). flagged_at and the original pwdLastSet never change.
+// offences, status, group_only). flagged_at and the original pwdLastSet
+// never change.
 func (a *AuditDB) UpdateFlag(f Flag) error {
 	if !validStatus(f.Status) {
 		return fmt.Errorf("state: invalid flag status %q", f.Status)
 	}
-	res, err := a.db.Exec(`UPDATE flags SET sam=?, expires_at=?, offences=?, status=? WHERE guid=?`,
-		f.SAM, ts(f.ExpiresAt), f.Offences, f.Status, f.GUID[:])
+	res, err := a.db.Exec(`UPDATE flags SET sam=?, expires_at=?, offences=?, status=?, group_only=? WHERE guid=?`,
+		f.SAM, ts(f.ExpiresAt), f.Offences, f.Status, f.GroupOnly, f.GUID[:])
 	return affected(res, err)
 }
 

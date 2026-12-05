@@ -377,3 +377,22 @@ func TestStoreBaseline(t *testing.T) {
 		t.Fatalf("got %+v %v %v", got, ok, err)
 	}
 }
+
+func TestFlagGroupOnlyRoundTrip(t *testing.T) {
+	a, _ := newAudit(t)
+	at := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+	if err := a.Flag(Flag{GUID: g(1), SAM: "u", FlaggedAt: at, ExpiresAt: at, Status: StatusFlagged, GroupOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := a.FlagOf(g(1))
+	if f == nil || !f.GroupOnly {
+		t.Fatalf("flag = %+v, want GroupOnly", f)
+	}
+	f.GroupOnly = false
+	if err := a.UpdateFlag(*f); err != nil {
+		t.Fatal(err)
+	}
+	if fs, _ := a.Flags(); len(fs) != 1 || fs[0].GroupOnly {
+		t.Fatalf("flags = %+v, want GroupOnly cleared", fs)
+	}
+}
