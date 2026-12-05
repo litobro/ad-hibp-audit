@@ -373,3 +373,8 @@ func syncDir(dir string) {
 		d.Close()
 	}
 }
+
+// NewWriterBits is NewWriter with a custom prefix width (a multiple of 4
+// between 4 and 20). It exists so other packages' tests can build small
+// stores; production code uses NewWriter.
+func NewWriterBits(dir string, bits int) (*Writer, error) { return newWriterN(dir, bits) }
