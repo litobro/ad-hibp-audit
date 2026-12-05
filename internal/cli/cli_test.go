@@ -293,6 +293,7 @@ func TestRunAuditOutsideWindowRequiresReason(t *testing.T) {
 
 func TestEnforceOnEmits1910And1900(t *testing.T) {
 	h := newHarness(t)
+	h.writeConfig(nil)
 	h.newLedger().Close()
 	if code := runEnforce(h.sargs("on"), h.e); code != 2 || len(h.events) != 0 {
 		t.Fatalf("without -m: exit %d events %v", code, h.ids())
@@ -360,6 +361,80 @@ func TestEnforceAutoSetsTheLedgerAndSnapshot(t *testing.T) {
 	}
 	if snap.Mode != state.ModeAuto {
 		t.Fatalf("snapshot mode = %s", snap.Mode)
+	}
+}
+
+// enforce off must not leave the sync service writing groups: when
+// snapshot.json cannot be rewritten, the command removes it (a missing
+// snapshot means a dry sync) and exits 0 only if that worked.
+func TestEnforceOffRemovesSnapshotWhenRefreshFails(t *testing.T) {
+	h := newHarness(t)
+	h.newLedger().Close() // no config: the refresh cannot resolve the sync gMSA
+	writeEnforcedSnapshot(t, h)
+	if code := runEnforce(h.sargs("off", "-m", "rollback"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if _, err := os.Stat(h.paths().Snapshot()); !os.IsNotExist(err) {
+		t.Fatalf("snapshot.json still present (stat err %v)", err)
+	}
+	if !strings.Contains(h.err.String(), "removed") {
+		t.Fatalf("stderr does not say the snapshot was removed: %s", h.err.String())
+	}
+}
+
+func TestEnforceOffFailsLoudlyWhenSnapshotCannotBeRemoved(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.newLedger().Close()
+	// A non-empty directory at the snapshot path: neither the atomic rename
+	// nor the removal can replace it.
+	if err := os.MkdirAll(filepath.Join(h.paths().Snapshot(), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code := runEnforce(h.sargs("off", "-m", "rollback"), h.e)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.err.String(), service.SyncServiceName) {
+		t.Fatalf("stderr does not tell the admin to stop the sync service: %s", h.err.String())
+	}
+	// The ledger change stands and is still reported.
+	if h.event(events.EvEnforceMode) == nil {
+		t.Fatalf("events = %v", h.ids())
+	}
+}
+
+func TestEnforceOnExitsNonZeroWhenRefreshFails(t *testing.T) {
+	h := newHarness(t)
+	h.newLedger().Close() // no config
+	code := runEnforce(h.sargs("on", "-m", "cutover"), h.e)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.err.String(), "dry") {
+		t.Fatalf("stderr does not say the sync stays dry: %s", h.err.String())
+	}
+}
+
+func writeEnforcedSnapshot(t *testing.T, h *harness) {
+	t.Helper()
+	db, err := state.OpenAudit(h.paths().AuditDB(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SetMode(state.ModeEnforced, "test", "setup"); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := db.Snapshot(h.now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(h.paths().Snapshot()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteSnapshot(h.paths().Snapshot(), snap, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 

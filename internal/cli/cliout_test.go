@@ -171,12 +171,14 @@ func TestCLIEventDeliveryNeverBlocksTheAction(t *testing.T) {
 }
 
 // TestCLIEventsWithoutConfig: a command run before init (no config) still
-// records its event through the platform channel.
+// records its event through the platform channel. (enforce exits 1 here
+// because snapshot.json cannot be refreshed without the config; the ledger
+// change and its events stand.)
 func TestCLIEventsWithoutConfig(t *testing.T) {
 	h := newHarness(t)
 	h.newLedger().Close()
 	h.e.emit = h.e.deliverEvent
-	if code := runEnforce(h.sargs("on", "-m", "cutover"), h.e); code != 0 {
+	if code := runEnforce(h.sargs("on", "-m", "cutover"), h.e); code != 1 {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
 	if !strings.Contains(h.err.String(), "1910") {

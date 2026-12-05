@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/service"
@@ -52,22 +54,44 @@ func runEnforce(args []string, e *env) int {
 	e.send(events.EvEnforceMode, map[string]string{"from": string(from), "to": string(to), "caller": caller})
 	e.adminAction("enforce_"+args[0], reason)
 	fmt.Fprintf(e.out, "enforcement mode: %s -> %s\n", from, to)
-	e.refreshSnapshot(&c, db)
+	if err := e.refreshSnapshot(&c, db, to); err != nil {
+		if to == state.ModeReportOnly {
+			fmt.Fprintf(e.errOut, "enforce: the ledger is now report-only, but snapshot.json could not be refreshed or removed: %v\n"+
+				"enforce: the %s service may keep changing scope groups until the next audit run. Stop it now (sc stop %s), fix the problem and run this command again.\n",
+				err, service.SyncServiceName, service.SyncServiceName)
+		} else {
+			fmt.Fprintf(e.errOut, "enforce: the ledger is now %s, but snapshot.json could not be refreshed: %v\n"+
+				"enforce: the %s service stays in dry-run until the next audit run. Fix the problem and run this command again.\n",
+				to, err, service.SyncServiceName)
+		}
+		return 1
+	}
 	return 0
 }
 
-// refreshSnapshot republishes snapshot.json so the sync service follows the
-// new mode at its next run. A failure is reported, not fatal: the ledger is
-// already changed, and the next audit run writes the snapshot anyway.
-func (e *env) refreshSnapshot(c *common, db *state.AuditDB) {
-	gmsa := ""
-	if cfg, _, err := c.loadConfig(); err == nil {
-		gmsa = cfg.Domain().Identities.Sync.GMSA
-	} else {
-		fmt.Fprintf(e.errOut, "enforce: warning: config unreadable (%v); snapshot.json not refreshed, the sync follows the new mode after the next audit run\n", err)
-		return
+// refreshSnapshot republishes snapshot.json so the sync service, which
+// learns the mode only from it, follows the new mode at its next run. The
+// ledger is already changed when this runs.
+//
+// For report-only a failed refresh must not leave an older snapshot telling
+// the sync to keep writing: the snapshot is removed instead, since a missing
+// snapshot means a dry sync (the next audit run writes a new one). An error
+// is returned only when the sync cannot be shown the new mode at all.
+func (e *env) refreshSnapshot(c *common, db *state.AuditDB, to state.Mode) error {
+	err := func() error {
+		cfg, _, err := c.loadConfig()
+		if err != nil {
+			return fmt.Errorf("config unreadable: %w", err)
+		}
+		return service.RefreshSnapshot(c.paths(), cfg.Domain().Identities.Sync.GMSA, db, e.now())
+	}()
+	if err == nil || to != state.ModeReportOnly {
+		return err
 	}
-	if err := service.RefreshSnapshot(c.paths(), gmsa, db, e.now()); err != nil {
-		fmt.Fprintf(e.errOut, "enforce: warning: snapshot.json not refreshed (%v); the sync follows the new mode after the next audit run\n", err)
+	if rmErr := os.Remove(c.paths().Snapshot()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return fmt.Errorf("%v; removing it failed too: %w", err, rmErr)
 	}
+	fmt.Fprintf(e.errOut, "enforce: warning: snapshot.json could not be refreshed (%v), so it was removed: the %s service runs dry until the next audit run writes it again\n",
+		err, service.SyncServiceName)
+	return nil
 }
