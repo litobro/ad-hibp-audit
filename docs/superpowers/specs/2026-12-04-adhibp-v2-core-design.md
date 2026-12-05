@@ -200,7 +200,7 @@ Each database has one owning identity, and no service opens the other's database
 | Account state | Hash breached | Hash clean |
 |---|---|---|
 | Not flagged, normal | **Flag:** record the original `pwdLastSet`, write `-1`, add to the rotate group. Event 1100. | Nothing |
-| Not flagged, privileged (`adminCount=1` or member of Domain/Enterprise/Schema Admins, Administrators, Account/Server/Backup Operators) | **Flag with no grace:** record the original `pwdLastSet`, write `pwdLastSet = 0` so the password expires now (must change at next logon), then add to the rotate group. Ledger `expires_at` = now. Event 1102 (critical). If the write is **denied**, the account is still added to the rotate group: the flag records `group_only` and the true expiry (`pwdLastSet` + `grace_days`, or now if that has passed), and 1102 carries `outcome=group_only`, `detail=expire_denied` at severity 9. Each enforced nightly retries the write while the password is unchanged. Any other write error, or a failed group add, follows the `enforce_failed` rule below (reason `expire_failed` or `group_add_failed`, 1107 at severity 9). A retry keeps the first attempt's original. | Nothing |
+| Not flagged, privileged (`adminCount=1` or member of Domain/Enterprise/Schema Admins, Administrators, Account/Server/Backup Operators; the groups are found by well-known SID (domain SID + 512, 519, 518; S-1-5-32-544, 548, 549, 551) and each must exist, otherwise the lookup fails: 1303 and a partial run, never "no members") | **Flag with no grace:** record the original `pwdLastSet`, write `pwdLastSet = 0` so the password expires now (must change at next logon), then add to the rotate group. Ledger `expires_at` = now. Event 1102 (critical). If the write is **denied**, the account is still added to the rotate group: the flag records `group_only` and the true expiry (`pwdLastSet` + `grace_days`, or now if that has passed), and 1102 carries `outcome=group_only`, `detail=expire_denied` at severity 9. Each enforced nightly retries the write while the password is unchanged. Any other write error, or a failed group add, follows the `enforce_failed` rule below (reason `expire_failed` or `group_add_failed`, 1107 at severity 9). A retry keeps the first attempt's original. | Nothing |
 | Not flagged, *password never expires* | Report only (event 1103, plus a list in the digest). Can't be enforced. | Nothing |
 | Not flagged, has an SPN | Report only (event 1104). | Nothing |
 | Covered by a valid exception (owner, reason, expiry) | Report only (event 1105). | Nothing |
@@ -233,7 +233,7 @@ Further rules *[designer]*:
 ### 6.6 Scheduling and time
 
 - All schedules are in one IANA zone (`schedule.timezone`, required).
-- A time that doesn't exist because of a DST change runs at the next valid minute. A time that repeats runs once.
+- A time that doesn't exist because of a DST change runs at the next valid minute. A time that repeats runs once. This applies to the window start as well as the audit time: a night whose window start or audit time falls in the skipped hour still gets its nightly run.
 - `audit.window` (for example `01:00–05:00`) bounds every replication, including catch-up and early re-checks, so EDR exclusions can be scoped to it. A missed nightly run catches up only if the service starts inside the window. Otherwise it waits for the next night and emits 1302.
 
 ### 6.7 DC selection
@@ -309,7 +309,7 @@ Include and exclude OUs are followed by objectGUID in `state.db` once resolved, 
 
 `outputs.account_names` accepts only `plain` in core. `hashed` and `none` are deferred to a later project; `state\names.key` is reserved for them.
 
-`audit.window` and `schedule.audit` are required; `init` and `import-v1` write `01:00-05:00` and `01:30`.
+`hashes.max_age` is required and must be greater than 0 (`init` and `import-v1` write `7d`; a config without it fails validation naming the key and the default). `audit.window` and `schedule.audit` are required; `init` and `import-v1` write `01:00-05:00` and `01:30`.
 
 ## 8. Events (core)
 
@@ -336,7 +336,7 @@ Event Log uses the **Application** log, source `adhibp`. A dedicated channel nee
 | 1900 | Admin action (CLI) | 3 | caller, action, reason |
 | 1910 | Enforcement mode changed | 5 | from, to, caller |
 
-Email: a daily digest (counts, report-only lists, coverage gaps, store age, age of the last nightly audit) and immediate alerts at severity 7 and above. SMTP auth in core is none, PLAIN or LOGIN, with STARTTLS, implicit TLS or plain on an internal relay.
+Email: a daily digest (counts, report-only lists, coverage gaps, store age, age of the last nightly audit) and immediate alerts at severity 7 and above. The relay takes the name from the event table and the severity as the higher of the table's and the one the audit recorded in its JSON line (at most 9), so run-time raises such as 1102 `group_only`, 1107 for a privileged account and 1300 `secrets_missing` are emailed. Only the audit identity can write that folder. SMTP auth in core is none, PLAIN or LOGIN, with STARTTLS, implicit TLS or plain on an internal relay.
 
 ## 9. Security notes
 

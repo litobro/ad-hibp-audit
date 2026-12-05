@@ -215,7 +215,7 @@ are likely to change:
 | `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
 | `domains[].status_group` | Optional help-desk group allowed to read the status pipe. |
 | `schedule` | `timezone` (required, IANA), `sync` (`hourly`), `hashes` and `audit` (required, inside `audit.window`) times. |
-| `hashes` | `mode: full`, `max_age`, `concurrency` (default 32). |
+| `hashes` | `mode: full`, `max_age` (required, greater than 0; `init` and `import-v1` write `7d`), `concurrency` (default 32). A config without `hashes.max_age` fails validation. |
 | `outputs` | `eventlog`, `syslog` targets (format `cef` or `json`), `email`, `jsonl.dir`, `account_names`. |
 
 `outputs.account_names` accepts only `plain` in this version. The event layer
@@ -248,7 +248,9 @@ Other rules worth knowing:
 
 - Privileged accounts (`adminCount=1` or a member of Domain, Enterprise or
   Schema Admins, Administrators, or the Account, Server or Backup Operators
-  groups) are flagged with **no grace**: the audit writes `pwdLastSet = 0`, so
+  groups; the groups are found by well-known SID, domain SID + 512, 519, 518
+  and S-1-5-32-544, 548, 549, 551, so a moved or renamed group is still found,
+  and a group that does not exist raises 1303 and makes the run partial) are flagged with **no grace**: the audit writes `pwdLastSet = 0`, so
   the password has expired and must be changed at the next logon, then adds
   the account to the rotate group. Event 1102 at severity 9, with `expires_at`
   = the run time. If that write is **denied** (AdminSDHolder, see above), the
@@ -326,7 +328,9 @@ that `events\cli` has a trusted owner, no other writers and no reparse point,
 and skips JSON lines (with a note on stderr) if not.
 
 **Failures are loud.** Every audit setup failure (ledger, DC, LDAP, groups,
-replication) raises 1300 at severity 7, which the sync relays by email: the
+replication) raises 1300 at severity 7, which the sync relays by email (the relay keeps the severity the audit
+recorded when it is higher than the table's, so the 1102-1105 and 1107
+raises at 9 and the 1300 raises at 7 are emailed too): the
 `detail` is `setup_<stage>`, or `group_not_found` when a scope or rotate group
 was renamed (the audit stops until the config names it again), or
 `traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
@@ -432,7 +436,9 @@ it aborts with event 1300 and enforces nothing new; existing flags stay.
   `plan` and `apply`. If the services are already running, the sync service can
   change a group between the two. Re-run `plan`, then `apply`.
 - Schedules are in one IANA time zone. A time skipped by a DST change runs at
-  the next valid minute; a repeated time runs once. A missed nightly run
+  the next valid minute (this includes the start of `audit.window`: when it falls
+  in the skipped hour, that night's audit still runs once the clock is past the
+  gap); a repeated time runs once. A missed nightly run
   catches up only if the service starts inside `audit.window`; otherwise it
   waits for the next night and emits 1302.
 - The audit and the sync use the same DC within a run. The default is the PDC

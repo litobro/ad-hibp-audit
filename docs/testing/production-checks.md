@@ -209,7 +209,8 @@ Requirements:
    Admin, remove that one Allow entry for the test audit gMSA, wait for AD
    replication, and run `adhibp run audit --outside-window -m "check 2,
    secrets_missing"`. Expect event 1300 with `detail=secrets_missing` at
-   severity 7 (and the alert email, if email is configured), the run marked
+   severity 7 (and the alert email, which the sync relays at that raised
+   severity, if email is configured), the run marked
    partial and not clean in the report summary, and `no_password` on both
    test users. Then put the right back with `adhibp plan` and `adhibp apply
    -m "check 2, restore replication right"` (plan lists the missing ACE) and
@@ -343,6 +344,9 @@ Requirements:
 2. Read the output. It lists the objects that `apply` will adopt, notes,
    warnings and the v1 tasks to disable once v2 runs. `import-v1` adopts
    nothing by itself and registers nothing; it only writes the config.
+2a. Check the output has `hashes.max_age: 7d` (`import-v1` writes it; the
+   audit refuses a store when it is unset and config validation fails
+   without it).
 3. `adhibp plan --config v2-import.yaml`. Review the differences. On a clean
    host the plan lists the new items (the two services, the gMSA and
    service-account rights, the state folders and registry) and the adoption of
