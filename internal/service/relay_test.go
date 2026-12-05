@@ -148,25 +148,82 @@ func TestRelayTakesNameAndSeverityFromTable(t *testing.T) {
 	}
 }
 
-func TestRelayCapPerPass(t *testing.T) {
+// cancelSink cancels its context after accepting n events.
+type cancelSink struct {
+	*fakeSink
+	n      int
+	cancel context.CancelFunc
+}
+
+func (c *cancelSink) TryEmit(e events.Event) bool {
+	ok := c.fakeSink.TryEmit(e)
+	if c.n--; c.n == 0 {
+		c.cancel()
+	}
+	return ok
+}
+
+func TestRelayCapDelaysNeverDrops(t *testing.T) {
 	r := newRelayEnv(t)
+	const total = 120
 	var data []byte
-	for i := 0; i < relayMaxPerPass+7; i++ {
+	for i := 0; i < total; i++ {
 		data = append(data, eventLine(t, events.EvPrivilegedFlag, r.now.Add(-time.Hour), map[string]string{"user": "u" + strconv.Itoa(i), "run_id": "r1"})...)
 	}
 	r.write(t, data)
 	out := &fakeSink{limit: -1}
-	n, err := r.run(context.Background(), out)
-	if err != nil || n != relayMaxPerPass {
-		t.Fatalf("%d sent, %v", n, err)
+
+	// Pass 1: the cap is reached; the rest wait, with a 1305 notice.
+	if n, err := r.run(context.Background(), out); err != nil || n != relayMaxPerPass {
+		t.Fatalf("pass 1: %d sent, %v", n, err)
 	}
-	sum := out.byID(events.EvAlertsDropped)
-	if len(sum) != 1 || sum[0].Fields["counts"] != "suppressed=7" || sum[0].Fields["detail"] != "cap_reached" || sum[0].Severity < relaySeverity {
-		t.Fatalf("summary: %+v", sum)
+	if ev := out.byID(events.EvAlertsDropped); len(ev) != 1 || ev[0].Fields["detail"] != "cap_reached" {
+		t.Fatalf("pass 1 notice: %+v", ev)
 	}
-	// Suppressed alerts are not sent later either.
-	if n, _ := r.run(context.Background(), out); n != 0 {
-		t.Fatalf("%d sent on the next pass", n)
+
+	// Pass 2: cancelled after 20 alerts.
+	ctx, cancel := context.WithCancel(context.Background())
+	if n, err := r.run(ctx, &cancelSink{fakeSink: out, n: 20, cancel: cancel}); n != 20 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("pass 2: %d sent, %v", n, err)
+	}
+
+	// Pass 3: the remaining 50.
+	if n, err := r.run(context.Background(), out); err != nil || n != total-relayMaxPerPass-20 {
+		t.Fatalf("pass 3: %d sent, %v", n, err)
+	}
+	// Nothing left; no further notice.
+	notices := len(out.byID(events.EvAlertsDropped))
+	if n, err := r.run(context.Background(), out); err != nil || n != 0 {
+		t.Fatalf("pass 4: %d sent, %v", n, err)
+	}
+	ev := out.byID(events.EvPrivilegedFlag)
+	if len(ev) != total {
+		t.Fatalf("%d alerts delivered, want %d", len(ev), total)
+	}
+	for i, e := range ev {
+		if e.Account != "u"+strconv.Itoa(i) {
+			t.Fatalf("alert %d is %q: lost or out of order", i, e.Account)
+		}
+	}
+	if len(out.byID(events.EvAlertsDropped)) != notices {
+		t.Fatal("cap notice on a pass that did not reach the cap")
+	}
+}
+
+func TestRelayCapNoticeRefusedLosesNothing(t *testing.T) {
+	r := newRelayEnv(t)
+	var data []byte
+	for i := 0; i < relayMaxPerPass+5; i++ {
+		data = append(data, eventLine(t, events.EvPrivilegedFlag, r.now.Add(-time.Hour), map[string]string{"user": "u" + strconv.Itoa(i), "run_id": "r1"})...)
+	}
+	r.write(t, data)
+	out := &fakeSink{limit: relayMaxPerPass} // full after the alerts: the notice is refused
+	if n, _ := r.run(context.Background(), out); n != relayMaxPerPass {
+		t.Fatalf("%d sent", n)
+	}
+	out.limit = -1
+	if n, _ := r.run(context.Background(), out); n != 5 {
+		t.Fatalf("%d sent on the next pass, want 5", n)
 	}
 }
 

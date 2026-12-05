@@ -29,8 +29,9 @@ const (
 	relayMaxAge = 48 * time.Hour
 	// relayMaxSkew rejects events stamped this far in the future.
 	relayMaxSkew = 5 * time.Minute
-	// relayMaxPerPass caps alerts per pass; the rest are summarised in one
-	// 1305 event.
+	// relayMaxPerPass caps alerts per pass. A pass that reaches it stops
+	// with the cursor on the next unsent line (so later alerts are delayed,
+	// never dropped) and emits one 1305 cap_reached notice.
 	relayMaxPerPass = 50
 	// relayMaxSent caps the dedupe set; the oldest keys go first.
 	relayMaxSent = 10000
@@ -134,19 +135,20 @@ func (c *relayCursor) prune(now time.Time) {
 
 // relayPass is one relay run over the audit event files.
 type relayPass struct {
-	ctx        context.Context
-	now        time.Time
-	out        AlertSink
-	c          *relayCursor
-	sent       int
-	suppressed int
-	stalled    bool // the sink refused an event: stop and retry next pass
+	ctx     context.Context
+	now     time.Time
+	out     AlertSink
+	c       *relayCursor
+	sent    int
+	capped  bool // relayMaxPerPass reached: the rest wait for the next pass
+	stalled bool // stop this pass (cap reached or the sink refused an event)
 }
 
 // relayAuditAlerts reads the complete lines appended to dir/events-*.jsonl
 // since the cursor and sends each event of relaySeverity or more once, at
-// most relayMaxPerPass per pass. It stops early, keeping its place, when
-// ctx is done or the sink refuses an event.
+// most relayMaxPerPass per pass. It stops early, keeping its place on the
+// first unsent line, when ctx is done, the cap is reached or the sink
+// refuses an event; nothing is skipped.
 func relayAuditAlerts(ctx context.Context, dir, cursorPath string, now time.Time, out AlertSink) (int, error) {
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -180,8 +182,10 @@ func relayAuditAlerts(ctx context.Context, dir, cursorPath string, now time.Time
 			delete(c.Offsets, name)
 		}
 	}
-	if p.suppressed > 0 && !p.stalled && ctx.Err() == nil {
-		p.notice("cap_reached", p.suppressed)
+	if p.capped && ctx.Err() == nil {
+		// Best effort: if refused, nothing is lost (the cursor has not
+		// moved past the pending alerts).
+		p.notice("cap_reached", 0)
 	}
 	c.prune(now)
 	if err := saveCursor(cursorPath, c); err != nil {
@@ -193,9 +197,14 @@ func relayAuditAlerts(ctx context.Context, dir, cursorPath string, now time.Time
 	return p.sent, errors.Join(errs...)
 }
 
-// notice sends a 1305 summary; it is best effort.
+// notice sends a 1305 notice; it is best effort. n > 0 is reported as a
+// count of affected lines.
 func (p *relayPass) notice(detail string, n int) {
-	if e, err := events.New(events.EvAlertsDropped, map[string]string{"detail": detail, "counts": "suppressed=" + strconv.Itoa(n)}); err == nil {
+	f := map[string]string{"detail": detail}
+	if n > 0 {
+		f["counts"] = "lines=" + strconv.Itoa(n)
+	}
+	if e, err := events.New(events.EvAlertsDropped, f); err == nil {
 		p.out.TryEmit(e)
 	}
 }
@@ -246,8 +255,9 @@ func (p *relayPass) file(path, name string) error {
 	return nil
 }
 
-// line handles one JSON line and reports whether it is done with (sent,
-// skipped or suppressed); false means the sink refused it.
+// line handles one JSON line and reports whether it is done with (sent or
+// not an alert); false means it must be retried next pass (cap reached or
+// the sink refused it).
 func (p *relayPass) line(raw []byte) bool {
 	var l auditEventLine
 	if json.Unmarshal(raw, &l) != nil {
@@ -277,8 +287,8 @@ func (p *relayPass) line(raw []byte) bool {
 		return true
 	}
 	if p.sent >= relayMaxPerPass {
-		p.suppressed++
-		return true
+		p.capped, p.stalled = true, true
+		return false
 	}
 	if !p.out.TryEmit(e) {
 		p.stalled = true
