@@ -3,6 +3,7 @@ package ad
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +44,11 @@ func TestPickDCNoneAnswer(t *testing.T) {
 	stub(t, "", nil)
 	if _, err := PickDC(context.Background(), "corp.contoso.com", "pdc", []string{"dc1"}); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestProbeUsesLDAPSAddress(t *testing.T) {
+	if _, addr := hostPort("dc1.corp.contoso.com"); !strings.HasSuffix(addr, ":636") {
+		t.Fatalf("probe/Open transport is %s", addr)
 	}
 }

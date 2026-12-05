@@ -135,20 +135,46 @@ func guidFromBytes(b []byte) (GUID, error) {
 	return g, nil
 }
 
-// search runs a paged search. Any error or referral yields (nil, err).
-func (d *ldapDir) search(ctx context.Context, base string, scope int, filter string, attrs []string) ([]*ldap.Entry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	req := ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, nil)
-	res, err := d.conn.SearchWithPaging(req, pageSize)
-	if err != nil {
-		return nil, mapErr(err)
-	}
+// checkPage inspects one page of a paged search. It returns the cookie for the
+// next page (empty when done) or an error when the response carries no paging
+// control, which means the DC ignored paging and the result may be truncated,
+// or when it carries referrals.
+func checkPage(res *ldap.SearchResult) (cookie []byte, err error) {
 	if len(res.Referrals) > 0 {
 		return nil, fmt.Errorf("ad: search returned %d referral(s); refusing partial result", len(res.Referrals))
 	}
-	return res.Entries, nil
+	c := ldap.FindControl(res.Controls, ldap.ControlTypePaging)
+	pc, ok := c.(*ldap.ControlPaging)
+	if !ok || pc == nil {
+		return nil, errors.New("ad: server returned no paging control; result may be incomplete")
+	}
+	return pc.Cookie, nil
+}
+
+// search runs a paged search. Any error, referral, or missing paging control
+// yields (nil, err), never a partial result.
+func (d *ldapDir) search(ctx context.Context, base string, scope int, filter string, attrs []string) ([]*ldap.Entry, error) {
+	var out []*ldap.Entry
+	paging := ldap.NewControlPaging(pageSize)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req := ldap.NewSearchRequest(base, scope, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, []ldap.Control{paging})
+		res, err := d.conn.Search(req)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		cookie, err := checkPage(res)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, res.Entries...)
+		if len(cookie) == 0 {
+			return out, nil
+		}
+		paging.SetCookie(cookie)
+	}
 }
 
 func (d *ldapDir) one(ctx context.Context, base string, scope int, filter string, attrs []string) (*ldap.Entry, error) {
@@ -186,8 +212,14 @@ func entryToUser(e *ldap.Entry) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
-	uac, _ := strconv.ParseInt(e.GetAttributeValue("userAccountControl"), 10, 64)
-	pls, _ := strconv.ParseInt(e.GetAttributeValue("pwdLastSet"), 10, 64)
+	uac, err := strconv.ParseInt(e.GetAttributeValue("userAccountControl"), 10, 64)
+	if err != nil {
+		return User{}, fmt.Errorf("ad: %s: userAccountControl missing or invalid", e.DN)
+	}
+	pls, err := strconv.ParseInt(e.GetAttributeValue("pwdLastSet"), 10, 64)
+	if err != nil {
+		return User{}, fmt.Errorf("ad: %s: pwdLastSet missing or invalid", e.DN)
+	}
 	return User{
 		GUID: g, SAM: e.GetAttributeValue("sAMAccountName"), DN: e.DN,
 		Enabled: uac&uacDisabled == 0, PwdNeverExpires: uac&uacPwdNeverExp != 0,
@@ -249,6 +281,18 @@ func (d *ldapDir) DirectMembers(ctx context.Context, groupDN string) ([]GUID, er
 	return out, nil
 }
 
+// selectMembers keeps the users a batch can act on: non-members when adding,
+// current members when removing.
+func selectMembers(users []GUID, have map[GUID]bool, remove bool) []GUID {
+	var todo []GUID
+	for _, g := range users {
+		if have[g] == remove {
+			todo = append(todo, g)
+		}
+	}
+	return todo
+}
+
 // memberDNs resolves GUIDs to DNs. Missing objects are skipped when skipGone.
 func (d *ldapDir) memberDNs(ctx context.Context, users []GUID, skipGone bool) ([]string, error) {
 	dns := make([]string, 0, len(users))
@@ -285,12 +329,7 @@ func (d *ldapDir) modifyMembers(ctx context.Context, groupDN string, users []GUI
 	for _, g := range cur {
 		have[g] = true
 	}
-	var todo []GUID
-	for _, g := range users {
-		if have[g] == remove {
-			todo = append(todo, g)
-		}
-	}
+	todo := selectMembers(users, have, remove)
 	for start := 0; start < len(todo); start += batchSize {
 		if err := ctx.Err(); err != nil {
 			return err

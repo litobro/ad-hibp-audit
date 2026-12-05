@@ -2,6 +2,7 @@ package ad
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -22,9 +23,11 @@ var (
 		}
 		return strings.TrimSuffix(addrs[0].Target, "."), nil
 	}
+	// probeDC reads the anonymous rootDSE over LDAPS, the transport Open uses.
 	probeDC = func(ctx context.Context, host string) error {
+		h, addr := hostPort(host)
 		d := &net.Dialer{Timeout: dialTimeout}
-		conn, err := ldap.DialURL("ldap://"+net.JoinHostPort(host, "389"), ldap.DialWithDialer(d))
+		conn, err := ldap.DialURL("ldaps://"+addr, ldap.DialWithDialer(d), ldap.DialWithTLSConfig(&tls.Config{ServerName: h, MinVersion: tls.VersionTLS12}))
 		if err != nil {
 			return err
 		}
