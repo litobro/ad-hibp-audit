@@ -46,24 +46,30 @@ func testConfig() *config.Config {
 func TestDecideKind(t *testing.T) {
 	w := schedule.Window{Start: "01:00", End: "05:00", Loc: time.UTC}
 	night := schedule.Window{Start: "23:00", End: "03:00", Loc: time.UTC}
+	at3 := schedule.Daily("03:00", time.UTC)
+	at2305 := schedule.Daily("23:05", time.UTC)
 	day := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.UTC) }
 	cases := []struct {
 		name      string
 		w         schedule.Window
+		spec      schedule.Spec
 		now, last time.Time
 		ok        bool
 		kind      audit.RunKind
 	}{
-		{"first ever", w, day(4, 1, 30), time.Time{}, true, audit.Nightly},
-		{"nightly done tonight", w, day(4, 3, 0), day(4, 1, 31), true, audit.Recheck},
-		{"nightly done last night", w, day(4, 1, 30), day(3, 1, 31), true, audit.Nightly},
-		{"outside window", w, day(4, 6, 0), time.Time{}, false, 0},
-		{"crossing: after midnight, ran before midnight", night, day(4, 1, 0), day(3, 23, 30), true, audit.Recheck},
-		{"crossing: after midnight, ran previous night", night, day(4, 1, 0), day(2, 23, 30), true, audit.Nightly},
-		{"crossing: before midnight, ran yesterday night", night, day(4, 23, 10), day(4, 0, 30), true, audit.Nightly},
+		{"early re-check before the audit time", w, at3, day(4, 1, 30), time.Time{}, true, audit.Recheck},
+		{"after the audit time, first ever", w, at3, day(4, 3, 5), time.Time{}, true, audit.Nightly},
+		{"after the audit time, done last night", w, at3, day(4, 3, 5), day(3, 3, 1), true, audit.Nightly},
+		{"after the audit time, done tonight", w, at3, day(4, 4, 0), day(4, 3, 1), true, audit.Recheck},
+		{"outside window", w, at3, day(4, 6, 0), time.Time{}, false, 0},
+		{"invalid audit time: never nightly", w, schedule.Daily("bad", time.UTC), day(4, 3, 5), time.Time{}, true, audit.Recheck},
+		{"crossing: after midnight, ran before midnight", night, at2305, day(4, 1, 0), day(3, 23, 30), true, audit.Recheck},
+		{"crossing: after midnight, ran previous night", night, at2305, day(4, 1, 0), day(2, 23, 30), true, audit.Nightly},
+		{"crossing: before the audit time", night, at2305, day(4, 23, 1), day(3, 23, 30), true, audit.Recheck},
+		{"crossing: after the audit time", night, at2305, day(4, 23, 10), day(3, 23, 30), true, audit.Nightly},
 	}
 	for _, c := range cases {
-		kind, ok := decideKind(c.w, c.now, c.last)
+		kind, ok := decideKind(c.w, c.spec, c.now, c.last)
 		if ok != c.ok || (ok && kind != c.kind) {
 			t.Errorf("%s: got %v %v, want %v %v", c.name, kind, ok, c.kind, c.ok)
 		}
@@ -215,6 +221,43 @@ func TestAuditPrivilegedLookupFailureAlertsEveryRun(t *testing.T) {
 	// The event survives hashed/none account-name modes.
 	if got := events.ApplyNames(ev[0], "none", nil); got.Fields["errors"] != "2" {
 		t.Fatalf("errors field dropped: %v", got.Fields)
+	}
+}
+
+func TestAuditRegistryMismatchRefused(t *testing.T) {
+	e := newAuditEnv(t)
+	// The registry (writable by the sync identity) points the scope name
+	// at a different group.
+	other := e.dir.AddGroup("CN=Domain Users,CN=Users," + testDomainDN)
+	st, err := state.OpenState(e.svc.Paths.StateDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Register(syncer.KindGroup, "PSO-Baseline", other, false); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if err := e.svc.RunOnce(context.Background()); !errors.Is(err, errRegistryMismatch) {
+		t.Fatalf("err %v", err)
+	}
+	if len(e.kinds) != 0 {
+		t.Fatal("audit ran against a mismatched scope group")
+	}
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 1 || ev[0].Fields["detail"] != "registry_mismatch" {
+		t.Fatalf("1300: %+v", ev)
+	}
+}
+
+func TestFirstCN(t *testing.T) {
+	for dn, want := range map[string]string{
+		"CN=PSO-Rotate,OU=Groups," + testDomainDN: "PSO-Rotate",
+		`CN=Odd\,Name,OU=Groups,` + testDomainDN:  "Odd,Name",
+		"OU=PSO-Rotate," + testDomainDN:           "",
+		"not a dn":                                "",
+	} {
+		if got, _ := firstCN(dn); got != want {
+			t.Errorf("%q: got %q want %q", dn, got, want)
+		}
 	}
 }
 

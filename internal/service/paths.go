@@ -28,6 +28,13 @@ func (p Paths) AuditDB() string { return filepath.Join(p.Root, "state", "audit.d
 func (p Paths) Secret() string  { return filepath.Join(p.Root, "state", "smtp.secret") }
 func (p Paths) Reports() string { return filepath.Join(p.Root, "reports") }
 
+// AuditEvents holds the audit service's event JSON lines, which the sync
+// service reads to relay alerts by email.
+func (p Paths) AuditEvents() string { return filepath.Join(p.Root, "events", "audit") }
+
+// RelayCursor is the sync service's position in AuditEvents.
+func (p Paths) RelayCursor() string { return filepath.Join(p.Root, "state", "relay.cursor") }
+
 // Spool is the syslog spool of one service. Each service gets its own
 // directory so the two processes never share a spool file.
 func (p Paths) Spool(svc string) string { return filepath.Join(p.Root, "spool", svc) }

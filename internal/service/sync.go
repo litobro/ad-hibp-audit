@@ -57,6 +57,9 @@ type SyncService struct {
 	Logf    func(format string, args ...any)
 	Now     func() time.Time
 	Tracker *Tracker
+	// Relay, when set, receives the audit service's alert-severity events
+	// (an email-only bus): the audit process sends no email itself.
+	Relay Emitter
 
 	PickDC      func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
@@ -112,6 +115,9 @@ func (s *SyncService) Jobs() []Job {
 		{Name: "hashes", Spec: schedule.Daily(s.Cfg.Schedule.Hashes, s.Loc), Run: s.hashesJob, LastRun: s.lastStoreUpdate},
 		{Name: "start-audit", Spec: schedule.Daily(s.Cfg.Schedule.Audit, s.Loc), Window: &w, Run: s.startAuditJob, LastRun: s.lastNightly},
 	}
+	if s.Relay != nil {
+		jobs = append(jobs, Job{Name: "relay-alerts", Spec: schedule.Hourly(), Run: s.relayJob})
+	}
 	if e := s.Cfg.Outputs.Email; e != nil && e.Digest == "daily" {
 		jobs = append(jobs, Job{Name: "digest", Spec: schedule.Daily(w.End, s.Loc), Run: s.digestJob})
 	}
@@ -129,6 +135,15 @@ func (s *SyncService) versions() string {
 		v += " store=" + m.Version
 	}
 	return v
+}
+
+// relayJob sends new alert-severity audit events by email.
+func (s *SyncService) relayJob(context.Context) error {
+	n, err := relayAuditAlerts(s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
+	if n > 0 {
+		s.logf("relay: %d audit alert(s) sent", n)
+	}
+	return err
 }
 
 // emptyFlags stands in for audit.db before the audit service has created it.

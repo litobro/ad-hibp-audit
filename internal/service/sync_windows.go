@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -67,11 +68,35 @@ func (h *scmHandler) Execute(_ []string, req <-chan svc.ChangeRequest, status ch
 			case svc.Interrogate:
 				status <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				status <- svc.Status{State: svc.StopPending}
 				cancel()
-				h.err = <-done
+				h.err = waitStopping(done, status)
 				return false, 0
 			}
+		}
+	}
+}
+
+// stopWaitHint is the StopPending wait hint; the checkpoint is advanced
+// every stopTick so a long-running job (a store download, an audit) unwinding
+// after cancellation is not killed for exceeding the SCM's stop timeout.
+const (
+	stopWaitHint = 30 * time.Second
+	stopTick     = 5 * time.Second
+)
+
+// waitStopping reports StopPending with an advancing checkpoint until done.
+func waitStopping(done <-chan error, status chan<- svc.Status) error {
+	cp := uint32(1)
+	status <- svc.Status{State: svc.StopPending, CheckPoint: cp, WaitHint: uint32(stopWaitHint / time.Millisecond)}
+	t := time.NewTicker(stopTick)
+	defer t.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-t.C:
+			cp++
+			status <- svc.Status{State: svc.StopPending, CheckPoint: cp, WaitHint: uint32(stopWaitHint / time.Millisecond)}
 		}
 	}
 }

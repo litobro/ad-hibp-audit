@@ -64,7 +64,7 @@ func TestSyslogSeverity(t *testing.T) {
 
 func TestSeverityTable(t *testing.T) {
 	want := map[int]int{1000: 1, 1001: 1, 1100: 5, 1101: 1, 1102: 9, 1103: 5, 1104: 5, 1105: 5, 1106: 6, 1107: 7,
-		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5}
+		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5}
 	if len(want) != len(table) {
 		t.Errorf("table has %d ids, want %d", len(table), len(want))
 	}
@@ -135,7 +135,7 @@ func TestApplyNamesLeavesNoIdentifiers(t *testing.T) {
 	for _, mode := range []string{"hashed", "none"} {
 		e := mk(t, EvFlagged, map[string]string{"user": "alice.smith", "objectGUID": guid, "dn": dn,
 			"upn": "alice.smith@corp.contoso.com", "sam": "asmith", "sAMAccountName": "asmith",
-			"msg": "alice.smith flagged", "detail": "Alice Smith", "caller": "CORP\\admin.bob",
+			"msg": "alice.smith flagged", "note": "Alice Smith", "detail": "stale", "caller": "CORP\\admin.bob",
 			"run_id": "r1", "pwdLastSet_original": "133", "extra": "alice"})
 		o := ApplyNames(e, mode, []byte("k"))
 		out := CEF(o, "1") + string(JSON(o))
@@ -144,7 +144,7 @@ func TestApplyNamesLeavesNoIdentifiers(t *testing.T) {
 				t.Errorf("%s: %q survives in %s", mode, bad, out)
 			}
 		}
-		for _, keep := range []string{"r1", "133"} {
+		for _, keep := range []string{"r1", "133", `"detail":"stale"`} {
 			if !strings.Contains(out, keep) {
 				t.Errorf("%s: lost %q", mode, keep)
 			}

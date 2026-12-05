@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-ldap/ldap/v3"
+
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/audit"
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -24,18 +26,21 @@ import (
 // and did nothing (event 1302).
 var ErrOutsideWindow = errors.New("service: audit started outside its window")
 
-// decideKind picks the run for an audit started at now (design sections 5.2
-// and 6.3): inside the window, a Nightly if none has completed in this
-// window occurrence, else a Recheck. Outside the window: no run.
-func decideKind(w schedule.Window, now, lastNightly time.Time) (audit.RunKind, bool) {
+// decideKind picks the run for an audit started at now (design sections 5.2,
+// 6.2 and 6.3). Outside the window: no run. Inside it, a Nightly only once
+// this window occurrence's audit time (schedule.audit) has passed and no
+// Nightly has completed since it; anything else, such as an early re-check
+// triggered before the hash update and audit time, is a Recheck.
+func decideKind(w schedule.Window, auditAt schedule.Spec, now, lastNightly time.Time) (audit.RunKind, bool) {
 	start, ok := windowStart(w, now)
 	if !ok {
 		return 0, false
 	}
-	if lastNightly.Before(start) {
-		return audit.Nightly, true
+	due := auditAt.Next(start.Add(-time.Nanosecond)) // first audit time at or after the window opened
+	if due.IsZero() || now.Before(due) || !lastNightly.Before(due) {
+		return audit.Recheck, true
 	}
-	return audit.Recheck, true
+	return audit.Nightly, true
 }
 
 // AuditService performs one audit run per service start. The function fields
@@ -105,7 +110,7 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return a.setupFailed("ledger", fmt.Errorf("read last nightly: %w", err))
 	}
-	kind, _ := decideKind(w, now, last)
+	kind, _ := decideKind(w, schedule.Daily(a.Cfg.Schedule.Audit, a.Loc), now, last)
 	a.logf("audit: %s run", kind)
 
 	reg, closeReg, err := a.OpenRegistry(a.Paths.StateDB())
@@ -125,6 +130,12 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	defer dir.Close()
 
 	rotateDN, scopeDNs, err := resolveGroups(ctx, dir, reg, dom)
+	if errors.Is(err, errRegistryMismatch) {
+		// state.db is written by the sync identity: a registry entry that
+		// points a configured name at another object is refused outright.
+		emit(a.Bus, a.logf, events.EvStoreInvalid, map[string]string{"job": "audit", "detail": "registry_mismatch"})
+		return a.setupFailed("groups", err)
+	}
 	if err != nil {
 		return a.setupFailed("groups", err)
 	}
@@ -206,8 +217,14 @@ func (a *AuditService) setupFailed(stage string, err error) error {
 	return err
 }
 
+// errRegistryMismatch means a registry GUID resolved to an object whose name
+// is not the configured one.
+var errRegistryMismatch = errors.New("service: registry entry does not match the configured group name")
+
 // resolveGroups maps the rotate group and the scope groups, registered by
 // apply under their configured names, to their current DNs by objectGUID.
+// The registry lives in state.db, which the sync identity can write, so each
+// resolved DN must name the configured group (its CN, case-insensitive).
 func resolveGroups(ctx context.Context, dir ad.Directory, reg syncer.Registry, dom *config.Domain) (string, []string, error) {
 	objs, err := reg.Registry()
 	if err != nil {
@@ -228,6 +245,9 @@ func resolveGroups(ctx context.Context, dir ad.Directory, reg syncer.Registry, d
 		if err != nil {
 			return "", fmt.Errorf("resolve group %q: %w", name, err)
 		}
+		if cn, ok := firstCN(dn); !ok || !strings.EqualFold(cn, name) {
+			return "", fmt.Errorf("%w: %q resolves to %q", errRegistryMismatch, name, dn)
+		}
 		return dn, nil
 	}
 	rotate, err := resolve(dom.Policies.Rotate.Group)
@@ -243,4 +263,17 @@ func resolveGroups(ctx context.Context, dir ad.Directory, reg syncer.Registry, d
 		scope = append(scope, dn)
 	}
 	return rotate, scope, nil
+}
+
+// firstCN returns the value of the leading CN RDN of dn.
+func firstCN(dn string) (string, bool) {
+	p, err := ldap.ParseDN(dn)
+	if err != nil || len(p.RDNs) == 0 || len(p.RDNs[0].Attributes) != 1 {
+		return "", false
+	}
+	at := p.RDNs[0].Attributes[0]
+	if !strings.EqualFold(at.Type, "CN") {
+		return "", false
+	}
+	return at.Value, true
 }

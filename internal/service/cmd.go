@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
 )
 
@@ -68,7 +69,7 @@ type svcRuntime struct {
 // setup loads the config and builds the event bus. If the Event Log output
 // cannot be opened (the source is installed by apply), it carries on without
 // it and logs to stderr.
-func setup(root, svc string, secrets outputs.SecretSource) (*svcRuntime, error) {
+func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Outputs) []outputs.Option) (*svcRuntime, error) {
 	p := Paths{Root: root}
 	cfg, err := config.Load(p.Config())
 	if err != nil {
@@ -81,12 +82,16 @@ func setup(root, svc string, secrets outputs.SecretSource) (*svcRuntime, error) 
 	if err := os.MkdirAll(p.Spool(svc), 0o750); err != nil {
 		return nil, err
 	}
-	bus, err := outputs.NewBus(cfg.Outputs, p.Spool(svc), secrets)
-	if err != nil && cfg.Outputs.EventLog {
+	oc := cfg.Outputs
+	var extra []outputs.Option
+	if edit != nil {
+		extra = edit(&oc)
+	}
+	bus, err := outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
+	if err != nil && oc.EventLog {
 		stderrLogf("outputs: %v; continuing without the Event Log", err)
-		o := cfg.Outputs
-		o.EventLog = false
-		bus, err = outputs.NewBus(o, p.Spool(svc), secrets)
+		oc.EventLog = false
+		bus, err = outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("outputs: %w", err)
@@ -96,7 +101,13 @@ func setup(root, svc string, secrets outputs.SecretSource) (*svcRuntime, error) 
 
 // runAudit is the body of the audit service: one run, then stop.
 func runAudit(ctx context.Context, o options) error {
-	rt, err := setup(o.root, "audit", newSecretStore(Paths{Root: o.root}.Secret()))
+	// The audit service sends no email (the SMTP secret is the sync
+	// identity's); it writes its events to a JSON lines file that the sync
+	// service relays from.
+	rt, err := setup(o.root, "audit", nil, func(oc *config.Outputs) []outputs.Option {
+		oc.Email = nil
+		return []outputs.Option{outputs.WithJSONLDir(Paths{Root: o.root}.AuditEvents())}
+	})
 	if err != nil {
 		return err
 	}
@@ -113,17 +124,29 @@ func runAudit(ctx context.Context, o options) error {
 // pipe, until ctx is done.
 func runSync(ctx context.Context, o options, starter Starter) error {
 	secrets := newSecretStore(Paths{Root: o.root}.Secret())
-	rt, err := setup(o.root, "sync", secrets)
+	rt, err := setup(o.root, "sync", secrets, nil)
 	if err != nil {
 		return err
 	}
 	defer rt.bus.Close()
 	s := NewSyncService(rt.cfg, rt.paths, rt.bus, starter, rt.loc, stderrLogf)
+	if rt.cfg.Outputs.Email != nil {
+		// Email-only bus for relayed audit alerts. Names were already
+		// treated by the audit's bus, so they pass through unchanged here.
+		relay, err := outputs.NewBus(config.Outputs{Email: rt.cfg.Outputs.Email, AccountNames: "plain"}, rt.paths.Spool("sync"), secrets)
+		if err != nil {
+			return fmt.Errorf("relay output: %w", err)
+		}
+		defer relay.Close()
+		s.Relay = relay
+	}
 	pipeDone := make(chan struct{})
 	go func() {
 		defer close(pipeDone)
 		if err := servePipe(ctx, o.statusGroup, s.Handler(secrets), stderrLogf); err != nil && ctx.Err() == nil {
+			// Not silent under the SCM: status and secrets set are down.
 			stderrLogf("status pipe: %v", err)
+			emit(s, stderrLogf, events.EvPipeUnavailable, map[string]string{"detail": "pipe_unavailable"})
 		}
 	}()
 	s.Serve(ctx, RealClock)
