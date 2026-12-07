@@ -198,7 +198,8 @@ func (r *runner) selectNewFlags(held map[ad.GUID]string) error {
 	// queued; entries decided as anything but a new flag are dropped.
 	decided := map[ad.GUID]bool{}
 	for _, a := range r.accounts {
-		if a.scanned && a.known {
+		// A lag-deferred account was not decided: its queue row stays.
+		if a.scanned && a.known && !a.lag {
 			decided[a.user.GUID] = true
 		}
 	}
@@ -235,7 +236,10 @@ func (r *runner) hypotheticalBreaker() error {
 	if err != nil {
 		return err
 	}
-	if !r.partial {
+	// Lag-deferred accounts are not in n. A run with any of them never
+	// lowers the stored count (that would make the next run's change look
+	// like a jump); it may still raise it.
+	if !r.partial && (r.lagged == 0 || !ok || n >= last) {
 		if err := r.d.Ledger.SetLastBreachedCount(n); err != nil {
 			return err
 		}

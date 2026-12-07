@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drsr"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/state"
@@ -134,12 +135,16 @@ func TestRunReplicationLagDefersNewFlag(t *testing.T) {
 	u := e.addUser(true, 90*24*time.Hour, nil)
 	e.repl.pls[u.GUID] = u.PwdLastSet + 10_000_000
 
-	e.mustRun(Nightly)
+	s := e.mustRun(Nightly)
 	if f := e.flagOf(u.GUID); f != nil {
 		t.Fatalf("flagged on a mismatched replica: %+v", f)
 	}
-	if l := e.reportLine(u.SAM); l["outcome"] != "deferred" || l["detail"] != "replication_lag" {
+	// A possibly stale hash is not counted or reported as breached.
+	if l := e.reportLine(u.SAM); l["outcome"] != "deferred" || l["detail"] != "replication_lag" || l["breached"] != false {
 		t.Fatalf("report line %v", l)
+	}
+	if s.Breached != 0 {
+		t.Fatalf("lagged account counted as breached: %+v", s)
 	}
 }
 
@@ -446,17 +451,133 @@ func TestRunLagMakesRunNotCleanAndAlertsAboveThreshold(t *testing.T) {
 	}
 }
 
-func TestRunFewLaggedNotCleanNoAlert(t *testing.T) {
+// Fix round 2 ruling: below the alert threshold, deferred accounts are
+// re-checked next run and the run can still be clean (multi-site domains
+// see a little lag every night).
+func TestRunFewLaggedStillCleanNoAlert(t *testing.T) {
 	e := newEnv(t)
 	for i := 0; i < 150; i++ {
 		e.addUser(false, 90*24*time.Hour, nil)
 	}
 	e.repl.pls[guidN(9)] = 1
 	s := e.mustRun(Nightly)
-	if s.Clean || s.Partial {
+	if !s.Clean || s.Partial {
 		t.Fatalf("summary %+v", s)
 	}
 	if al := lagAlerts(e); len(al) != 0 {
 		t.Fatalf("alert below the threshold: %+v", al)
+	}
+}
+
+// --- fix round 2, I-A: a lagged account is not decided ---
+
+// The reviewer's scenario: waves per_day=1, three breached accounts; one run
+// where every account lags must not empty the backlog queue, and the next
+// run must take the queue as backlog (no breaker trip).
+func TestRunAllLagKeepsBacklogQueue(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 0)
+	e.deps.Dom.Enforcement.Backlog = config.Backlog{Mode: "waves", PerDay: 1}
+	var us []ad.User
+	for i := 0; i < 3; i++ {
+		us = append(us, e.addUser(true, time.Duration(100+i)*24*time.Hour, nil))
+	}
+	s := e.mustRun(Nightly)
+	if s.Flagged != 1 || s.Queued != 2 {
+		t.Fatalf("run 1 %+v", s)
+	}
+
+	e.clock.now = runNow.Add(24 * time.Hour)
+	for _, u := range us {
+		e.repl.pls[u.GUID] = u.PwdLastSet + 1
+	}
+	s = e.mustRun(Nightly)
+	if s.Queued != 2 || s.Flagged != 0 || s.BreakerTripped {
+		t.Fatalf("all-lag run %+v: the queue must stay", s)
+	}
+
+	e.clock.now = runNow.Add(48 * time.Hour)
+	for _, u := range us {
+		delete(e.repl.pls, u.GUID)
+	}
+	e.deps.Dom.Enforcement.MaxNewPerRun = 0
+	s = e.mustRun(Nightly)
+	if s.BreakerTripped || s.Flagged != 1 || s.Queued != 1 {
+		t.Fatalf("run 3 %+v: the queued accounts must stay backlog", s)
+	}
+}
+
+// A lagged report-only run does not lower the stored breached count, so the
+// next run's hypothetical breaker does not see a false jump.
+func TestRunLagDoesNotLowerBreachedBaseline(t *testing.T) {
+	e := newEnv(t)
+	var us []ad.User
+	for i := 0; i < 5; i++ {
+		us = append(us, e.addUser(true, 90*24*time.Hour, nil))
+	}
+	e.mustRun(Nightly)
+	if n, ok, _ := e.ledger.LastBreachedCount(); !ok || n != 5 {
+		t.Fatalf("baseline %d %v", n, ok)
+	}
+	for _, u := range us {
+		e.repl.pls[u.GUID] = u.PwdLastSet + 1
+	}
+	e.mustRun(Nightly)
+	if n, _, _ := e.ledger.LastBreachedCount(); n != 5 {
+		t.Fatalf("a lagged run lowered the baseline to %d", n)
+	}
+	for _, u := range us {
+		delete(e.repl.pls, u.GUID)
+	}
+	e.deps.Dom.Enforcement.MaxNewPerRun = 1
+	if s := e.mustRun(Nightly); s.BreakerTripped || !s.Clean {
+		t.Fatalf("false breaker trip after a lagged run: %+v", s)
+	}
+}
+
+// --- fix round 2, minor 1: cancellation is not a replication failure ---
+
+type cancelRepl struct {
+	inner  *testRepl
+	cancel context.CancelFunc
+	after  int32
+	n      atomic.Int32
+}
+
+func (c *cancelRepl) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (drsr.Result, error) {
+	if c.n.Add(1) == c.after {
+		c.cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return drsr.Result{}, fmt.Errorf("drsr: GetNCChanges: %w", err)
+	}
+	return c.inner.NTHash(ctx, g, out)
+}
+func (c *cancelRepl) Close() error { return nil }
+
+func TestRunCancelledReplicationsAreNotFailures(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 20; i++ {
+		e.addUser(false, 90*24*time.Hour, nil)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cr := &cancelRepl{inner: e.repl, cancel: cancel, after: 3}
+	e.deps.Repl = cr
+	e.deps.Concurrency = 1
+	s, err := Run(ctx, e.deps, Nightly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Partial || s.Clean || s.Errors != 0 {
+		t.Fatalf("summary %+v: want partial, no errors", s)
+	}
+	if s.Scanned != 2 {
+		t.Fatalf("scanned %d, want the 2 replicated before the stop", s.Scanned)
+	}
+	for _, ev := range e.bus.byID(events.EvStoreInvalid) {
+		if ev.Fields["detail"] == "replication_failed" {
+			t.Fatalf("a stop raised %+v", ev)
+		}
 	}
 }

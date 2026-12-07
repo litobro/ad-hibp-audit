@@ -352,17 +352,24 @@ Other rules worth knowing:
   attempted=M`; the run is partial and not clean. The first few distinct DRSR
   errors are written to `logs\audit\service.log` with the account's
   objectGUID. In the counts, `scanned` is every account the scan reached,
-  including those whose replication failed (also counted in `errors`).
+  including those whose replication failed (also counted in `errors`) but
+  not those cut off by a stop.
 - **Replication lag never decides an account.** The audit replicates from
   `dc.replicate` (the nearest DC by default) but reads and writes LDAP on
   `dc.prefer`. If the replicated `pwdLastSet` differs from the one LDAP read
   (or is missing while the two DCs differ), the hash may be stale: the account
   is left as it is this run (report `outcome=deferred`,
   `detail=replication_lag`) and checked again next run. A password changed
-  moments before the run is caught the next night. A run with any deferred
-  account is not clean (no `auto` credit); if more than 1% of the replicated
-  accounts, or more than 10, were deferred, 1300 `detail=replication_lag`
-  fires at severity 7.
+  moments before the run is caught the next night. A deferred account is not
+  counted or reported as breached, keeps its place in the backlog queue, and
+  does not lower the stored breached count the circuit breaker compares
+  with. A few deferred accounts (a password changed at another site within
+  the replication interval) leave the run clean; if more than 1% of the
+  replicated accounts, or more than 10, were deferred, the run is not clean
+  (no `auto` credit) and 1300 `detail=replication_lag` fires at severity 7.
+- **A stop is not a replication failure.** Replications cut off by a service
+  stop are counted as not reached (the run is partial), not as failures, and
+  never raise `replication_failed`.
 - **Rotate-group members outside the scope** are audited too, so an adopted
   member is adopted or cleared. A nested group or computer in the rotate group
   is left alone.

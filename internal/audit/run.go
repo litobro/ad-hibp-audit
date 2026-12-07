@@ -251,9 +251,11 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	if err := r.apply(); err != nil {
 		return r.finish(err)
 	}
-	// An account deferred for replication lag was not decided: the run is
-	// not clean (no auto-switch credit), though not partial either.
-	r.sum.Clean = !r.partial && !r.ldapErr && !r.replErr && !r.sum.BreakerTripped && r.lagged == 0
+	// Accounts deferred for replication lag are re-checked next run. A few
+	// (a password changed at another site within the replication interval)
+	// leave the run clean; above the replication_lag alert threshold the
+	// run is not clean (no auto-switch credit), though not partial either.
+	r.sum.Clean = !r.partial && !r.ldapErr && !r.replErr && !r.sum.BreakerTripped && !r.lagAlert()
 	if kind == Nightly {
 		if err := r.recordRun(); err != nil {
 			return r.finish(err)
@@ -326,6 +328,9 @@ func (r *runner) checkStore() string {
 	}
 	v, err := hashstore.ValidateWith(cur, prev, opts)
 	if err != nil {
+		// File-level detail only (sums, sizes, sampled buckets): nothing
+		// derived from an account's hash.
+		r.logf("audit: store validation: %v", err)
 		return "invalid"
 	}
 	r.verified = v
@@ -661,6 +666,16 @@ func (r *runner) collect() {
 			continue
 		}
 		a.repl = nil
+		if rr.err != nil && r.ctx.Err() != nil &&
+			(errors.Is(rr.err, context.Canceled) || errors.Is(rr.err, context.DeadlineExceeded)) {
+			// Cut off by the stop (or the run's deadline), not refused by
+			// the DC: the account was not reached. The run is partial, but
+			// this is no replication failure (no replication_failed alert).
+			a.scanned = false
+			r.sum.Scanned--
+			r.partial = true
+			continue
+		}
 		if rr.err != nil {
 			r.replErr, r.partial = true, true
 			r.sum.Errors++
@@ -689,6 +704,13 @@ func (r *runner) collect() {
 			}
 			continue
 		}
+		if replicaLags(a.user, rr.res, r.d.RequireReplPwdLastSet) {
+			// The replica may be stale: nothing from it counts (no breach,
+			// no missing password) and the account is not decided.
+			a.lag, a.detail = true, "replication_lag"
+			r.lagged++
+			continue
+		}
 		if !rr.res.HasPwd {
 			r.noPw++
 			a.noPassword = true
@@ -697,10 +719,6 @@ func (r *runner) collect() {
 		}
 		if a.breached {
 			r.sum.Breached++
-		}
-		if replicaLags(a.user, rr.res, r.d.RequireReplPwdLastSet) {
-			a.lag, a.detail = true, "replication_lag"
-			r.lagged++
 		}
 	}
 	if r.replFailed > len(logged) {
@@ -879,7 +897,7 @@ func (r *runner) checkReplication() {
 // because the replica's pwdLastSet did not match the write DC's: the
 // replication DC is badly behind, and those accounts go undecided.
 func (r *runner) checkLag() {
-	if !secretsMissing(r.lagged, r.pwChecked) {
+	if !r.lagAlert() {
 		return
 	}
 	r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
@@ -887,6 +905,10 @@ func (r *runner) checkLag() {
 		"counts": fmt.Sprintf("lagged=%d replicated=%d", r.lagged, r.pwChecked),
 	})
 }
+
+// lagAlert reports whether the lag-deferred accounts exceed the
+// secretsMissing threshold of the replicated accounts.
+func (r *runner) lagAlert() bool { return secretsMissing(r.lagged, r.pwChecked) }
 
 // alertSeverity raises an event to the email alert threshold (7).
 const alertSeverity = 7
