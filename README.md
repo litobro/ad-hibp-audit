@@ -245,7 +245,7 @@ are likely to change:
 | `domains[].audit.window` | Required. When replication is allowed, `HH:MM-HH:MM` in `schedule.timezone`. |
 | `domains[].audit.replication_concurrency` | How many accounts the audit replicates at once, each on its own DRSR connection (default 4, 1 to 16). |
 | `domains[].dc.prefer` / `fallbacks` | The DC for every LDAP read and write (default the PDC emulator), then the fallbacks in order. |
-| `domains[].dc.replicate` | The DC the audit replicates hashes from: `nearest` (default; a DC in this host's AD site, found by the DC locator), `pdc`, or a DC host name. Falls back to `dc.prefer` (logged) when it cannot be used. LDAP never uses it. |
+| `domains[].dc.replicate` | The DC the audit replicates hashes from: `nearest` (default; a writable DC in this host's AD site, found by the DC locator; never an RODC), `pdc`, or a DC host name. Falls back to `dc.prefer` (logged) when it cannot be used. LDAP never uses it. |
 | `domains[].enforcement.mode` | Seed for a new `audit.db` only: `report-only`, `auto` (switches to enforced after `report_only_runs` clean runs) or `enforced`. After `apply`, use `adhibp enforce`. |
 | `domains[].enforcement.backlog` | First enforced run: `all`, or `waves` with `per_day`. One-shot: see "Backlog" below. |
 | `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
@@ -359,7 +359,10 @@ Other rules worth knowing:
   (or is missing while the two DCs differ), the hash may be stale: the account
   is left as it is this run (report `outcome=deferred`,
   `detail=replication_lag`) and checked again next run. A password changed
-  moments before the run is caught the next night.
+  moments before the run is caught the next night. A run with any deferred
+  account is not clean (no `auto` credit); if more than 1% of the replicated
+  accounts, or more than 10, were deferred, 1300 `detail=replication_lag`
+  fires at severity 7.
 - **Rotate-group members outside the scope** are audited too, so an adopted
   member is adopted or cleared. A nested group or computer in the rotate group
   is left alone.

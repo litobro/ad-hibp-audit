@@ -180,6 +180,7 @@ type runner struct {
 	pwChecked  int // accounts replicated without error
 	noPw       int // of those, accounts with no unicodePwd
 	replFailed int // accounts whose replication failed
+	lagged     int // accounts deferred for replication_lag
 	dropped    int // events that failed to build
 	sum        Summary
 	reportErr  error
@@ -240,6 +241,7 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	r.scan()
 	r.checkSecrets()
 	r.checkReplication()
+	r.checkLag()
 	r.decide()
 	if err := r.reconnect(); err != nil {
 		return r.finish(err)
@@ -247,7 +249,9 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	if err := r.apply(); err != nil {
 		return r.finish(err)
 	}
-	r.sum.Clean = !r.partial && !r.ldapErr && !r.replErr && !r.sum.BreakerTripped
+	// An account deferred for replication lag was not decided: the run is
+	// not clean (no auto-switch credit), though not partial either.
+	r.sum.Clean = !r.partial && !r.ldapErr && !r.replErr && !r.sum.BreakerTripped && r.lagged == 0
 	if kind == Nightly {
 		if err := r.recordRun(); err != nil {
 			return r.finish(err)
@@ -689,6 +693,7 @@ func (r *runner) collect() {
 		}
 		if replicaLags(a.user, rr.res, r.d.RequireReplPwdLastSet) {
 			a.lag, a.detail = true, "replication_lag"
+			r.lagged++
 		}
 	}
 	if r.replFailed > len(logged) {
@@ -859,6 +864,20 @@ func (r *runner) checkReplication() {
 	r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
 		"detail": "replication_failed", "run_id": r.runID,
 		"counts": fmt.Sprintf("failed=%d attempted=%d", r.replFailed, attempted),
+	})
+}
+
+// checkLag raises an alert-severity 1300 replication_lag when, with the
+// secretsMissing threshold, too many replicated accounts were deferred
+// because the replica's pwdLastSet did not match the write DC's: the
+// replication DC is badly behind, and those accounts go undecided.
+func (r *runner) checkLag() {
+	if !secretsMissing(r.lagged, r.pwChecked) {
+		return
+	}
+	r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
+		"detail": "replication_lag", "run_id": r.runID,
+		"counts": fmt.Sprintf("lagged=%d replicated=%d", r.lagged, r.pwChecked),
 	})
 }
 

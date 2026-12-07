@@ -3,13 +3,28 @@ package ad
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
-func stubNearest(t *testing.T, host string, err error) {
+func stubNearest(t *testing.T, host string, err error) { stubNearestW(t, host, true, err) }
+
+func stubNearestW(t *testing.T, host string, writable bool, err error) {
 	old := locateNearestDC
 	t.Cleanup(func() { locateNearestDC = old })
-	locateNearestDC = func(context.Context, string) (string, error) { return host, err }
+	locateNearestDC = func(context.Context, string) (LocatedDC, error) {
+		return LocatedDC{Name: host, Writable: writable}, err
+	}
+}
+
+// A located DC whose reply does not flag it writable (an RODC) is never
+// used: replication falls back to the write DC, with the reason.
+func TestReplicationDCNearestRefusesRODC(t *testing.T) {
+	stubNearestW(t, "rodc1.corp.contoso.com", false, nil)
+	got, err := ReplicationDC(context.Background(), "corp.contoso.com", "nearest", "pdc.corp.contoso.com")
+	if got != "pdc.corp.contoso.com" || err == nil || !strings.Contains(err.Error(), "RODC") {
+		t.Fatalf("got %q, %v", got, err)
+	}
 }
 
 func TestReplicationDCNearest(t *testing.T) {

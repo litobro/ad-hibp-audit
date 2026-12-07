@@ -7,9 +7,16 @@ import (
 	"strings"
 )
 
-// locateNearestDC asks the DC locator for a domain controller in this
-// host's own site (or the next closest). It is Windows-only; elsewhere it
-// fails, and ReplicationDC falls back to the write DC.
+// LocatedDC is what the DC locator returned.
+type LocatedDC struct {
+	Name string
+	// Writable is DS_WRITABLE_FLAG in the locator's reply: not an RODC.
+	Writable bool
+}
+
+// locateNearestDC asks the DC locator for a writable domain controller in
+// this host's own site (or the next closest). It is Windows-only;
+// elsewhere it fails, and ReplicationDC falls back to the write DC.
 var locateNearestDC = locateNearest
 
 // ReplicationDC returns the domain controller the audit replicates hashes
@@ -25,14 +32,21 @@ var locateNearestDC = locateNearest
 func ReplicationDC(ctx context.Context, realm, replicate, writeDC string) (string, error) {
 	switch {
 	case replicate == "" || strings.EqualFold(replicate, "nearest"):
-		h, err := locateNearestDC(ctx, realm)
-		if err == nil && strings.TrimSuffix(h, ".") == "" {
+		dc, err := locateNearestDC(ctx, realm)
+		switch {
+		case err != nil:
+		case strings.TrimSuffix(dc.Name, ".") == "":
 			err = errors.New("empty DC name")
+		case !dc.Writable:
+			// Never replicate from a read-only DC: it holds the passwords
+			// of only some accounts, so the rest would read as "no
+			// password" or fail.
+			err = fmt.Errorf("%s is not a writable DC (RODC)", dc.Name)
 		}
 		if err != nil {
 			return writeDC, fmt.Errorf("ad: locate nearest DC: %w; using %s", err, writeDC)
 		}
-		return strings.TrimSuffix(h, "."), nil
+		return strings.TrimSuffix(dc.Name, "."), nil
 	case strings.EqualFold(replicate, "pdc"):
 		h, err := lookupPDC(ctx, realm)
 		if err != nil {

@@ -413,3 +413,50 @@ func sha256File(p string) (string, error) {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
 }
+
+// --- security review (b): lag-deferred accounts make the run not clean ---
+
+func lagAlerts(e *env) []events.Event {
+	var out []events.Event
+	for _, ev := range e.bus.byID(events.EvStoreInvalid) {
+		if ev.Fields["detail"] == "replication_lag" {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func TestRunLagMakesRunNotCleanAndAlertsAboveThreshold(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 6) // one clean run short of the switch
+	for i := 0; i < 3; i++ {
+		u := e.addUser(false, 90*24*time.Hour, nil)
+		e.repl.pls[u.GUID] = u.PwdLastSet + 1
+	}
+	s := e.mustRun(Nightly)
+	if s.Clean || s.Partial {
+		t.Fatalf("summary %+v: want not clean, not partial", s)
+	}
+	if m, _, _ := e.ledger.Mode(); m != state.ModeAuto {
+		t.Fatalf("a run with lagging accounts counted towards auto: mode %s", m)
+	}
+	al := lagAlerts(e)
+	if len(al) != 1 || al[0].Severity != 7 || al[0].Fields["counts"] != "lagged=3 replicated=3" {
+		t.Fatalf("1300 replication_lag: %+v", al)
+	}
+}
+
+func TestRunFewLaggedNotCleanNoAlert(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 150; i++ {
+		e.addUser(false, 90*24*time.Hour, nil)
+	}
+	e.repl.pls[guidN(9)] = 1
+	s := e.mustRun(Nightly)
+	if s.Clean || s.Partial {
+		t.Fatalf("summary %+v", s)
+	}
+	if al := lagAlerts(e); len(al) != 0 {
+		t.Fatalf("alert below the threshold: %+v", al)
+	}
+}
