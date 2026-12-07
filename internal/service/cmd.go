@@ -23,6 +23,19 @@ type options struct {
 	// statusGroup is the SID of the help-desk group allowed to read the
 	// status pipe, in addition to Administrators. Empty: Administrators only.
 	statusGroup string
+	// logf is the diagnostic logger: the service's log file plus stderr
+	// (set by runSyncService and runAuditService). Nil means stderr only.
+	logf func(format string, args ...any)
+	// guard, when set, is told the service's event bus so a stop that
+	// hangs can still be reported (test-run fix item 3).
+	guard *stopGuard
+}
+
+func (o options) logger() func(string, ...any) {
+	if o.logf != nil {
+		return o.logf
+	}
+	return stderrLogf
 }
 
 // Main runs `adhibp service sync|audit` and returns the process exit code.
@@ -54,8 +67,9 @@ func Main(args []string, out, errOut io.Writer) int {
 	return 0
 }
 
-// stderrLogf logs to stderr. Under the SCM this goes nowhere; events are
-// the operator channel.
+// stderrLogf logs to stderr. Under the SCM stderr goes nowhere, so the
+// services log through options.logf, which also writes
+// <root>\logs\<service>\service.log; stderrLogf is the fallback.
 var stderrLogf = log.New(os.Stderr, "adhibp: ", log.LstdFlags).Printf
 
 // jobDrainGrace bounds the wait for pipe-started jobs at shutdown.
@@ -72,7 +86,7 @@ type svcRuntime struct {
 // setup loads the config and builds the event bus. If the Event Log output
 // cannot be opened (the source is installed by apply), it carries on without
 // it and logs to stderr.
-func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Outputs) []outputs.Option) (*svcRuntime, error) {
+func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Outputs) []outputs.Option, logf func(string, ...any)) (*svcRuntime, error) {
 	p := Paths{Root: root}
 	cfg, err := config.Load(p.Config())
 	if err != nil {
@@ -95,7 +109,7 @@ func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Out
 	}
 	bus, err := outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
 	if err != nil && oc.EventLog {
-		stderrLogf("outputs: %v; continuing without the Event Log", err)
+		logf("outputs: %v; continuing without the Event Log", err)
 		oc.EventLog = false
 		bus, err = outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
 	}
@@ -110,15 +124,17 @@ func runAudit(ctx context.Context, o options) error {
 	// The audit service sends no email (the SMTP secret is the sync
 	// identity's); it writes its events to a JSON lines file that the sync
 	// service relays from.
+	logf := o.logger()
 	rt, err := setup(o.root, "audit", nil, func(oc *config.Outputs) []outputs.Option {
 		oc.Email = nil
 		return []outputs.Option{outputs.WithJSONLDir(Paths{Root: o.root}.AuditEvents())}
-	})
+	}, logf)
 	if err != nil {
 		return err
 	}
 	defer rt.bus.Close()
-	a := NewAuditService(rt.cfg, rt.paths, rt.bus, rt.loc, stderrLogf)
+	o.guard.setEmitter(rt.bus)
+	a := NewAuditService(rt.cfg, rt.paths, rt.bus, rt.loc, logf)
 	err = a.RunOnce(ctx)
 	if errors.Is(err, ErrOutsideWindow) {
 		return nil // reported as 1302; not a service failure
@@ -129,13 +145,15 @@ func runAudit(ctx context.Context, o options) error {
 // runSync is the body of the sync service: the scheduler plus the status
 // pipe, until ctx is done.
 func runSync(ctx context.Context, o options, starter Starter) error {
+	logf := o.logger()
 	secrets := newSecretStore(Paths{Root: o.root}.Secret())
-	rt, err := setup(o.root, "sync", secrets, nil)
+	rt, err := setup(o.root, "sync", secrets, nil, logf)
 	if err != nil {
 		return err
 	}
 	defer rt.bus.Close()
-	s := NewSyncService(rt.cfg, rt.paths, rt.bus, starter, rt.loc, stderrLogf)
+	o.guard.setEmitter(rt.bus)
+	s := NewSyncService(rt.cfg, rt.paths, rt.bus, starter, rt.loc, logf)
 	if rt.cfg.Outputs.Email != nil {
 		// Email-only bus for relayed audit alerts. Names were already
 		// treated by the audit's bus, so they pass through unchanged here.
@@ -150,10 +168,10 @@ func runSync(ctx context.Context, o options, starter Starter) error {
 	pipeDone := make(chan struct{})
 	go func() {
 		defer close(pipeDone)
-		if err := servePipe(ctx, o.statusGroup, s.Handler(secrets), stderrLogf); err != nil && ctx.Err() == nil {
+		if err := servePipe(ctx, o.statusGroup, s.Handler(secrets), logf); err != nil && ctx.Err() == nil {
 			// Not silent under the SCM: status and secrets set are down.
-			stderrLogf("status pipe: %v", err)
-			emit(s, stderrLogf, events.EvPipeUnavailable, map[string]string{"detail": "pipe_unavailable"})
+			logf("status pipe: %v", err)
+			emit(s, logf, events.EvPipeUnavailable, map[string]string{"detail": "pipe_unavailable"})
 		}
 	}()
 	s.Serve(ctx, RealClock)
@@ -161,7 +179,7 @@ func runSync(ctx context.Context, o options, starter Starter) error {
 	// Let pipe-started jobs finish or notice the cancelled context and flush
 	// their events before the buses close.
 	if !s.WaitJobsTimeout(jobDrainGrace) {
-		stderrLogf("jobs started over the pipe were still running after %s", jobDrainGrace)
+		logf("jobs started over the pipe were still running after %s", jobDrainGrace)
 	}
 	return nil
 }

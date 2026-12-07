@@ -15,14 +15,21 @@ import (
 )
 
 func runSyncService(o options) error {
-	return runUnderSCM(SyncServiceName, func(ctx context.Context) error {
+	lg := serviceLog(o.root, "sync")
+	defer lg.Close()
+	o.logf = lg.Printf
+	o.guard = newStopGuard(o.root, "sync", lg.Printf)
+	return runUnderSCM(SyncServiceName, o.guard, lg.Printf, func(ctx context.Context) error {
 		return runSync(ctx, o, scmStarter{})
 	})
 }
 
 // runUnderSCM runs body as the named service, or in the foreground (until
-// Ctrl+C) when not started by the service control manager.
-func runUnderSCM(name string, body func(ctx context.Context) error) error {
+// Ctrl+C) when not started by the service control manager. Either way a
+// stop is bounded by guard (stopGrace): a body that does not return in time
+// has its goroutine stacks dumped, 1310 emitted, and the process exits
+// non-zero (Main returns 1) instead of hanging in StopPending.
+func runUnderSCM(name string, guard *stopGuard, logf func(string, ...any), body func(ctx context.Context) error) error {
 	isSvc, err := svc.IsWindowsService()
 	if err != nil {
 		return err
@@ -30,9 +37,16 @@ func runUnderSCM(name string, body func(ctx context.Context) error) error {
 	if !isSvc {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		return body(ctx)
+		done := make(chan error, 1)
+		go func() { done <- body(ctx) }()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return guard.await(done, func() {})
+		}
 	}
-	h := &scmHandler{body: body}
+	h := &scmHandler{body: body, guard: guard, logf: logf}
 	if err := svc.Run(name, h); err != nil {
 		return err
 	}
@@ -40,8 +54,10 @@ func runUnderSCM(name string, body func(ctx context.Context) error) error {
 }
 
 type scmHandler struct {
-	body func(ctx context.Context) error
-	err  error
+	body  func(ctx context.Context) error
+	guard *stopGuard
+	logf  func(string, ...any)
+	err   error
 }
 
 // Execute ignores the start arguments: neither service takes instructions
@@ -59,7 +75,7 @@ func (h *scmHandler) Execute(_ []string, req <-chan svc.ChangeRequest, status ch
 		case h.err = <-done:
 			status <- svc.Status{State: svc.StopPending}
 			if h.err != nil {
-				stderrLogf("%v", h.err)
+				h.logf("%v", h.err)
 				return true, 1
 			}
 			return false, 0
@@ -69,36 +85,33 @@ func (h *scmHandler) Execute(_ []string, req <-chan svc.ChangeRequest, status ch
 				status <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				cancel()
-				h.err = waitStopping(done, status)
+				h.err = waitStopping(h.guard, done, status)
+				if errors.Is(h.err, ErrStopTimedOut) {
+					// Stopped with a service-specific exit code; the
+					// stuck goroutines end with the process.
+					return true, 2
+				}
 				return false, 0
 			}
 		}
 	}
 }
 
-// stopWaitHint is the StopPending wait hint; the checkpoint is advanced
-// every stopTick so a long-running job (a store download, an audit) unwinding
-// after cancellation is not killed for exceeding the SCM's stop timeout.
-const (
-	stopWaitHint = 30 * time.Second
-	stopTick     = 5 * time.Second
-)
+// stopWaitHint is the StopPending wait hint. The checkpoint advances every
+// stopTick, but only for stopGrace (stopGuard.await): a stop that hangs is
+// then reported and ends, so the SCM never waits much past
+// stopGrace + stopMargin.
+const stopWaitHint = 30 * time.Second
 
-// waitStopping reports StopPending with an advancing checkpoint until done.
-func waitStopping(done <-chan error, status chan<- svc.Status) error {
+// waitStopping reports StopPending with an advancing checkpoint until done
+// or the guard's grace runs out.
+func waitStopping(guard *stopGuard, done <-chan error, status chan<- svc.Status) error {
 	cp := uint32(1)
 	status <- svc.Status{State: svc.StopPending, CheckPoint: cp, WaitHint: uint32(stopWaitHint / time.Millisecond)}
-	t := time.NewTicker(stopTick)
-	defer t.Stop()
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-t.C:
-			cp++
-			status <- svc.Status{State: svc.StopPending, CheckPoint: cp, WaitHint: uint32(stopWaitHint / time.Millisecond)}
-		}
-	}
+	return guard.await(done, func() {
+		cp++
+		status <- svc.Status{State: svc.StopPending, CheckPoint: cp, WaitHint: uint32(stopWaitHint / time.Millisecond)}
+	})
 }
 
 // scmStarter starts and queries a service with only SC_MANAGER_CONNECT and

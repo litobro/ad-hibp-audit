@@ -394,6 +394,7 @@ length, at most once a day per condition.
 | 1303 | Privileged lookup failed, enforcement suppressed | 7 |
 | 1304 | Status pipe unavailable | 6 |
 | 1305 | Audit alert relay behind | 7 |
+| 1310 | Service stop timed out (`job` = the service, `dump` = the stack dump file name) | 8 |
 | 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 |
 | 1700 | Heartbeat (hourly) | 0 |
 | 1900 | Admin action from the CLI or pipe | 3 |
@@ -428,6 +429,7 @@ Under `C:\ProgramData\adhibp\`:
 | `events\audit\` | The audit's events as JSON lines; the sync relays alerts from it by email. |
 | `events\cli\` | CLI admin events as JSON lines. SYSTEM and Administrators only. |
 | `spool\sync\`, `spool\audit\`, `spool\cli\` | Outbound syslog buffer, one per process; `spool\cli` is SYSTEM and Administrators only. |
+| `logs\sync\`, `logs\audit\` | Each service's diagnostic log, `service.log` (UTC timestamps, rotated at 10 MB, 3 files in all: `service.log`, `.1`, `.2`), and any `stop-hang-<UTC>.txt` stack dump. The owning service writes; Administrators read; the other service has no access. Never holds secrets, hashes or passwords. |
 
 Nothing the sync identity can write is trusted by the audit service. Before it
 acts, the audit validates the config and the store (sorted entries, a count at
@@ -487,6 +489,17 @@ it aborts with event 1300 and enforces nothing new; existing flags stay.
   waits for the next night and emits 1302.
 - The audit and the sync use the same DC within a run. The default is the PDC
   emulator, with ordered fallbacks from `dc.fallbacks`.
+- **Diagnostic logs.** Under the service manager stderr is discarded, so each
+  service also writes its log lines to `logs\<service>\service.log` (for
+  example why a sync aborted with `ldap_error`, with the rule index and the
+  LDAP error). Look there first when a job fails.
+- **Bounded stop.** A service asked to stop (or shut down) has 60 seconds to
+  finish. If it has not, it writes every goroutine's stack to
+  `logs\<service>\stop-hang-<UTC>.txt`, emits 1310 at severity 8 with that
+  file name, reports Stopped and exits with a non-zero code, so a stuck stop
+  never leaves the service in StopPending. Send the dump with a bug report.
+  The audit service's dump lists functions and lines only (no argument
+  values, which could hold key material).
 - Early re-checks: when the sync service sees that a flagged user's password
   changed, it starts the audit to re-check just those accounts, inside the
   window.

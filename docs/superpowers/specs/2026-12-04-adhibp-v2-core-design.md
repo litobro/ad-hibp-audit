@@ -149,6 +149,8 @@ Each database has one owning identity, and no service opens the other's database
 | `events\audit\` | Audit | Sync, Administrators | The audit's events as JSON lines; the sync relays alert-severity ones by email. |
 | `events\cli\` | CLI | Administrators | CLI admin events as JSON lines. SYSTEM and Administrators only; the CLI checks owner, writers and reparse points before each write. |
 | `spool\sync\`, `spool\audit\`, `spool\cli\` | Each its own process | The same | Outbound syslog buffer. `spool\cli` is SYSTEM and Administrators only. |
+| `logs\` | (folder) | Both gMSAs traverse | Diagnostic logs. |
+| `logs\sync\`, `logs\audit\` | Each its own service | Administrators | `service.log`: the service's diagnostic lines (stderr is discarded under the SCM), UTC timestamps, rotated at 10 MB keeping 3 files. `stop-hang-<UTC>.txt`: goroutine stacks written when a stop overruns its 60 s grace (section 8, event 1310). Never secrets, hashes or passwords. The other service has no access. |
 
 **Trust boundary.** The audit service treats everything the sync identity can write as untrusted input: the config, `state.db` and the hash store. It validates before acting:
 
@@ -333,6 +335,7 @@ Event Log uses the **Application** log, source `adhibp`. A dedicated channel nee
 | 1303 | Privileged-group lookup failed, enforcement suppressed | 7 | job, errors |
 | 1304 | Status pipe unavailable | 6 | detail |
 | 1305 | Audit alert relay behind; remaining alerts follow | 7 | |
+| 1310 | Service stop timed out: the service did not finish within 60 s of a stop or shutdown request; it dumped its goroutine stacks to `logs\<service>\stop-hang-<UTC>.txt`, reported Stopped and exited non-zero | 8 | job, detail=stop_timeout, dump |
 | 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 | added, removed, gaps, limit |
 | 1700 | Heartbeat (hourly) | 0 | versions, next runs |
 | 1900 | Admin action (CLI) | 3 | caller, action, reason |

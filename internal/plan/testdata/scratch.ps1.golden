@@ -234,22 +234,31 @@ Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXGF1ZGl0') -Init 'd
 # --- 19. create path C:\ProgramData\adhibp\spool\cli
 Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXGNsaQ==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSk=') -Regenerate $false -ForceAdopt $false
 
-# --- 20. create group PSO-Baseline [DA]
+# --- 20. create path C:\ProgramData\adhibp\logs
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGxvZ3M=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTs7MHgxMjAwYTk7Ozt7c3luY30pKEE7OzB4MTIwMGE5Ozs7e2F1ZGl0fSk=') -Regenerate $false -ForceAdopt $false
+
+# --- 21. create path C:\ProgramData\adhibp\logs\sync
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGxvZ3Ncc3luYw==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7MHgxMzAxYmY7Ozt7c3luY30pKEE7T0lDSTsweDEyMDBhOTs7O0JBKQ==') -Regenerate $false -ForceAdopt $false
+
+# --- 22. create path C:\ProgramData\adhibp\logs\audit
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGxvZ3NcYXVkaXQ=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7MHgxMzAxYmY7Ozt7YXVkaXR9KShBO09JQ0k7MHgxMjAwYTk7OztCQSk=') -Regenerate $false -ForceAdopt $false
+
+# --- 23. create group PSO-Baseline [DA]
 $n = (D 'UFNPLUJhc2VsaW5l')
 if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {
     New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path (D 'Q049VXNlcnMsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==')
 }
 
-# --- 21. create group PSO-Rotate [DA]
+# --- 24. create group PSO-Rotate [DA]
 $n = (D 'UFNPLVJvdGF0ZQ==')
 if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {
     New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path (D 'Q049VXNlcnMsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==')
 }
 
-# --- 22. register ou OU=Staff,DC=corp,DC=contoso,DC=com
+# --- 25. register ou OU=Staff,DC=corp,DC=contoso,DC=com
 # Registry only (no change here): adhibp apply records ou OU=Staff,DC=corp,DC=contoso,DC=com, objectGUID 000002a0-0000-0000-0000-000000000000.
 
-# --- 23. create pso PSO-Baseline [DA]
+# --- 26. create pso PSO-Baseline [DA]
 Set-AdhibpPso -DN (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRhaW5lcixDTj1TeXN0ZW0sREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Name (D 'UFNPLUJhc2VsaW5l') -Container (D 'Q049UGFzc3dvcmQgU2V0dGluZ3MgQ29udGFpbmVyLENOPVN5c3RlbSxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -GroupDN (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Attrs @{
     'msDS-LockoutDuration' = [long]-9000000000
     'msDS-LockoutObservationWindow' = [long]-9000000000
@@ -263,7 +272,7 @@ Set-AdhibpPso -DN (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRhaW
     'msDS-PasswordSettingsPrecedence' = [int]20
 }
 
-# --- 24. create pso PSO-Rotate [DA]
+# --- 27. create pso PSO-Rotate [DA]
 Set-AdhibpPso -DN (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZXIsQ049U3lzdGVtLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Name (D 'UFNPLVJvdGF0ZQ==') -Container (D 'Q049UGFzc3dvcmQgU2V0dGluZ3MgQ29udGFpbmVyLENOPVN5c3RlbSxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -GroupDN (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Attrs @{
     'msDS-LockoutDuration' = [long]-9000000000
     'msDS-LockoutObservationWindow' = [long]-9000000000
@@ -277,36 +286,36 @@ Set-AdhibpPso -DN (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZX
     'msDS-PasswordSettingsPrecedence' = [int]10
 }
 
-# --- 25. grant ace domain head [DA]
+# --- 28. grant ace domain head [DA]
 Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
-# --- 26. grant ace domain head [DA]
+# --- 29. grant ace domain head [DA]
 Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
-# --- 27. grant ace group PSO-Baseline
+# --- 30. grant ace group PSO-Baseline
 Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
-# --- 28. grant ace group PSO-Rotate
+# --- 31. grant ace group PSO-Rotate
 Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
-# --- 29. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+# --- 32. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
 Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
 
-# --- 30. create eventlog Application/adhibp
+# --- 33. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {
     New-EventLog -LogName Application -Source 'adhibp'
 }
 
-# --- 31. grant logon-right gmsa-hibp-sync$
+# --- 34. grant logon-right gmsa-hibp-sync$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLXN5bmMk')), 'SeServiceLogonRight')
 
-# --- 32. grant logon-right gmsa-hibp-aud$
+# --- 35. grant logon-right gmsa-hibp-aud$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLWF1ZCQ=')), 'SeServiceLogonRight')
 
-# --- 33. create service adhibp-sync
+# --- 36. create service adhibp-sync
 Set-AdhibpService -Name 'adhibp-sync' -DisplayName (D 'YWRoaWJwIHN5bmM=') -Description (D 'YWRoaWJwOiBzaGFkb3cgZ3JvdXAgc3luYywgaGFzaCBzdG9yZSB1cGRhdGVzLCBvdXRwdXRzIGFuZCBzdGF0dXM=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2Ugc3luYyAtLXN0YXR1cy1ncm91cCBTLTEtNS0yMS0xMDAwLTIwMDAtMzAwMC0xMTAy') -Account (D 'Q09SUFxnbXNhLWhpYnAtc3luYyQ=') -Start 'auto-delayed' -Sddl (D '') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
-# --- 34. create service adhibp-audit
+# --- 37. create service adhibp-audit
 Set-AdhibpService -Name 'adhibp-audit' -DisplayName (D 'YWRoaWJwIGF1ZGl0') -Description (D 'YWRoaWJwOiBicmVhY2hlZC1wYXNzd29yZCBhdWRpdCAoc3RhcnRlZCBieSBhZGhpYnAtc3luYyk=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2UgYXVkaXQ=') -Account (D 'Q09SUFxnbXNhLWhpYnAtYXVkJA==') -Start 'demand' -Sddl (D 'RDooQTs7Q0NMQ1NXUlBXUERUTE9DUlJDOzs7U1kpKEE7O0NDRENMQ1NXUlBXUERUTE9DUlNEUkNXRFdPOzs7QkEpKEE7O0NDTENTV0xPUkM7OztJVSkoQTs7Q0NMQ1NXTE9SQzs7O1NVKShBOztMQ1JQOzs7e3N5bmN9KQ==') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
 Write-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'

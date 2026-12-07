@@ -17,7 +17,11 @@ func runAuditService(o options) error {
 	// those), the Go runtime prints a traceback and exits on a panic or
 	// fatal signal rather than raising the fault to WER.
 	windows.SetErrorMode(windows.SEM_FAILCRITICALERRORS | windows.SEM_NOGPFAULTERRORBOX)
-	return runUnderSCM(AuditServiceName, func(ctx context.Context) error {
+	lg := serviceLog(o.root, "audit")
+	defer lg.Close()
+	o.logf = lg.Printf
+	o.guard = newStopGuard(o.root, "audit", lg.Printf)
+	return runUnderSCM(AuditServiceName, o.guard, lg.Printf, func(ctx context.Context) error {
 		return runAudit(ctx, o)
 	})
 }

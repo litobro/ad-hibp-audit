@@ -44,6 +44,11 @@ const (
 	auditOutSDDL  = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{audit})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)"
 	spoolSyncSDDL = "O:BAD:PAI(A;;0x120080;;;BA)(A;OICI;0x1301bf;;;{sync})"
 	spoolAudSDDL  = "O:BAD:PAI(A;;0x120080;;;BA)(A;OICI;0x1301bf;;;{audit})"
+	// Diagnostic logs: the owning service modifies, Administrators read
+	// (which includes the metadata plan inspects), the other service has
+	// no access.
+	logsSyncSDDL  = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{sync})(A;OICI;0x1200a9;;;BA)"
+	logsAuditSDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{audit})(A;OICI;0x1200a9;;;BA)"
 )
 
 // layout returns the folders and files apply manages, parents first.
@@ -68,6 +73,9 @@ func layout(root string) []PathSpec {
 		{Path: j(`spool\sync`), Init: InitDir, SDDL: spoolSyncSDDL, Note: "sync only"},
 		{Path: j(`spool\audit`), Init: InitDir, SDDL: spoolAudSDDL, Note: "audit only"},
 		{Path: j(`spool\cli`), Init: InitDir, SDDL: adminSDDL, Note: "CLI admin events awaiting syslog: SYSTEM and Administrators only"},
+		{Path: j("logs"), Init: InitDir, SDDL: traverseSDDL, Note: "traverse"},
+		{Path: j(`logs\sync`), Init: InitDir, SDDL: logsSyncSDDL, Note: "sync diagnostic log and stop-hang dumps: sync writes, Administrators read"},
+		{Path: j(`logs\audit`), Init: InitDir, SDDL: logsAuditSDDL, Note: "audit diagnostic log and stop-hang dumps: audit writes, Administrators read"},
 	}
 }
 

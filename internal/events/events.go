@@ -32,6 +32,7 @@ const (
 	EvPrivLookupFail  = 1303
 	EvPipeUnavailable = 1304
 	EvAlertsDropped   = 1305
+	EvStopTimeout     = 1310
 	EvSyncSummary     = 1600
 	EvSyncAborted     = 1601
 	EvHeartbeat       = 1700
@@ -62,6 +63,7 @@ var table = map[int]def{
 	EvPrivLookupFail:  {"Privileged lookup failed, enforcement suppressed", 7},
 	EvPipeUnavailable: {"Status pipe unavailable", 6},
 	EvAlertsDropped:   {"Audit alert relay behind; remaining alerts follow", 7},
+	EvStopTimeout:     {"Service stop timed out", 8},
 	EvSyncSummary:     {"Sync summary", 1},
 	EvSyncAborted:     {"Sync aborted by safety limit", 7},
 	EvHeartbeat:       {"Heartbeat", 0},
@@ -168,4 +170,6 @@ var safeFields = map[string]bool{
 	"non_user_members": true, "rule": true,
 	// detail carries short machine codes only (e.g. no_space, outside_window).
 	"detail": true,
+	// dump is the file name of a stop-hang stack dump (1310), no path.
+	"dump": true,
 }

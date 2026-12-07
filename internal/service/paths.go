@@ -111,3 +111,8 @@ func domainDN(realm string) string {
 	}
 	return strings.Join(parts, ",")
 }
+
+// Logs is the diagnostic log folder of one service ("sync" or "audit"):
+// service.log and its rotations, and stop-hang-*.txt stack dumps. Each
+// service writes only its own; Administrators read both.
+func (p Paths) Logs(svc string) string { return filepath.Join(p.Root, "logs", svc) }
