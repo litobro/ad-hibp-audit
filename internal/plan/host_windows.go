@@ -420,6 +420,13 @@ func (h *winHost) Service(name string) (ServiceSpec, bool, error) {
 	return out, true, nil
 }
 
+// serviceAccountWait bounds the retry of a newly created gMSA that the
+// service control manager does not accept yet.
+const (
+	serviceAccountWait  = 3 * time.Minute
+	serviceAccountRetry = 10 * time.Second
+)
+
 func (h *winHost) EnsureService(spec ServiceSpec) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -437,8 +444,22 @@ func (h *winHost) EnsureService(spec ServiceSpec) error {
 		cmd, _ := windows.UTF16PtrFromString(spec.Command)
 		acct, _ := windows.UTF16PtrFromString(spec.Account)
 		// A gMSA logs on with a NULL password.
-		hs, err := windows.CreateService(m.Handle, name, disp, windows.SERVICE_ALL_ACCESS, windows.SERVICE_WIN32_OWN_PROCESS,
-			start, windows.SERVICE_ERROR_NORMAL, cmd, nil, nil, nil, acct, nil)
+		// A gMSA apply has just created can be refused as an invalid
+		// service account (1057) for a short while after creation, until
+		// the host can use it; retry that error alone, for a bounded time.
+		var hs windows.Handle
+		deadline := time.Now().Add(serviceAccountWait)
+		for {
+			hs, err = windows.CreateService(m.Handle, name, disp, windows.SERVICE_ALL_ACCESS, windows.SERVICE_WIN32_OWN_PROCESS,
+				start, windows.SERVICE_ERROR_NORMAL, cmd, nil, nil, nil, acct, nil)
+			if !errors.Is(err, windows.ERROR_INVALID_SERVICE_ACCOUNT) || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(serviceAccountRetry)
+		}
+		if errors.Is(err, windows.ERROR_INVALID_SERVICE_ACCOUNT) {
+			return fmt.Errorf("create service %s: %w (account %s; still refused after %s: check that this host may retrieve the gMSA password, then run apply again)", spec.Name, err, spec.Account, serviceAccountWait)
+		}
 		if err != nil {
 			return fmt.Errorf("create service %s: %w", spec.Name, err)
 		}
