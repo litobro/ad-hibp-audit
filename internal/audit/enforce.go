@@ -80,6 +80,10 @@ func (r *runner) apply() error {
 	for _, a := range r.accounts {
 		d := a.dec
 		switch {
+		case a.lag:
+			// The replica may be stale: not decided this run (item 1).
+			a.outcome = outDeferred
+			continue
 		case d.Action == None:
 			a.outcome = outNone
 			continue

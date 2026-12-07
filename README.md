@@ -173,7 +173,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `secrets set smtp` | Prompts for the SMTP password and sends it over the admin-only pipe to the sync service, which keeps it under DPAPI. |
 | `test email\|syslog` | Sends a sample to each configured output. |
 | `sync reregister-ou <DN>` | Confirms a deleted and recreated include or exclude OU (new objectGUID, same DN) is the intended one. |
-| `doctor gmsa-self ...`, `doctor ldaps ...` | Diagnostics. `gmsa-self` is check 1. |
+| `doctor gmsa-self ...`, `doctor ldaps ...`, `doctor replication-dc` | Diagnostics. `gmsa-self` is check 1. `replication-dc` prints the DC the audit would replicate from and the LDAP DC, and exits 1 when `dc.replicate` falls back. `status` prints the same line. |
 | `uninstall --plan` | Lists everything `apply` created, newest first. It removes nothing; remove those objects by hand. |
 | `version` | Prints the version. |
 | `service sync\|audit` | The service entry points. `apply` configures the services to run these; you do not run them by hand. |
@@ -243,6 +243,9 @@ are likely to change:
 | `domains[].audit.scope` | Groups (sAMAccountNames) whose transitive members are audited. |
 | `domains[].audit.grace_days` | Days a flagged user has to change the password. |
 | `domains[].audit.window` | Required. When replication is allowed, `HH:MM-HH:MM` in `schedule.timezone`. |
+| `domains[].audit.replication_concurrency` | How many accounts the audit replicates at once, each on its own DRSR connection (default 4, 1 to 16). |
+| `domains[].dc.prefer` / `fallbacks` | The DC for every LDAP read and write (default the PDC emulator), then the fallbacks in order. |
+| `domains[].dc.replicate` | The DC the audit replicates hashes from: `nearest` (default; a DC in this host's AD site, found by the DC locator), `pdc`, or a DC host name. Falls back to `dc.prefer` (logged) when it cannot be used. LDAP never uses it. |
 | `domains[].enforcement.mode` | Seed for a new `audit.db` only: `report-only`, `auto` (switches to enforced after `report_only_runs` clean runs) or `enforced`. After `apply`, use `adhibp enforce`. |
 | `domains[].enforcement.backlog` | First enforced run: `all`, or `waves` with `per_day`. One-shot: see "Backlog" below. |
 | `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
@@ -341,6 +344,22 @@ Other rules worth knowing:
   password, the run is partial and not clean and event 1300
   `detail=secrets_missing` fires at severity 7. That almost always means the
   audit gMSA lost *Replicating Directory Changes All*.
+- **Replication failures are an alert.** A DC can refuse replication outright
+  (for example `ERROR_DS_DRA_ACCESS_DENIED` when *Replicating Directory
+  Changes All* is missing) rather than return objects with no password. With
+  the same threshold as `secrets_missing`, event 1300
+  `detail=replication_failed` fires at severity 7 with `counts=failed=N
+  attempted=M`; the run is partial and not clean. The first few distinct DRSR
+  errors are written to `logs\audit\service.log` with the account's
+  objectGUID. In the counts, `scanned` is every account the scan reached,
+  including those whose replication failed (also counted in `errors`).
+- **Replication lag never decides an account.** The audit replicates from
+  `dc.replicate` (the nearest DC by default) but reads and writes LDAP on
+  `dc.prefer`. If the replicated `pwdLastSet` differs from the one LDAP read
+  (or is missing while the two DCs differ), the hash may be stale: the account
+  is left as it is this run (report `outcome=deferred`,
+  `detail=replication_lag`) and checked again next run. A password changed
+  moments before the run is caught the next night.
 - **Rotate-group members outside the scope** are audited too, so an adopted
   member is adopted or cleared. A nested group or computer in the rotate group
   is left alone.
@@ -372,7 +391,8 @@ and skips JSON lines (with a note on stderr) if not.
 **Failures are loud.** Every audit setup failure (ledger, DC, LDAP, groups,
 replication) raises 1300 at severity 7, which the sync relays by email (the relay keeps the severity the audit
 recorded when it is higher than the table's, so the 1102-1105 and 1107
-raises at 9 and the 1300 raises at 7 are emailed too): the
+raises at 9 and the 1300 raises at 7 are emailed too; a run that replicated
+blind raises 1300 `secrets_missing` or `replication_failed`): the
 `detail` is `setup_<stage>`, or `group_not_found` when a scope or rotate group
 was renamed (the audit stops until the config names it again), or
 `traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
@@ -444,7 +464,7 @@ it aborts with event 1300 and enforces nothing new; existing flags stay.
 ## Security notes and limits
 
 - **NT hashes exist only in process memory.** They are held in one reused
-  16-byte buffer, which is zeroed after each lookup. They are never written to
+  16-byte buffer per replication worker, which is zeroed after each lookup. They are never written to
   disk, logs, events, reports or email, and the event and report code drops
   anything that looks like a hash.
 - **Go does not guarantee that.** The Go runtime can copy values (stack
@@ -487,8 +507,12 @@ it aborts with event 1300 and enforces nothing new; existing flags stay.
   gap); a repeated time runs once. A missed nightly run
   catches up only if the service starts inside `audit.window`; otherwise it
   waits for the next night and emits 1302.
-- The audit and the sync use the same DC within a run. The default is the PDC
-  emulator, with ordered fallbacks from `dc.fallbacks`.
+- LDAP reads and writes (sync and audit) use the same DC within a run: the
+  PDC emulator by default, with ordered fallbacks from `dc.fallbacks`. The
+  audit's replication alone uses `dc.replicate` (default `nearest`), because
+  one DRSR call per account to a distant PDC is slow (about 300 ms per call
+  instead of 2 ms on a site-local DC). It replicates up to
+  `audit.replication_concurrency` accounts at once.
 - **Diagnostic logs.** Under the service manager stderr is discarded, so each
   service also writes its log lines to `logs\<service>\service.log` (for
   example why a sync aborted with `ldap_error`, with the rule index and the

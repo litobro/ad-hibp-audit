@@ -24,18 +24,42 @@ import (
 	"github.com/oiweiwei/gokrb5.fork/v9/config"
 )
 
-// Replicator fetches an account's NT hash from a domain controller.
+// Replicator fetches an account's NT hash from a domain controller. A
+// Replicator from Open serves one call at a time; Pool spreads concurrent
+// calls over several.
 type Replicator interface {
-	// NTHash writes the NT hash of the object into *out. hasPwd is false when
-	// the object has no unicodePwd. Any RPC or decrypt failure is an error.
-	NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (hasPwd bool, err error)
+	// NTHash writes the NT hash of the object into *out. Result.HasPwd is
+	// false when the object has no unicodePwd. Any RPC or decrypt failure
+	// is an error.
+	NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (Result, error)
 	Close() error
+}
+
+// Result is what one replication returned besides the hash.
+type Result struct {
+	// HasPwd is true when the object had a unicodePwd (written to out).
+	HasPwd bool
+	// PwdLastSet is the object's pwdLastSet as the replicating DC holds it,
+	// valid when HavePwdLastSet. The audit compares it with the write DC's
+	// value to detect replication lag before it clears a flag.
+	PwdLastSet     int64
+	HavePwdLastSet bool
 }
 
 const (
 	oidUnicodePwd = "1.2.840.113556.1.4.90"
 	oidObjectSid  = "1.2.840.113556.1.4.146"
+	oidPwdLastSet = "1.2.840.113556.1.4.96"
 )
+
+// pwdLastSetValue converts go-msrpc's Interval value (uint64) to FILETIME.
+func pwdLastSetValue(v any) (int64, bool) {
+	u, ok := v.(uint64)
+	if !ok {
+		return 0, false
+	}
+	return int64(u), true
+}
 
 type replicator struct {
 	ctx    context.Context // replicator-owned; cancelled in Close
@@ -145,9 +169,10 @@ func mergeCancel(base, call context.Context) (context.Context, context.CancelFun
 	return c, func() { stop(); cancel() }
 }
 
-func (r *replicator) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (bool, error) {
+func (r *replicator) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (Result, error) {
+	var res Result
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return res, err
 	}
 	rctx, rcancel := mergeCancel(r.ctx, ctx)
 	defer rcancel()
@@ -162,11 +187,11 @@ func (r *replicator) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (bool
 			}}},
 	})
 	if err != nil {
-		return false, fmt.Errorf("drsr: GetNCChanges: %w", err)
+		return res, fmt.Errorf("drsr: GetNCChanges: %w", err)
 	}
 	reply, ok := nc.Out.GetValue().(*drsuapi.MessageGetNCChangesReplyV6)
 	if !ok || reply == nil || reply.Objects == nil || reply.Objects.EntityInfo == nil {
-		return false, errors.New("drsr: unexpected GetNCChanges reply")
+		return res, errors.New("drsr: unexpected GetNCChanges reply")
 	}
 	pfx := reply.PrefixTableSource.Build()
 
@@ -182,45 +207,50 @@ func (r *replicator) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (bool
 			continue // unrelated attribute with an unknown prefix
 		}
 		switch oid.String() {
-		case oidObjectSid, oidUnicodePwd:
+		case oidObjectSid, oidUnicodePwd, oidPwdLastSet:
 		default:
 			continue
 		}
 		name, val, err := msad.ParseNameAndValue(oid, a.AttributeValue.Values[0].Value, pfx)
 		if err != nil {
-			return false, fmt.Errorf("drsr: parse attribute %s: %w", oid.String(), err)
+			return res, fmt.Errorf("drsr: parse attribute %s: %w", oid.String(), err)
 		}
 		switch name {
 		case "objectSid":
 			s, ok := val.(*dtyp.SID)
 			if !ok || len(s.SubAuthority) == 0 {
-				return false, errors.New("drsr: malformed objectSid")
+				return res, errors.New("drsr: malformed objectSid")
 			}
 			rid = s.SubAuthority[len(s.SubAuthority)-1]
+		case "pwdLastSet":
+			if v, ok := pwdLastSetValue(val); ok {
+				res.PwdLastSet, res.HavePwdLastSet = v, true
+			}
 		case "unicodePwd":
 			b, ok := val.([]byte)
 			if !ok {
-				return false, errors.New("drsr: malformed unicodePwd")
+				return res, errors.New("drsr: malformed unicodePwd")
 			}
 			enc = b
 		}
 	}
 	if len(enc) == 0 {
-		return false, nil
+		return res, nil
 	}
 	if rid == 0 {
-		return false, errors.New("drsr: object returned no objectSid")
+		return res, errors.New("drsr: object returned no objectSid")
 	}
 	nt, err := drsuapi.DecryptHash(r.cli.Conn().Context(), rid, enc)
 	if err != nil {
-		return false, fmt.Errorf("drsr: decrypt hash: %w", err)
+		return res, fmt.Errorf("drsr: decrypt hash: %w", err)
 	}
 	defer clear(nt)
 	if len(nt) != 16 {
-		return false, fmt.Errorf("drsr: unexpected hash length %d", len(nt))
+		return res, fmt.Errorf("drsr: unexpected hash length %d", len(nt))
 	}
 	copy(out[:], nt)
-	return true, nil
+	res.HasPwd = true
+	return res, nil
 }
 
 func (r *replicator) Close() error {

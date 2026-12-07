@@ -204,18 +204,20 @@ Requirements:
    One Allow entry must come back (`1131f6ad-…` is
    *DS-Replication-Get-Changes-All*; `1131f6aa-…`, *Get-Changes*, must be
    there too).
-7. Prove the `secrets_missing` alert, against these test accounts only and
+7. Prove the replication-right alert, against these test accounts only and
    still in report-only (or in a lab). With your change approval and a Domain
    Admin, remove that one Allow entry for the test audit gMSA, wait for AD
    replication, and run `adhibp run audit --outside-window -m "check 2,
-   secrets_missing"`. Expect event 1300 with `detail=secrets_missing` at
-   severity 7 (and the alert email, which the sync relays at that raised
-   severity, if email is configured), the run marked
-   partial and not clean in the report summary, and `no_password` on both
-   test users. Then put the right back with `adhibp plan` and `adhibp apply
+   secrets_missing"`. Expect event 1300 at severity 7 with either
+   `detail=secrets_missing` (the DC returned the objects without a password:
+   `no_password` on both test users) or `detail=replication_failed` (the DC
+   refused replication: `error=replication_failed` on both test users, and
+   the DRSR error, such as `ERROR_DS_DRA_ACCESS_DENIED`, with each objectGUID
+   in `logs\audit\service.log`), the alert email if email is configured (the
+   sync relays it at that raised severity), and the run marked partial and
+   not clean in the report summary. Then put the right back with `adhibp plan` and `adhibp apply
    -m "check 2, restore replication right"` (plan lists the missing ACE) and
-   run step 1 again: no `no_password`, no 1300. A replication *error* instead
-   of `no_password` also shows the right is enforced; record it and report it.
+   run step 1 again: no `no_password`, no replication error, no 1300.
 
 ### Pass and fail
 
@@ -224,7 +226,8 @@ Requirements:
   breached; each `run audit --outside-window` produced one 1900 event with
   `detail=outside_window`, and both runs ended with 1001 and no replication
   error; no `no_password` for in-scope accounts; the replication right is
-  present, and removing it raised 1300 `secrets_missing`.
+  present, and removing it raised 1300 `secrets_missing` or
+  `replication_failed` at severity 7.
 - Fail: A not reported as breached (the hash did not match, or the password is
   not in the store), a replication or authentication error, a `no_password` on
   a test user, a group change, or a second run that fails. Stop and report

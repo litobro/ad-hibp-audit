@@ -15,9 +15,9 @@ func TestFakeNTHashWritesIntoBuffer(t *testing.T) {
 	want := [16]byte{0xAA, 0xBB, 0xCC}
 	r := NewFake(map[ad.GUID][16]byte{g: want})
 	var out [16]byte
-	has, err := r.NTHash(context.Background(), g, &out)
-	if err != nil || !has {
-		t.Fatalf("has=%v err=%v", has, err)
+	res, err := r.NTHash(context.Background(), g, &out)
+	if err != nil || !res.HasPwd || res.HavePwdLastSet {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	if out != want {
 		t.Fatal("hash not written into caller buffer")
@@ -27,9 +27,9 @@ func TestFakeNTHashWritesIntoBuffer(t *testing.T) {
 func TestFakeNoPassword(t *testing.T) {
 	r := NewFake(map[ad.GUID][16]byte{})
 	out := [16]byte{9}
-	has, err := r.NTHash(context.Background(), ad.GUID{7}, &out)
-	if err != nil || has {
-		t.Fatalf("has=%v err=%v", has, err)
+	res, err := r.NTHash(context.Background(), ad.GUID{7}, &out)
+	if err != nil || res.HasPwd {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
 

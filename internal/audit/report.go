@@ -36,6 +36,7 @@ type reportAccount struct {
 	Privileged bool   `json:"privileged,omitempty"`
 	NoPassword bool   `json:"no_password,omitempty"`
 	Error      string `json:"error,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 type reportSummary struct {
@@ -90,7 +91,7 @@ func (r *runner) writeReport(runErr error) {
 		line(reportAccount{
 			Type: "account", User: a.user.SAM, Action: actionCode(a.dec.Action), Event: a.dec.Event,
 			Reason: reasonIfAny(a), Outcome: a.outcome, Breached: a.breached,
-			Privileged: a.privileged || a.user.AdminCount, NoPassword: a.noPassword, Error: a.errCode,
+			Privileged: a.privileged || a.user.AdminCount, NoPassword: a.noPassword, Error: a.errCode, Detail: a.detail,
 		})
 	}
 	result := "ok"

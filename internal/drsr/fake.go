@@ -12,13 +12,13 @@ type fake struct{ m map[ad.GUID][16]byte }
 // report hasPwd=false.
 func NewFake(m map[ad.GUID][16]byte) Replicator { return &fake{m: m} }
 
-func (f *fake) NTHash(_ context.Context, g ad.GUID, out *[16]byte) (bool, error) {
+func (f *fake) NTHash(_ context.Context, g ad.GUID, out *[16]byte) (Result, error) {
 	h, ok := f.m[g]
 	if !ok {
-		return false, nil
+		return Result{}, nil
 	}
 	*out = h
-	return true, nil
+	return Result{HasPwd: true}, nil
 }
 
 func (f *fake) Close() error { return nil }

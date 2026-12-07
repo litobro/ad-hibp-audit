@@ -349,7 +349,7 @@ func TestOpenReplicatorUsesOwnGMSAKey(t *testing.T) {
 		gotServer, gotPrincipal, gotKey = server, principal, key
 		return drsr.NewFake(nil), nil
 	}
-	r, err := e.svc.openReplicator(context.Background(), e.dir, "dc1.corp.contoso.com", e.svc.Cfg.Domain())
+	r, err := e.svc.openReplicator(context.Background(), e.dir, "dc1.corp.contoso.com", e.svc.Cfg.Domain(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestOpenReplicatorUsesOwnGMSAKey(t *testing.T) {
 
 	// An unusable blob fails closed.
 	e.dir.SetManagedPassword("gmsa-hibp-aud$", nil)
-	if _, err := e.svc.openReplicator(context.Background(), e.dir, "dc1", e.svc.Cfg.Domain()); err == nil {
+	if _, err := e.svc.openReplicator(context.Background(), e.dir, "dc1", e.svc.Cfg.Domain(), 1); err == nil {
 		t.Fatal("opened with an unreadable blob")
 	}
 }

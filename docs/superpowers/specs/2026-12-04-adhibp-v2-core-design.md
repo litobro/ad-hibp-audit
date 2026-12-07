@@ -187,10 +187,11 @@ Each database has one owning identity, and no service opens the other's database
 
 1. Validate the config and the store (section 5.2).
 2. **Scope:** transitive members of the `audit.scope` groups, found by an LDAP `member:1.2.840.113556.1.4.1941:` (in-chain) search, users only; plus every open ledger account; plus every direct member of the rotate group. A rotate-group member outside the scope with no ledger row that is not a user (a nested group, a computer) or no longer exists is skipped, never closed or removed. In `report-only` the sync is dry and the scope groups may be empty, so the audit adds the would-be scope: the users the shadow rules for the `audit.scope` groups would put there, computed with the audit's own LDAP reads and nothing the sync writes. A failure there makes the run partial.
-3. Read the audit gMSA's own blob and derive its keys. Bind DRSR to the configured DC.
-4. For each account, replicate it alone (`EXOP_REPL_OBJ`), requesting the minimal attribute set if the library supports it. Decrypt `unicodePwd` into a reused buffer, look it up in the store, and zero the buffer.
+3. Read the audit gMSA's own blob and derive its keys. Bind DRSR to the replication DC (section 6.7): `audit.replication_concurrency` independent connections (default 4, 1 to 16), each opened the same way; the key material is zeroed once they are open. go-msrpc is not relied on for concurrent calls on one association.
+4. For each account, replicate it alone (`EXOP_REPL_OBJ`), up to `audit.replication_concurrency` accounts at once. Each worker decrypts `unicodePwd` into its own reused buffer, looks it up in the store, and zeroes the buffer. Before each account the scan checks the window and the context: once either is done nothing new starts and the run is partial. Results are applied afterwards in account order, so counters, events and decisions do not depend on timing.
+   - **Replication lag.** The reply's `pwdLastSet` must equal the write DC's (the LDAP read the decision uses). If it differs, or is missing while the replication DC is not the write DC, the replica may be stale: the account is not decided this run (report `outcome=deferred`, `detail=replication_lag`) and is checked again next run. So a stale hash can never clear a flag, nor start one.
    - Accounts with no `unicodePwd` are recorded as "no password" and fail closed: such an account is never cleared or closed as clean (it stays as it is and is reported). If more than 1% of the replicated accounts, or more than 10, whichever is smaller, have no password, the run is partial and not clean, and 1300 `detail=secrets_missing` fires at severity 7. That pattern means a missing *Replicating Directory Changes All* right, not real accounts.
-   - Replication errors are counted.
+   - Replication errors are counted, and the first few distinct errors are written to the service log with the account's objectGUID. With the same threshold as `secrets_missing` (more than 1% of the attempted replications or more than 10, whichever is smaller), 1300 `detail=replication_failed` fires once at severity 7 with `counts=failed=N attempted=M`: a DC that refuses replication (a missing *Replicating Directory Changes All* right can show as `ERROR_DS_DRA_ACCESS_DENIED` instead of an object without `unicodePwd`) fails every account. Both alerts fire when both thresholds trip. `scanned` counts every account the scan reached, including those whose replication failed (which are also counted in `errors`).
    - If any account fails, the run is **partial**. A partial run can add new flags, but never clears flags.
 5. Apply the decision table (section 6.4) under the enforcement mode (section 6.5).
 6. Write the report and emit the events, including event 1001 with counts and duration. Stop the service.
@@ -240,8 +241,10 @@ Further rules *[designer]*:
 
 ### 6.7 DC selection
 
-- The default is the PDC emulator, discovered at start. Ordered fallbacks come from config or site DCs.
-- Sync and audit use the same DC within a run.
+- **LDAP** (every read and write, and the reads writes depend on: scope, `pwdLastSet`, group membership, the sync's writes): `dc.prefer`, default the PDC emulator discovered at start, then the ordered `dc.fallbacks`. The operator pins writes there on purpose, so replication lag cannot confuse them. Sync and audit use the same LDAP DC within a run.
+- **Replication** (the audit's DRSR only): `dc.replicate`, default `nearest`. `nearest` asks the DC locator (`DsGetDcName` with `DS_DIRECTORY_SERVICE_REQUIRED | DS_TRY_NEXTCLOSEST_SITE`) for a DC in the host's own site; `pdc` is the PDC emulator; anything else is a DC host name. If it cannot be resolved, or its first DRSR connection fails, the audit replicates from the LDAP DC and logs why. From a test host the PDC took about 300 ms per connect against 2 ms for a DC in the same site: one call per account makes that the difference between about 2 and 35–50 minutes for 7–10k accounts.
+- A non-PDC replica can be slightly stale; section 6.3 step 4 makes sure a stale hash never decides an account (`replication_lag`). A password changed moments ago is caught on the next run.
+- `adhibp status` and `adhibp doctor replication-dc` print the DC replication would use.
 
 ## 7. Admin experience (core)
 
@@ -260,7 +263,7 @@ Further rules *[designer]*:
 | `run sync\|hashes\|audit` | Runs a job now. Audit runs respect the window unless `--outside-window -m <reason>` is given, which emits 1900. `--allow-unreadable-current` lets a hash update proceed when the current store cannot be read (the 90% shrink check then has no baseline). |
 | `hashes update -m <reason>` | The same job as `run hashes`. |
 | `sync reregister-ou <DN> -m <reason>` | Accepts a recreated include or exclude OU (same DN, new objectGUID); until then the sync stops on it as vanished. |
-| `doctor gmsa-self` / `doctor ldaps` | Checks that a gMSA can read its own managed password (section 4.2), and that LDAPS to a DC works with a trusted certificate. |
+| `doctor gmsa-self` / `doctor ldaps` / `doctor replication-dc` | Checks that a gMSA can read its own managed password (section 4.2), that LDAPS to a DC works with a trusted certificate, and which DC the audit would replicate from (section 6.7; exit 1 when `dc.replicate` falls back). |
 | `secrets set smtp` | Prompts for the password and sends it over the admin-only pipe. The sync service stores it with DPAPI under its own identity. |
 | `test email\|syslog` | Sends a sample to each output. |
 | `uninstall --plan` | Lists everything the tool created (from the registry), in removal order. |
@@ -275,7 +278,8 @@ Every CLI action that changes state emits 1900 with the caller's identity and a 
 version: 2
 domains:
   - name: corp.contoso.com
-    dc: { prefer: pdc, fallbacks: [dc02.corp.contoso.com] }
+    dc: { prefer: pdc, fallbacks: [dc02.corp.contoso.com],
+          replicate: nearest }            # DRSR only; LDAP stays on prefer (6.7)
     identities:
       sync:  { gmsa: gmsa-hibp-sync, host: PWAUDIT01$ }
       audit: { gmsa: gmsa-hibp-aud,  host: PWAUDIT01$ }
@@ -295,6 +299,7 @@ domains:
       scope: [PSO-Baseline]
       grace_days: 14
       window: "01:00-05:00"               # required, as is schedule.audit
+      replication_concurrency: 4          # DRSR connections at once, 1..16
     enforcement: { mode: report-only,     # seed for a new audit.db only (6.5)
                    report_only_runs: 7, backlog: { mode: waves, per_day: 100 },
                    max_new_per_run: 200 }
@@ -330,7 +335,7 @@ Event Log uses the **Application** log, source `adhibp`. A dedicated channel nee
 | 1107 | Enforcement write failed (`enforce_failed`) | 7 | user, reason |
 | 1200 | Circuit breaker tripped | 8 | new_flags, limit |
 | 1300 / 1301 / 1302 | Store invalid or stale / download failed / run missed its window | 6 | detail |
-| 1300 (alert) | Audit could not run or ran blind: `setup_<stage>`, `group_not_found`, `traceback_unsafe`, `secrets_missing` | 7 | detail, job |
+| 1300 (alert) | Audit could not run or ran blind: `setup_<stage>`, `group_not_found`, `traceback_unsafe`, `secrets_missing`, `replication_failed` | 7 | detail, job, counts |
 | 1302 (alert) | Last nightly audit older than 24 h plus the window length (`nightly_stale`, `nightly_unknown`); at most once a day per condition | 7 | detail, duration |
 | 1303 | Privileged-group lookup failed, enforcement suppressed | 7 | job, errors |
 | 1304 | Status pipe unavailable | 6 | detail |
@@ -341,11 +346,11 @@ Event Log uses the **Application** log, source `adhibp`. A dedicated channel nee
 | 1900 | Admin action (CLI) | 3 | caller, action, reason |
 | 1910 | Enforcement mode changed | 5 | from, to, caller |
 
-Email: a daily digest (counts, report-only lists, coverage gaps, store age, age of the last nightly audit) and immediate alerts at severity 7 and above. The relay takes the name from the event table and the severity as the higher of the table's and the one the audit recorded in its JSON line (at most 9), so run-time raises such as 1102 `group_only`, 1107 for a privileged account and 1300 `secrets_missing` are emailed. Only the audit identity can write that folder. SMTP auth in core is none, PLAIN or LOGIN, with STARTTLS, implicit TLS or plain on an internal relay.
+Email: a daily digest (counts, report-only lists, coverage gaps, store age, age of the last nightly audit) and immediate alerts at severity 7 and above. The relay takes the name from the event table and the severity as the higher of the table's and the one the audit recorded in its JSON line (at most 9), so run-time raises such as 1102 `group_only`, 1107 for a privileged account and 1300 `secrets_missing` and `replication_failed` are emailed. Only the audit identity can write that folder. SMTP auth in core is none, PLAIN or LOGIN, with STARTTLS, implicit TLS or plain on an internal relay.
 
 ## 9. Security notes
 
-- **NT hashes exist only in process memory.** Use one reused buffer, zeroed after each lookup.
+- **NT hashes exist only in process memory.** Each replication worker uses one reused buffer, zeroed after each lookup.
 - **Crash dumps.** The Go runtime does not hand a panic or fatal error to Windows Error Reporting unless `GOTRACEBACK` is `crash` or `wer`; otherwise it prints a traceback and exits. The audit service refuses to run under either setting (1300 `traceback_unsafe`) and calls `SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX)` at start. Limits: a fault outside the Go runtime's control, a debugger or a dump taken by another administrator-level process (Task Manager, ProcDump, EDR) can still capture memory, and Go's GC can copy data, so hashes may briefly exist in more than the one buffer. The README states this.
 - **Reports and email** carry account names only. Reports are restricted by ACL.
 - **The host is tier 0.** The README says so, and `init` warns if the host runs other services or has extra local admins. A full check comes in project 3.

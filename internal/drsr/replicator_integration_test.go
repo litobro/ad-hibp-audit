@@ -54,9 +54,9 @@ func TestReplicateTestAccount(t *testing.T) {
 	}
 	defer r.Close()
 	var got [16]byte
-	has, err := r.NTHash(context.Background(), guid, &got)
-	if err != nil || !has {
-		t.Fatalf("has=%v err=%v", has, err)
+	res, err := r.NTHash(context.Background(), guid, &got)
+	if err != nil || !res.HasPwd || !res.HavePwdLastSet {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	want := ntOf(env[5])
 	match := got == want

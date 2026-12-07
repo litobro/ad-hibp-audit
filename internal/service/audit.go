@@ -51,7 +51,10 @@ type AuditService struct {
 	Logf  func(format string, args ...any)
 	Now   func() time.Time
 
-	PickDC       func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
+	PickDC func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
+	// ReplDC picks the DC replication uses (dc.replicate); on failure it
+	// returns the write DC and the reason (ad.ReplicationDC).
+	ReplDC       func(ctx context.Context, realm, replicate, writeDC string) (string, error)
 	OpenDir      func(ctx context.Context, server, realm string) (ad.Directory, error)
 	OpenRepl     func(ctx context.Context, server, realm, principal string, aes256 [32]byte) (drsr.Replicator, error)
 	OpenStore    func(root string) (*hashstore.Store, error)
@@ -71,6 +74,7 @@ func NewAuditService(cfg *config.Config, p Paths, bus Emitter, loc *time.Locatio
 	return &AuditService{
 		Cfg: cfg, Paths: p, Bus: bus, Loc: loc, Logf: logf, Now: time.Now,
 		PickDC:       ad.PickDC,
+		ReplDC:       ad.ReplicationDC,
 		OpenDir:      ad.Open,
 		OpenRepl:     drsr.Open,
 		OpenStore:    hashstore.Open,
@@ -172,13 +176,21 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 	}
 	prev, prevErr := a.PrevManifest(a.Paths.Root)
 
-	var repl drsr.Replicator
+	var (
+		repl    drsr.Replicator
+		conc    int
+		lagWary bool
+	)
 	if store != nil {
-		repl, err = a.openReplicator(ctx, dir, dc, dom)
+		pool, replDC, err := a.openReplication(ctx, dir, dc, dom)
 		if err != nil {
 			return a.setupFailed("drsr", "", err)
 		}
-		defer repl.Close()
+		defer pool.Close()
+		repl, conc = pool, pool.Size()
+		// Another DC may lag the write DC: a clear needs the replica's
+		// pwdLastSet to match (test-run fix item 1).
+		lagWary = !ad.SameDC(replDC, dc)
 	}
 
 	sum, runErr := a.Run(ctx, audit.Deps{
@@ -186,7 +198,8 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 		Ledger: ledger, Bus: a.Bus, Dom: dom, Window: w, Now: a.Now,
 		RotateGroupDN: rotateDN, ScopeGroupDNs: scopeDNs, ReportDir: a.Paths.Reports(),
 		MaxStoreAge: a.Cfg.Hashes.MaxAge.Std(), AllowTestStore: false,
-		Reconnect: reconnect,
+		Reconnect:   reconnect,
+		Concurrency: conc, RequireReplPwdLastSet: lagWary, Logf: a.logf,
 	}, kind)
 
 	if sum.PrivilegedLookupFailed {
@@ -238,10 +251,44 @@ func RefreshSnapshot(p Paths, syncGMSA string, ledger *state.AuditDB, now time.T
 	return state.WriteSnapshot(p.Snapshot(), snap, func(tmp string) error { return grantSnapshotRead(tmp, syncGMSA) })
 }
 
-// openReplicator reads the service's own gMSA password, derives its keys and
-// opens one DRSR connection with the AES256 key, zeroing every copy of the
-// secret it holds before returning.
-func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc string, dom *config.Domain) (drsr.Replicator, error) {
+// openReplication opens the DRSR connections for this run: up to
+// audit.replication_concurrency connections to the replication DC
+// (dc.replicate; writeDC when that cannot be resolved). If the first
+// connection to a replication DC other than writeDC fails, it falls back to
+// writeDC. It returns the pool and the DC it replicates from.
+func (a *AuditService) openReplication(ctx context.Context, dir ad.Directory, writeDC string, dom *config.Domain) (*drsr.Pool, string, error) {
+	n := dom.Audit.ReplicationConcurrency
+	if n < 1 {
+		n = config.DefaultReplicationConcurrency
+	}
+	replDC := writeDC
+	if a.ReplDC != nil {
+		d, err := a.ReplDC(ctx, dom.Name, dom.DC.Replicate, writeDC)
+		if err != nil {
+			a.logf("audit: dc.replicate %q: %v", dom.DC.Replicate, err)
+		}
+		if d != "" {
+			replDC = d
+		}
+	}
+	pool, err := a.openReplicator(ctx, dir, replDC, dom, n)
+	if err != nil && !ad.SameDC(replDC, writeDC) {
+		a.logf("audit: replication DC %s: %v; replicating from %s instead", replDC, err, writeDC)
+		replDC = writeDC
+		pool, err = a.openReplicator(ctx, dir, replDC, dom, n)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	a.logf("audit: replicating from %s with %d connection(s); LDAP reads and writes on %s", replDC, pool.Size(), writeDC)
+	return pool, replDC, nil
+}
+
+// openReplicator reads the service's own gMSA password, derives its keys
+// and opens n DRSR connections to dc with the AES256 key, zeroing every
+// copy of the secret it holds before returning. The first connection must
+// open; later ones that fail are logged and the run uses those that opened.
+func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc string, dom *config.Domain, n int) (*drsr.Pool, error) {
 	sam := strings.TrimSuffix(dom.Identities.Audit.GMSA, "$")
 	blob, err := dir.ReadManagedPassword(ctx, sam+"$")
 	if err != nil {
@@ -257,13 +304,21 @@ func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc 
 	if err != nil {
 		return nil, fmt.Errorf("derive keys: %w", err)
 	}
+	defer keys.Zero()
 	principal := sam + "$@" + strings.ToUpper(dom.Name)
-	repl, err := a.OpenRepl(ctx, dc, dom.Name, principal, keys.AES256)
-	keys.Zero()
-	if err != nil {
-		return nil, fmt.Errorf("drsr open %s: %w", dc, err)
+	var rs []drsr.Replicator
+	for i := 0; i < max(n, 1); i++ {
+		r, err := a.OpenRepl(ctx, dc, dom.Name, principal, keys.AES256)
+		if err != nil {
+			if i == 0 {
+				return nil, fmt.Errorf("drsr open %s: %w", dc, err)
+			}
+			a.logf("audit: drsr connection %d of %d to %s: %v; continuing with %d", i+1, n, dc, err, i)
+			break
+		}
+		rs = append(rs, r)
 	}
-	return repl, nil
+	return drsr.NewPool(rs), nil
 }
 
 // setupFailed reports a run that could not start: an alert-severity 1300

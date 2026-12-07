@@ -1,0 +1,362 @@
+package audit
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/drsr"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+)
+
+// reportLines reads the run's per-account report lines.
+func (e *env) reportLines() []map[string]any {
+	e.t.Helper()
+	ents, err := os.ReadDir(e.deps.ReportDir)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var out []map[string]any
+	for _, de := range ents {
+		f, err := os.Open(filepath.Join(e.deps.ReportDir, de.Name()))
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			var m map[string]any
+			if json.Unmarshal(sc.Bytes(), &m) == nil && m["type"] == "account" {
+				out = append(out, m)
+			}
+		}
+		f.Close()
+	}
+	return out
+}
+
+func (e *env) reportLine(sam string) map[string]any {
+	e.t.Helper()
+	for _, m := range e.reportLines() {
+		if m["user"] == sam {
+			return m
+		}
+	}
+	e.t.Fatalf("no report line for %s", sam)
+	return nil
+}
+
+// --- item 1: replication lag must never produce a wrong clear ---
+
+// A flagged user changed to a clean password. The replication DC returns a
+// clean hash but a pwdLastSet that differs from the write DC's: the hash
+// may be stale, so the account is not decided this run (outcome deferred,
+// detail replication_lag) and stays flagged.
+func TestRunReplicationLagDefersClear(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(false, time.Hour, nil) // pwdLastSet an hour ago, after the flag
+	e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.repl.pls[u.GUID] = u.PwdLastSet - 1 // the replication DC lags
+	e.deps.RequireReplPwdLastSet = true
+
+	s := e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+		t.Fatalf("lagging replica cleared the flag: %+v", f)
+	}
+	if callIndex(e.dir.Calls, "remove:") >= 0 {
+		t.Fatalf("removed members: %v", e.dir.Calls)
+	}
+	if s.Cleared != 0 || len(e.bus.byID(events.EvCleared)) != 0 {
+		t.Fatalf("clear emitted: %+v", s)
+	}
+	l := e.reportLine(u.SAM)
+	if l["outcome"] != "deferred" || l["detail"] != "replication_lag" {
+		t.Fatalf("report line %v", l)
+	}
+}
+
+// Without a pwdLastSet from the replication DC, a different replication DC
+// also defers (nothing proves the replica is current).
+func TestRunReplicationLagUnknownDefers(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(false, time.Hour, nil)
+	e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.deps.RequireReplPwdLastSet = true
+
+	e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("cleared without proof the replica is current: %+v", f)
+	}
+	if l := e.reportLine(u.SAM); l["outcome"] != "deferred" || l["detail"] != "replication_lag" {
+		t.Fatalf("report line %v", l)
+	}
+}
+
+// Matching pwdLastSet: the clear goes ahead.
+func TestRunReplicationInSyncClears(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(false, time.Hour, nil)
+	e.flagged(u, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.repl.pls[u.GUID] = u.PwdLastSet
+	e.deps.RequireReplPwdLastSet = true
+
+	s := e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f.Status != state.StatusClosed || e.members()[u.GUID] {
+		t.Fatalf("not cleared: %+v", f)
+	}
+	if s.Cleared != 1 {
+		t.Fatalf("summary %+v", s)
+	}
+}
+
+// A mismatch defers a new flag too (fewer writes on stale data), and is
+// detected even on the same DC (a change between the read and the
+// replication).
+func TestRunReplicationLagDefersNewFlag(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.repl.pls[u.GUID] = u.PwdLastSet + 10_000_000
+
+	e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f != nil {
+		t.Fatalf("flagged on a mismatched replica: %+v", f)
+	}
+	if l := e.reportLine(u.SAM); l["outcome"] != "deferred" || l["detail"] != "replication_lag" {
+		t.Fatalf("report line %v", l)
+	}
+}
+
+// --- item 2: parallel replication ---
+
+// concRepl counts calls in flight.
+type concRepl struct {
+	inner     *testRepl
+	in, max   atomic.Int32
+	delay     time.Duration
+	callsDone atomic.Int32
+}
+
+func (c *concRepl) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (drsr.Result, error) {
+	n := c.in.Add(1)
+	defer c.in.Add(-1)
+	for {
+		m := c.max.Load()
+		if n <= m || c.max.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	time.Sleep(c.delay)
+	c.callsDone.Add(1)
+	return c.inner.NTHash(ctx, g, out)
+}
+
+func (c *concRepl) Close() error { return nil }
+
+func TestRunReplicationConcurrencyBounded(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 24; i++ {
+		e.addUser(i%3 == 0, 90*24*time.Hour, nil)
+	}
+	cr := &concRepl{inner: e.repl, delay: 5 * time.Millisecond}
+	e.deps.Repl = cr
+	e.deps.Concurrency = 3
+	s := e.mustRun(Nightly)
+	if got := cr.max.Load(); got > 3 || got < 2 {
+		t.Fatalf("max in flight %d, want 2..3", got)
+	}
+	if s.Scanned != 24 || cr.callsDone.Load() != 24 || s.Breached != 8 {
+		t.Fatalf("summary %+v, calls %d", s, cr.callsDone.Load())
+	}
+}
+
+// The window closing mid-scan stops new dispatches and makes the run
+// partial, with concurrency as without.
+func TestRunConcurrentWindowCloseIsPartial(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	for i := 0; i < 12; i++ {
+		e.addUser(false, 90*24*time.Hour, nil)
+	}
+	old := e.addUser(false, time.Hour, nil)
+	e.flagged(old, runNow.Add(-48*time.Hour), state.StatusFlagged)
+	e.clock.after = 6
+	e.clock.then = time.Date(2026, 12, 3, 5, 30, 0, 0, time.UTC)
+	cr := &concRepl{inner: e.repl, delay: time.Millisecond}
+	e.deps.Repl = cr
+	e.deps.Concurrency = 4
+
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean || s.Scanned >= 13 {
+		t.Fatalf("summary %+v", s)
+	}
+	if int(cr.callsDone.Load()) != s.Scanned {
+		t.Fatalf("%d replications for %d scanned", cr.callsDone.Load(), s.Scanned)
+	}
+	if f := e.flagOf(old.GUID); f.Status != state.StatusFlagged {
+		t.Fatalf("partial run cleared: %+v", f)
+	}
+}
+
+// Concurrency 1 and 4 decide identically: same events in the same order and
+// the same report.
+func TestRunConcurrencyOneMatchesFour(t *testing.T) {
+	type outcome struct {
+		events []string
+		report []string
+		sum    Summary
+	}
+	run := func(n int) outcome {
+		e := newEnv(t)
+		e.setMode(state.ModeEnforced, 1)
+		e.markBacklogDone()
+		for i := 0; i < 20; i++ {
+			u := e.addUser(i%4 == 0, time.Duration(90+i)*24*time.Hour, nil)
+			if i%5 == 0 {
+				e.flagged(u, runNow.Add(-24*time.Hour*time.Duration(200)), state.StatusFlagged)
+			}
+		}
+		bad := e.addUser(false, time.Hour, nil)
+		e.repl.fail[bad.GUID] = true
+		e.deps.Repl = &concRepl{inner: e.repl, delay: time.Millisecond}
+		e.deps.Concurrency = n
+		s := e.mustRun(Nightly)
+		var o outcome
+		o.sum = s
+		e.bus.mu.Lock()
+		for _, ev := range e.bus.ev {
+			if ev.ID == events.EvJobStart || ev.ID == events.EvJobEnd {
+				continue
+			}
+			o.events = append(o.events, fmt.Sprintf("%d %s %s %s", ev.ID, ev.Account, ev.Fields["reason"], ev.Fields["outcome"]))
+		}
+		e.bus.mu.Unlock()
+		for _, l := range e.reportLines() {
+			o.report = append(o.report, fmt.Sprintf("%v %v %v %v", l["user"], l["action"], l["outcome"], l["error"]))
+		}
+		return o
+	}
+	a, b := run(1), run(4)
+	if strings.Join(a.events, "\n") != strings.Join(b.events, "\n") {
+		t.Fatalf("events differ:\n%s\n---\n%s", strings.Join(a.events, "\n"), strings.Join(b.events, "\n"))
+	}
+	if strings.Join(a.report, "\n") != strings.Join(b.report, "\n") {
+		t.Fatalf("reports differ")
+	}
+	a.sum.Errors, b.sum.Errors = 0, 0
+	if a.sum != b.sum {
+		t.Fatalf("summaries differ: %+v vs %+v", a.sum, b.sum)
+	}
+}
+
+// --- item 7: replication refused is an alert ---
+
+func TestRunAllReplicationFailedAlerts(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var logs []string
+	e.deps.Logf = func(f string, a ...any) { mu.Lock(); logs = append(logs, fmt.Sprintf(f, a...)); mu.Unlock() }
+	for i := 0; i < 2; i++ {
+		u := e.addUser(false, 90*24*time.Hour, nil)
+		e.repl.fail[u.GUID] = true
+	}
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean {
+		t.Fatalf("summary %+v", s)
+	}
+	var got []events.Event
+	for _, ev := range e.bus.byID(events.EvStoreInvalid) {
+		if ev.Fields["detail"] == "replication_failed" {
+			got = append(got, ev)
+		}
+	}
+	if len(got) != 1 || got[0].Severity != 7 || got[0].Fields["counts"] != "failed=2 attempted=2" {
+		t.Fatalf("1300 replication_failed: %+v", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	all := strings.Join(logs, "\n")
+	if !strings.Contains(all, "injected replication error") || !strings.Contains(all, guidHex(guidN(0))) {
+		t.Fatalf("DRSR error not logged with the GUID:\n%s", all)
+	}
+}
+
+func TestRunFewReplicationFailuresNoAlert(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 150; i++ {
+		e.addUser(false, 90*24*time.Hour, nil)
+	}
+	e.repl.fail[guidN(7)] = true
+	s := e.mustRun(Nightly)
+	if !s.Partial || s.Clean {
+		t.Fatalf("summary %+v", s)
+	}
+	for _, ev := range e.bus.byID(events.EvStoreInvalid) {
+		if ev.Fields["detail"] == "replication_failed" {
+			t.Fatalf("alert below the threshold: %+v", ev)
+		}
+	}
+}
+
+// Both thresholds trip: both alerts.
+func TestRunSecretsMissingAndReplicationFailedBothAlert(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 4; i++ {
+		u := e.addUser(false, 90*24*time.Hour, nil)
+		if i < 2 {
+			e.repl.fail[u.GUID] = true
+		} else {
+			delete(e.repl.hashes, u.GUID)
+		}
+	}
+	e.mustRun(Nightly)
+	details := map[string]bool{}
+	for _, ev := range e.bus.byID(events.EvStoreInvalid) {
+		details[ev.Fields["detail"]] = true
+	}
+	if !details["replication_failed"] || !details["secrets_missing"] {
+		t.Fatalf("details %v", details)
+	}
+}
+
+// The DRSR error log is bounded per run.
+func TestRunReplicationErrorLogBounded(t *testing.T) {
+	e := newEnv(t)
+	n := 0
+	e.deps.Logf = func(string, ...any) { n++ }
+	e.repl = &testRepl{hashes: e.repl.hashes, fail: e.repl.fail, pls: e.repl.pls}
+	for i := 0; i < 40; i++ {
+		u := e.addUser(false, 90*24*time.Hour, nil)
+		e.repl.fail[u.GUID] = true
+	}
+	e.deps.Repl = errRepl{}
+	e.mustRun(Nightly)
+	if n > maxReplErrLogs+2 {
+		t.Fatalf("%d log lines for 40 failures", n)
+	}
+}
+
+type errRepl struct{}
+
+var errCount atomic.Int32
+
+func (errRepl) NTHash(context.Context, ad.GUID, *[16]byte) (drsr.Result, error) {
+	return drsr.Result{}, fmt.Errorf("drsr: GetNCChanges: code %d", errCount.Add(1))
+}
+func (errRepl) Close() error { return nil }
+
+var _ = errors.New

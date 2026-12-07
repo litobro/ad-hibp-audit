@@ -352,3 +352,24 @@ func TestBusSinkAcceptance(t *testing.T) {
 		t.Fatal("prompt Emit not accepted")
 	}
 }
+
+// The audit's 1300 replication_failed (test-run fix item 7) is relayed at
+// its raised severity with its counts, so a DC refusing replication is
+// emailed.
+func TestRelayReplicationFailedAlert(t *testing.T) {
+	r := newRelayEnv(t)
+	ev, err := events.New(events.EvStoreInvalid, map[string]string{"detail": "replication_failed", "run_id": "r1", "counts": "failed=2 attempted=2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.Severity, ev.Time = 7, r.now.Add(-time.Minute)
+	r.write(t, append(events.JSON(ev), '\n'))
+	out := &fakeSink{limit: -1}
+	if n, err := r.run(context.Background(), out); err != nil || n != 1 {
+		t.Fatalf("%d sent, %v", n, err)
+	}
+	got := out.byID(events.EvStoreInvalid)
+	if len(got) != 1 || got[0].Severity != 7 || got[0].Fields["detail"] != "replication_failed" || got[0].Fields["counts"] != "failed=2 attempted=2" {
+		t.Fatalf("relayed %+v", got)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
@@ -83,6 +84,17 @@ type Deps struct {
 	// AllowTestStore lets a store with fewer than 20 prefix bits skip the
 	// size floor when no previous store is recorded. Tests only.
 	AllowTestStore bool
+	// Concurrency is how many NTHash calls run at once (at least 1). Repl
+	// must then be safe for that many concurrent calls (drsr.Pool).
+	Concurrency int
+	// RequireReplPwdLastSet is set when replication uses a different DC
+	// from Dir (dc.replicate). An account whose replicated pwdLastSet is
+	// missing is then not decided this run: nothing shows the replica is
+	// current. A pwdLastSet that differs from Dir's defers the account in
+	// every case.
+	RequireReplPwdLastSet bool
+	// Logf is the diagnostic logger (the service log). Nil discards.
+	Logf func(format string, args ...any)
 }
 
 // ErrStoreInvalid is returned when the hash store failed validation; the run
@@ -120,6 +132,20 @@ type account struct {
 	errCode    string
 	dec        Decision
 	outcome    string
+	// lag marks an account whose replica's pwdLastSet does not match the
+	// write DC's (or is unknown when it must be known): not decided this
+	// run (outcome deferred, detail replication_lag).
+	lag    bool
+	detail string
+	// repl is the worker's result for an account sent to replication.
+	repl *replResult
+}
+
+// replResult is what one replication worker found for an account.
+type replResult struct {
+	res      drsr.Result
+	breached bool
+	err      error
 }
 
 type runner struct {
@@ -143,15 +169,21 @@ type runner struct {
 
 	accounts []*account
 
-	partial   bool // some account was not checked
-	ldapErr   bool
-	replErr   bool
-	pwChecked int // accounts replicated without error
-	noPw      int // of those, accounts with no unicodePwd
-	dropped   int // events that failed to build
-	sum       Summary
-	buf       [16]byte // the one NT hash buffer, zeroed after each account
-	reportErr error
+	partial    bool // some account was not checked
+	ldapErr    bool
+	replErr    bool
+	pwChecked  int // accounts replicated without error
+	noPw       int // of those, accounts with no unicodePwd
+	replFailed int // accounts whose replication failed
+	dropped    int // events that failed to build
+	sum        Summary
+	reportErr  error
+}
+
+func (r *runner) logf(format string, args ...any) {
+	if r.d.Logf != nil {
+		r.d.Logf(format, args...)
+	}
 }
 
 func (r *runner) now() time.Time { return r.d.Now() }
@@ -202,6 +234,7 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	}
 	r.scan()
 	r.checkSecrets()
+	r.checkReplication()
 	r.decide()
 	if err := r.reconnect(); err != nil {
 		return r.finish(err)
@@ -490,16 +523,160 @@ func (r *runner) scan() {
 			r.read(a)
 		}
 	}
+	r.replicateAll()
+}
+
+// scanStep is what the scan does with one account.
+type scanStep int
+
+const (
+	stepSkip  scanStep = iota // not covered by this run
+	stepCount                 // counted, no replication needed
+	stepRepl                  // replicate and look the hash up
+)
+
+// classify decides, without side effects, what the scan does with a.
+func (r *runner) classify(a *account) scanStep {
+	switch {
+	case a.notUser:
+		return stepSkip
+	case a.deleted || a.errCode == "read_failed":
+		return stepCount
+	}
+	if r.kind == Recheck {
+		f := r.openFlags[a.user.GUID]
+		if f == nil || !passwordChanged(a.user, f) {
+			return stepSkip
+		}
+	}
+	if !a.user.Enabled {
+		return stepCount // disabled: no hash needed (Decide closes or ignores it)
+	}
+	return stepRepl
+}
+
+// replicateAll walks the accounts in order and replicates up to
+// Deps.Concurrency of them at once. Before each account it checks the
+// context and the window: once either is done no new work starts and the
+// run is partial. Workers only replicate and look the hash up, each into
+// its own buffer, zeroed after every account; their results are applied
+// afterwards in account order, so counters, events and decisions do not
+// depend on timing.
+func (r *runner) replicateAll() {
+	n := max(r.d.Concurrency, 1)
+	slots := make(chan struct{}, n)
+	jobs := make(chan *account, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var buf [16]byte // this worker's one NT hash buffer
+			for a := range jobs {
+				a.repl = r.replicate(a.user.GUID, &buf)
+				<-slots
+			}
+		}()
+	}
 	for _, a := range r.accounts {
+		step := r.classify(a)
+		acquired := false
+		if step == stepRepl {
+			select {
+			case slots <- struct{}{}:
+				acquired = true
+			case <-r.ctx.Done():
+			}
+		}
 		if err := r.ctx.Err(); err != nil || !r.d.Window.Contains(r.now()) {
+			if acquired {
+				<-slots
+			}
 			r.partial = true
 			break
 		}
-		if r.check(a) {
-			a.scanned = true
-			r.sum.Scanned++
+		g := a.user.GUID
+		a.flag = r.openFlags[g]
+		a.inGroup = r.inGroup[g]
+		a.excepted = r.excepted[g]
+		a.privileged = r.privileged[g]
+		if step == stepSkip {
+			continue
+		}
+		a.scanned = true
+		r.sum.Scanned++
+		if step == stepRepl {
+			jobs <- a
 		}
 	}
+	close(jobs)
+	wg.Wait()
+	r.collect()
+}
+
+// replicate fetches one hash into buf, looks it up and zeroes buf.
+func (r *runner) replicate(g ad.GUID, buf *[16]byte) *replResult {
+	res, err := r.d.Repl.NTHash(r.ctx, g, buf)
+	out := &replResult{res: res, err: err}
+	if err == nil && res.HasPwd {
+		out.breached = r.d.Store.Contains(buf)
+	}
+	clear(buf[:])
+	return out
+}
+
+// maxReplErrLogs bounds the distinct replication errors logged per run.
+const maxReplErrLogs = 5
+
+// collect applies the replication results in account order.
+func (r *runner) collect() {
+	logged := map[string]bool{}
+	for _, a := range r.accounts {
+		rr := a.repl
+		if rr == nil {
+			continue
+		}
+		a.repl = nil
+		if rr.err != nil {
+			r.replErr, r.partial = true, true
+			r.sum.Errors++
+			r.replFailed++
+			a.known = false
+			a.errCode = "replication_failed"
+			if msg := rr.err.Error(); !logged[msg] && len(logged) < maxReplErrLogs {
+				logged[msg] = true
+				r.logf("audit: replicate %s: %v", guidHex(a.user.GUID), rr.err)
+			}
+			continue
+		}
+		r.pwChecked++
+		if !rr.res.HasPwd {
+			r.noPw++
+			a.noPassword = true
+		} else {
+			a.breached = rr.breached
+		}
+		if a.breached {
+			r.sum.Breached++
+		}
+		if replicaLags(a.user, rr.res, r.d.RequireReplPwdLastSet) {
+			a.lag, a.detail = true, "replication_lag"
+		}
+	}
+	if r.replFailed > len(logged) {
+		r.logf("audit: %d replication failures in this run (%d distinct errors logged)", r.replFailed, len(logged))
+	}
+}
+
+// replicaLags reports whether the replicated object may be older than what
+// the write DC holds: its pwdLastSet differs from the write DC's, or is
+// missing when it must be known (replication from another DC). The hash of
+// such an account is not trusted for any decision this run.
+func replicaLags(u ad.User, res drsr.Result, require bool) bool {
+	if res.HavePwdLastSet {
+		return res.PwdLastSet != u.PwdLastSet
+	}
+	return require
 }
 
 // buildNightlyScope is the union of the scope groups' in-chain users, every
@@ -614,52 +791,6 @@ func (r *runner) read(a *account) {
 	}
 }
 
-// check replicates one account (read beforehand if needed) and looks its hash up.
-// It returns false for an account this run does not cover (a re-check of a
-// flag whose password has not changed).
-func (r *runner) check(a *account) bool {
-	g := a.user.GUID
-	a.flag = r.openFlags[g]
-	a.inGroup = r.inGroup[g]
-	a.excepted = r.excepted[g]
-	a.privileged = r.privileged[g]
-
-	switch {
-	case a.notUser:
-		return false
-	case a.deleted || a.errCode == "read_failed":
-		return true
-	}
-	if r.kind == Recheck && (a.flag == nil || !passwordChanged(a.user, a.flag)) {
-		return false
-	}
-	if !a.user.Enabled {
-		return true // disabled: no hash needed (Decide closes or ignores it)
-	}
-
-	hasPwd, err := r.d.Repl.NTHash(r.ctx, g, &r.buf)
-	if err != nil {
-		clear(r.buf[:])
-		r.replErr, r.partial = true, true
-		r.sum.Errors++
-		a.known = false
-		a.errCode = "replication_failed"
-		return true
-	}
-	r.pwChecked++
-	if !hasPwd {
-		r.noPw++
-		a.noPassword = true
-	} else {
-		a.breached = r.d.Store.Contains(&r.buf)
-	}
-	clear(r.buf[:])
-	if a.breached {
-		r.sum.Breached++
-	}
-	return true
-}
-
 // secretsMissing reports whether too many replicated accounts came back
 // without a unicodePwd: more than 1% of them or more than 10, whichever is
 // smaller (so also all of them). That points at a missing right
@@ -685,6 +816,24 @@ func (r *runner) checkSecrets() {
 	})
 }
 
+// checkReplication raises an alert-severity 1300 replication_failed when
+// too many replications failed, with the same threshold as secretsMissing
+// (more than 1% of the attempts or more than 10, whichever is smaller): a
+// DC that refuses replication (a lost Replicating Directory Changes All
+// right, ERROR_DS_DRA_ACCESS_DENIED) fails every account, and without the
+// alert nightly enforcement would stop silently. The run is already
+// partial and not clean.
+func (r *runner) checkReplication() {
+	attempted := r.pwChecked + r.replFailed
+	if !secretsMissing(r.replFailed, attempted) {
+		return
+	}
+	r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
+		"detail": "replication_failed", "run_id": r.runID,
+		"counts": fmt.Sprintf("failed=%d attempted=%d", r.replFailed, attempted),
+	})
+}
+
 // alertSeverity raises an event to the email alert threshold (7).
 const alertSeverity = 7
 
@@ -697,7 +846,7 @@ func (r *runner) decide() {
 		switch {
 		case a.deleted:
 			a.dec = Decision{Action: Close, Event: evCleared, Reason: "deleted"}
-		case !a.scanned:
+		case !a.scanned, a.lag:
 			a.dec = Decision{Action: None}
 		default:
 			a.dec = Decide(Input{

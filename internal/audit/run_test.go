@@ -18,6 +18,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drsr"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 	"github.com/litobro/ad-hibp-audit/internal/schedule"
@@ -74,21 +75,29 @@ type testRepl struct {
 	hashes map[ad.GUID][16]byte
 	fail   map[ad.GUID]bool
 	calls  []ad.GUID
+	// pls, when it has an entry, is the pwdLastSet the replicating DC
+	// reports for that account.
+	pls map[ad.GUID]int64
 }
 
-func (r *testRepl) NTHash(_ context.Context, g ad.GUID, out *[16]byte) (bool, error) {
+func (r *testRepl) NTHash(_ context.Context, g ad.GUID, out *[16]byte) (drsr.Result, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, g)
 	if r.fail[g] {
-		return false, errors.New("injected replication error")
+		return drsr.Result{}, errors.New("injected replication error")
+	}
+	var res drsr.Result
+	if v, ok := r.pls[g]; ok {
+		res.PwdLastSet, res.HavePwdLastSet = v, true
 	}
 	h, ok := r.hashes[g]
 	if !ok {
-		return false, nil
+		return res, nil
 	}
 	*out = h
-	return true, nil
+	res.HasPwd = true
+	return res, nil
 }
 
 func (r *testRepl) Close() error { return nil }
@@ -183,7 +192,7 @@ func testDomain() *config.Domain {
 // a rotate group, and a 4-bit store holding breachedHash(0..999).
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, dir: ad.NewFake(), repl: &testRepl{hashes: map[ad.GUID][16]byte{}, fail: map[ad.GUID]bool{}},
+	e := &env{t: t, dir: ad.NewFake(), repl: &testRepl{hashes: map[ad.GUID][16]byte{}, fail: map[ad.GUID]bool{}, pls: map[ad.GUID]int64{}},
 		bus: &recBus{}, clock: &runClock{now: runNow}, root: t.TempDir()}
 	for _, g := range privilegedGroupDNs(testDomainDN) {
 		e.dir.AddGroup(g.dn)
