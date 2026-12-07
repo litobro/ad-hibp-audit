@@ -176,13 +176,36 @@ func identify(ph windows.Handle) (Caller, error) {
 	sid, admin, err := impersonateAndRead(ph)
 	var c Caller
 	if sid != nil {
-		c.Name = sid.String()
-		if acct, dom, _, lerr := sid.LookupAccount(""); lerr == nil {
-			c.Name = dom + `\` + acct
-		}
+		c.Name = lookupName(sid, lookupTimeout)
 	}
 	c.Admin = admin
 	return c, err
+}
+
+// lookupTimeout bounds the SID-to-name lookup on the pipe path: it is an
+// LSA call that may go to a DC, and a slow one must not hold a pipe
+// instance.
+const lookupTimeout = 3 * time.Second
+
+// lookupName resolves sid to DOMAIN\name within d, or returns the SID
+// string. A lookup still running after d finishes in the background.
+func lookupName(sid *windows.SID, d time.Duration) string {
+	res := make(chan string, 1)
+	go func() {
+		if acct, dom, _, err := sid.LookupAccount(""); err == nil {
+			res <- dom + `\` + acct
+			return
+		}
+		res <- ""
+	}()
+	select {
+	case n := <-res:
+		if n != "" {
+			return n
+		}
+	case <-time.After(d):
+	}
+	return sid.String()
 }
 
 // impersonateAndRead returns a copy of the client's user SID and its

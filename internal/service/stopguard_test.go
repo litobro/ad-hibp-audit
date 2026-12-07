@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,9 +96,16 @@ func TestStopGuardDumpsStacksAndAlertsOnHang(t *testing.T) {
 
 // An emitter that is itself stuck (the bus may be what hangs) does not stop
 // the guard from returning.
+// It also does not stop 1310 from being written: the guard writes it to the
+// Event Log directly and synchronously, and to the service log, before the
+// bounded bus attempt (review I-B).
 func TestStopGuardBlockedEmitterDoesNotHang(t *testing.T) {
 	g, _ := testGuard(t)
 	g.emitWait = 50 * time.Millisecond
+	var direct []events.Event
+	g.direct = func(e events.Event) error { direct = append(direct, e); return nil }
+	var lines []string
+	g.logf = func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) }
 	block := make(chan struct{})
 	defer close(block)
 	g.setEmitter(blockingEmitter{block})
@@ -107,6 +115,51 @@ func TestStopGuardBlockedEmitterDoesNotHang(t *testing.T) {
 	}
 	if el := time.Since(start); el > time.Second {
 		t.Fatalf("blocked emitter held the guard for %s", el)
+	}
+	if len(direct) != 1 || direct[0].ID != events.EvStopTimeout || direct[0].Severity < 7 || direct[0].Fields["dump"] == "" {
+		t.Fatalf("direct Event Log write %+v", direct)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "event 1310") {
+		t.Fatalf("1310 not in the service log: %v", lines)
+	}
+}
+
+// No log folder: no dump anywhere else (never TEMP), and 1310 says so.
+func TestStopGuardNoLogFolderNoDump(t *testing.T) {
+	dir := t.TempDir()
+	g := newStopGuard(dir, "sync", t.Logf)
+	g.grace, g.tick = 50*time.Millisecond, 10*time.Millisecond
+	var direct []events.Event
+	g.direct = func(e events.Event) error { direct = append(direct, e); return nil }
+	tmpBefore, _ := os.ReadDir(os.TempDir())
+	if err := g.await(make(chan error), func() {}); !errors.Is(err, ErrStopTimedOut) {
+		t.Fatalf("err %v", err)
+	}
+	if len(direct) != 1 || direct[0].Fields["dump"] != "" || direct[0].Fields["outcome"] != "dump_failed" {
+		t.Fatalf("1310 %+v", direct)
+	}
+	tmpAfter, _ := os.ReadDir(os.TempDir())
+	for _, e := range tmpAfter {
+		if strings.HasPrefix(e.Name(), "stop-hang-") {
+			found := false
+			for _, b := range tmpBefore {
+				found = found || b.Name() == e.Name()
+			}
+			if !found {
+				t.Fatalf("dump written to TEMP: %s", e.Name())
+			}
+		}
+	}
+}
+
+// A nil guard waits for the body (no bound, no panic).
+func TestStopGuardNilAwait(t *testing.T) {
+	var g *stopGuard
+	done := make(chan error, 1)
+	want := errors.New("x")
+	done <- want
+	if err := g.await(done, func() {}); !errors.Is(err, want) {
+		t.Fatalf("err %v", err)
 	}
 }
 

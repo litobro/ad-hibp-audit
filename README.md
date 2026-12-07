@@ -542,8 +542,11 @@ an error for that account, never "not breached").
   LDAP error). Look there first when a job fails.
 - **Bounded stop.** A service asked to stop (or shut down) has 60 seconds to
   finish. If it has not, it writes every goroutine's stack to
-  `logs\<service>\stop-hang-<UTC>.txt`, emits 1310 at severity 8 with that
-  file name, reports Stopped and exits with a non-zero code, so a stuck stop
+  `logs\<service>\stop-hang-<UTC>.txt` (nowhere else: if that folder is
+  missing, 1310 says `outcome=dump_failed`), writes 1310 at severity 8 with
+  that file name straight to the Event Log and to `service.log` (not through
+  the output queue, which may be what hangs), offers it to syslog and email
+  for at most 5 seconds, reports Stopped and exits with a non-zero code, so a stuck stop
   never leaves the service in StopPending. Send the dump with a bug report.
   The audit service's dump lists functions and lines only (no argument
   values, which could hold key material).

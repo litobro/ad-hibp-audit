@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
 )
 
 // Bounded stop (test-run fix item 3). A service asked to stop gets
@@ -30,7 +31,8 @@ const (
 // stopGrace; the stacks were dumped and 1310 emitted.
 var ErrStopTimedOut = errors.New("service: stop timed out; goroutine stacks dumped")
 
-// stopGuard bounds a service's stop. All methods are safe on a nil guard.
+// stopGuard bounds a service's stop. All methods are safe on a nil guard;
+// a nil guard's await waits for the body without a bound.
 type stopGuard struct {
 	svc      string // "sync" or "audit"
 	dir      string // the service's log folder
@@ -39,6 +41,9 @@ type stopGuard struct {
 	emitWait time.Duration
 	now      func() time.Time
 	logf     func(string, ...any)
+	// direct writes an event to the Event Log synchronously, bypassing
+	// the bus (outputs.WriteEventLogNow). A seam for tests.
+	direct func(events.Event) error
 
 	mu sync.Mutex
 	em Emitter
@@ -49,7 +54,7 @@ func newStopGuard(root, svc string, logf func(string, ...any)) *stopGuard {
 		logf = stderrLogf
 	}
 	return &stopGuard{svc: svc, dir: Paths{Root: root}.Logs(svc), grace: stopGrace, tick: stopTick,
-		emitWait: hangEmitWait, now: time.Now, logf: logf}
+		emitWait: hangEmitWait, now: time.Now, logf: logf, direct: outputs.WriteEventLogNow}
 }
 
 // setEmitter names the bus 1310 goes to (the service sets it once its bus
@@ -68,6 +73,9 @@ func (g *stopGuard) setEmitter(e Emitter) {
 // returns the body's result, or ErrStopTimedOut once grace has passed, after
 // dumping the stacks and emitting 1310.
 func (g *stopGuard) await(done <-chan error, progress func()) error {
+	if g == nil {
+		return <-done
+	}
 	deadline := time.NewTimer(g.grace)
 	defer deadline.Stop()
 	t := time.NewTicker(g.tick)
@@ -85,23 +93,37 @@ func (g *stopGuard) await(done <-chan error, progress func()) error {
 	}
 }
 
-// reportHang writes the goroutine dump and emits 1310 with its file name.
+// reportHang writes the goroutine dump, then records 1310 durably before
+// anything can wait on the bus: synchronously in the Event Log through its
+// own handle, and as a line in the service log file. Only then does it
+// offer the event to the bus (syslog, the JSON lines file the sync relays
+// by email), for at most emitWait, because the bus may be what hangs.
 func (g *stopGuard) reportHang() {
 	name := "stop-hang-" + g.now().UTC().Format("20060102T150405Z") + ".txt"
 	path := filepath.Join(g.dir, name)
-	err := g.dump(path)
-	if err != nil {
-		// The log folder may be missing (apply not yet re-run): fall back
-		// to the service account's temporary folder.
-		g.logf("stop-hang dump to %s failed: %v", path, err)
-		path = filepath.Join(os.TempDir(), name)
-		err = g.dump(path)
-	}
-	if err != nil {
-		g.logf("stop timed out after %s; stack dump failed: %v", g.grace, err)
-		name = ""
+	f := map[string]string{"job": g.svc, "detail": "stop_timeout", "duration": g.grace.String()}
+	if err := g.dump(path); err != nil {
+		// No fallback folder (TEMP has an ACL apply does not control):
+		// the event says that no dump was written.
+		g.logf("stop timed out after %s; no stack dump: %v", g.grace, err)
+		f["outcome"] = "dump_failed"
 	} else {
 		g.logf("stop timed out after %s; goroutine stacks written to %s", g.grace, path)
+		f["dump"] = name
+	}
+	ev, err := events.New(events.EvStopTimeout, f)
+	if err != nil {
+		g.logf("event 1310 not built: %v", err)
+		return
+	}
+	if ev.Severity < alertSeverity {
+		ev.Severity = alertSeverity
+	}
+	g.logf("event 1310 %s", events.JSON(ev))
+	if g.direct != nil {
+		if err := g.direct(ev); err != nil {
+			g.logf("event 1310 not written to the Event Log: %v", err)
+		}
 	}
 	g.mu.Lock()
 	em := g.em
@@ -109,19 +131,15 @@ func (g *stopGuard) reportHang() {
 	if em == nil {
 		return
 	}
-	f := map[string]string{"job": g.svc, "detail": "stop_timeout", "duration": g.grace.String()}
-	if name != "" {
-		f["dump"] = name
-	}
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		emitSev(em, g.logf, events.EvStopTimeout, alertSeverity, f)
+		em.Emit(ev)
 	}()
 	select {
 	case <-sent:
 	case <-time.After(g.emitWait):
-		g.logf("event 1310 not delivered within %s", g.emitWait)
+		g.logf("event 1310 not handed to the outputs within %s", g.emitWait)
 	}
 }
 
