@@ -337,14 +337,22 @@ func entriesToUsers(es []*ldap.Entry) ([]User, error) {
 }
 
 func (d *ldapDir) SearchUsers(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, error) {
-	if enabledOnly {
-		filter = fmt.Sprintf("(&%s(!(userAccountControl:%s:=%d)))", filter, uacBitAndOID, uacDisabled)
-	}
-	es, err := d.search(ctx, baseDN, ldap.ScopeWholeSubtree, filter, userAttrs)
+	es, err := d.search(ctx, baseDN, ldap.ScopeWholeSubtree, userSearchFilter(filter, enabledOnly), userAttrs)
 	if err != nil {
 		return nil, err
 	}
 	return entriesToUsers(es)
+}
+
+// userSearchFilter restricts a SearchUsers filter to user objects. Without
+// the person/user terms an empty or narrow filter also matches the base OU
+// and other non-user objects, which have no userAccountControl or pwdLastSet.
+func userSearchFilter(filter string, enabledOnly bool) string {
+	f := "(&(objectCategory=person)(objectClass=user)" + filter
+	if enabledOnly {
+		f += fmt.Sprintf("(!(userAccountControl:%s:=%d))", uacBitAndOID, uacDisabled)
+	}
+	return f + ")"
 }
 
 func (d *ldapDir) InChainUsers(ctx context.Context, groupDN string) ([]User, error) {

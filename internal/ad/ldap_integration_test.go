@@ -13,6 +13,9 @@ import (
 // (KRB5CCNAME on Linux, the logon on Windows) and:
 //
 //	ADHIBP_IT_SERVER=dc1.corp.contoso.com ADHIBP_IT_REALM=corp.contoso.com ADHIBP_IT_BASEDN=DC=corp,DC=contoso,DC=com
+//
+// Optionally ADHIBP_IT_OU=OU=Staff,DC=corp,DC=contoso,DC=com runs an
+// empty-filter user search under that OU, as init's coverage count does.
 func TestIntegrationReadOnly(t *testing.T) {
 	server, realm, base := os.Getenv("ADHIBP_IT_SERVER"), os.Getenv("ADHIBP_IT_REALM"), os.Getenv("ADHIBP_IT_BASEDN")
 	if server == "" || realm == "" || base == "" {
@@ -35,6 +38,15 @@ func TestIntegrationReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("pdc=%s enabled adminCount=1 users=%d", pdc, len(users))
+	if ou := os.Getenv("ADHIBP_IT_OU"); ou != "" {
+		for _, enabled := range []bool{false, true} {
+			us, err := d.SearchUsers(ctx, ou, "", enabled)
+			if err != nil {
+				t.Fatalf("SearchUsers(%s, \"\", %v): %v", ou, enabled, err)
+			}
+			t.Logf("users under %s (enabledOnly=%v): %d", ou, enabled, len(us))
+		}
+	}
 	if len(users) == 0 {
 		return
 	}
