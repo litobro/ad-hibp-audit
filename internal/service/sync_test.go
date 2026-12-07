@@ -586,3 +586,24 @@ func (e *syncEnv) writeSnapNightly(t *testing.T, last time.Time) {
 		t.Fatal(err)
 	}
 }
+
+// TestSyncJobLogsTheCauseOfAnLDAPAbort: event 1601 carries only the reason
+// code, so the underlying error goes to the diagnostic log with the rule
+// index (test-run fix item 4).
+func TestSyncJobLogsTheCauseOfAnLDAPAbort(t *testing.T) {
+	e := newSyncEnv(t)
+	var mu sync.Mutex
+	var lines []string
+	e.svc.Logf = func(f string, a ...any) { mu.Lock(); lines = append(lines, fmt.Sprintf(f, a...)); mu.Unlock() }
+	e.result = syncer.Result{PerGroup: map[string]syncer.GroupResult{
+		"PSO-Baseline": {Aborted: syncer.ReasonLDAPError, Rule: 1, Err: errors.New("LDAP Result Code 51 \"Busy\"")},
+	}}
+	e.err = fmt.Errorf("%w: ldap_error", syncer.ErrAborted)
+	_ = e.svc.syncJob(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	all := strings.Join(lines, "\n")
+	if !strings.Contains(all, "rule 1") || !strings.Contains(all, "ldap_error") || !strings.Contains(all, `Code 51 "Busy"`) {
+		t.Fatalf("log lacks the rule index and cause:\n%s", all)
+	}
+}

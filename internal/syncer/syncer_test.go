@@ -301,6 +301,11 @@ func TestSyncAbortsOnPagingError(t *testing.T) {
 	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError || gr.Removed != 0 || gr.Added != 0 {
 		t.Fatalf("group result %+v", gr)
 	}
+	// The underlying error travels with the result so the service can log
+	// it with the rule index (the 1601 event carries only the reason).
+	if gr := res.PerGroup[groupCN]; gr.Err == nil || gr.Rule != 0 {
+		t.Fatalf("group result lost the cause: %+v", gr)
+	}
 	ab := e.bus.byID(events.EvSyncAborted)
 	if len(ab) != 1 || ab[0].Fields["reason"] != ReasonLDAPError {
 		t.Fatalf("1601 %+v", ab)
@@ -326,7 +331,7 @@ func TestSyncAbortsOnDirectMembersError(t *testing.T) {
 		t.Fatal(err)
 	}
 	noWrites(t, e.f)
-	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError {
+	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError || gr.Err == nil {
 		t.Fatalf("group result %+v", gr)
 	}
 }

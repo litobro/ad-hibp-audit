@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -211,6 +212,25 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	aborted := errors.Is(runErr, syncer.ErrAborted)
 
 	run := state.SyncRun{Started: started, Finished: s.Now(), Version: version.Version, Aborted: aborted}
+	// Event 1601 carries only the reason code; the cause goes to the
+	// diagnostic log with the rule index (sorted for a stable log).
+	groups := make([]string, 0, len(res.PerGroup))
+	for name := range res.PerGroup {
+		groups = append(groups, name)
+	}
+	sort.Strings(groups)
+	for _, name := range groups {
+		if g := res.PerGroup[name]; g.Aborted != "" {
+			if g.Err != nil {
+				s.logf("sync: rule %d (%s) aborted: %s: %v", g.Rule, name, g.Aborted, g.Err)
+			} else {
+				s.logf("sync: rule %d (%s) aborted: %s", g.Rule, name, g.Aborted)
+			}
+		}
+	}
+	if runErr != nil {
+		s.logf("sync: %v", runErr)
+	}
 	for _, g := range res.PerGroup {
 		run.Added += g.Added
 		run.Removed += g.Removed

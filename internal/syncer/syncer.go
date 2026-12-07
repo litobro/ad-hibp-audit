@@ -81,6 +81,11 @@ type Emitter interface {
 type GroupResult struct {
 	Added, Removed int
 	Aborted        string
+	// Rule is the index of the shadow rule in the config.
+	Rule int
+	// Err is the underlying error behind an ldap_error abort, for the
+	// service's diagnostic log (event 1601 carries only the reason).
+	Err error
 }
 
 // Result is the outcome of one sync. PerGroup is keyed by the configured
@@ -164,6 +169,7 @@ func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, 
 		if gr.Aborted != "" && gr.Aborted != ReasonRemovalLimit {
 			r.emit(events.EvSyncAborted, map[string]string{"reason": gr.Aborted, "rule": strconv.Itoa(i)})
 		}
+		gr.Rule = i
 		res.PerGroup[rule.Group] = gr
 		added += gr.Added
 		removed += gr.Removed
@@ -318,7 +324,7 @@ func WouldBeMembersOf(ctx context.Context, d ad.Directory, dom *config.Domain, g
 func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous map[string]string) (GroupResult, map[ad.GUID]bool) {
 	planned, includeEmpty, err := ruleMembers(ctx, r.d, rule, ous)
 	if err != nil {
-		return GroupResult{Aborted: ReasonLDAPError}, nil
+		return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("include search: %w", err)}, nil
 	}
 	desired := make(map[ad.GUID]bool, len(planned))
 	for g := range planned {
@@ -334,7 +340,7 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 	// state.db: nothing apply decided is read from the sync's own database.
 	gf, ok := r.d.(ad.GroupFinder)
 	if !ok {
-		return GroupResult{Aborted: ReasonLDAPError}, desired
+		return GroupResult{Aborted: ReasonLDAPError, Err: errors.New("directory cannot look up groups by name")}, desired
 	}
 	groupDN, err := gf.FindGroup(ctx, rule.Group)
 	switch {
@@ -343,11 +349,11 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 	case errors.Is(err, ad.ErrAmbiguous):
 		return GroupResult{Aborted: ReasonGroupAmbiguous}, desired
 	case err != nil:
-		return GroupResult{Aborted: ReasonLDAPError}, desired
+		return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("find group %s: %w", rule.Group, err)}, desired
 	}
 	members, err := r.d.DirectMembers(ctx, groupDN)
 	if err != nil {
-		return GroupResult{Aborted: ReasonLDAPError}, desired
+		return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("read members of %s: %w", rule.Group, err)}, desired
 	}
 
 	// Only user members are managed. Nested groups, computers and contacts
@@ -355,7 +361,7 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 	// would drop all its users while counting as a single removal.
 	users, err := r.allUsers(ctx)
 	if err != nil {
-		return GroupResult{Aborted: ReasonLDAPError}, desired
+		return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("read all users: %w", err)}, desired
 	}
 	current := map[ad.GUID]bool{}
 	for _, g := range members {
@@ -401,13 +407,13 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 	if len(adds) > 0 {
 		r.wrote = true
 		if err := r.d.AddMembers(ctx, groupDN, adds); err != nil {
-			return GroupResult{Aborted: ReasonWriteFailed}, desired
+			return GroupResult{Aborted: ReasonWriteFailed, Err: fmt.Errorf("add members to %s: %w", rule.Group, err)}, desired
 		}
 	}
 	if len(removes) > 0 {
 		r.wrote = true
 		if err := r.d.RemoveMembers(ctx, groupDN, removes); err != nil {
-			return GroupResult{Added: len(adds), Aborted: ReasonWriteFailed}, desired
+			return GroupResult{Added: len(adds), Aborted: ReasonWriteFailed, Err: fmt.Errorf("remove members from %s: %w", rule.Group, err)}, desired
 		}
 	}
 	return gr, desired
