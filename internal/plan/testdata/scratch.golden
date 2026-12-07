@@ -18,7 +18,7 @@ Changes (34; [DA] needs Domain Admin):
   9. create path C:\ProgramData\adhibp\state\audit\audit.db
        empty audit database, created by apply and recorded in apply.db; enforcement mode seeded from the config: report-only
  10. create path C:\ProgramData\adhibp\state\names.key
-       32 random bytes created with its ACL; O:BAD:PAI(A;;FR;;;<gmsa-hibp-sync$>)(A;;FR;;;<gmsa-hibp-aud$>) (32 random bytes; both gMSAs read, nobody else)
+       32 random bytes created with its ACL; O:BAD:PAI(A;;0x120080;;;BA)(A;;FR;;;<gmsa-hibp-sync$>)(A;;FR;;;<gmsa-hibp-aud$>) (32 random bytes; both gMSAs read, nobody else)
  11. create path C:\ProgramData\adhibp\hashes
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;<gmsa-hibp-aud$>) (sync writes, audit reads)
  12. create path C:\ProgramData\adhibp\reports
@@ -32,9 +32,9 @@ Changes (34; [DA] needs Domain Admin):
  16. create path C:\ProgramData\adhibp\spool
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse)
  17. create path C:\ProgramData\adhibp\spool\sync
-       folder created with its ACL; O:BAD:PAI(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>) (sync only)
+       folder created with its ACL; O:BAD:PAI(A;;0x120080;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>) (sync only)
  18. create path C:\ProgramData\adhibp\spool\audit
-       folder created with its ACL; O:BAD:PAI(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>) (audit only)
+       folder created with its ACL; O:BAD:PAI(A;;0x120080;;;BA)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>) (audit only)
  19. create path C:\ProgramData\adhibp\spool\cli
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (CLI admin events awaiting syslog: SYSTEM and Administrators only)
  20. create group PSO-Baseline [DA]

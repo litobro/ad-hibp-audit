@@ -276,7 +276,8 @@ func TestApplyFromScratchThenPlanIsEmpty(t *testing.T) {
 			t.Fatalf("%s not created by apply", db)
 		}
 	}
-	if k := e.host.Paths[`C:\ProgramData\adhibp\state\names.key`]; k.Generation != 1 || strings.Contains(k.SDDL, ";BA)") {
+	if k := e.host.Paths[`C:\ProgramData\adhibp\state\names.key`]; k.Generation != 1 || !strings.Contains(k.SDDL, "(A;;0x120080;;;BA)") ||
+		strings.Contains(k.SDDL, "FR;;;BA)") || strings.Contains(k.SDDL, "FA;;;BA)") { // Administrators: metadata only, never the contents
 		t.Fatalf("names.key %+v", k)
 	}
 	if !e.host.Rights[syn.SID] || !e.host.Rights[aud.SID] || !e.host.Sources[EventSourceName] {

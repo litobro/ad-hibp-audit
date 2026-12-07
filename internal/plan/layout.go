@@ -25,6 +25,10 @@ import (
 //     service writes with an explicit read entry for it; so the sync gMSA
 //     cannot open audit.db at all, let alone hold it locked.
 //
+// names.key and the spool folders give Administrators metadata only
+// (0x120080: READ_CONTROL, FILE_READ_ATTRIBUTES, SYNCHRONIZE, on the object
+// itself, not inherited), so plan can inspect them without reading contents.
+//
 // Administrators keep full control of the service folders (the CLI writes
 // audit.db; design 5.2). Writers get modify, not full control, so they
 // cannot rewrite their folder's ACL or take ownership.
@@ -35,11 +39,11 @@ const (
 	adminSDDL     = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 	syncDirSDDL   = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{sync})"
 	auditDirSDDL  = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{audit})(A;;0x100020;;;{sync})"
-	namesKeySDDL  = "O:BAD:PAI(A;;FR;;;{sync})(A;;FR;;;{audit})"
+	namesKeySDDL  = "O:BAD:PAI(A;;0x120080;;;BA)(A;;FR;;;{sync})(A;;FR;;;{audit})"
 	hashesSDDL    = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{sync})(A;OICI;0x1200a9;;;{audit})"
 	auditOutSDDL  = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{audit})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)"
-	spoolSyncSDDL = "O:BAD:PAI(A;OICI;0x1301bf;;;{sync})"
-	spoolAudSDDL  = "O:BAD:PAI(A;OICI;0x1301bf;;;{audit})"
+	spoolSyncSDDL = "O:BAD:PAI(A;;0x120080;;;BA)(A;OICI;0x1301bf;;;{sync})"
+	spoolAudSDDL  = "O:BAD:PAI(A;;0x120080;;;BA)(A;OICI;0x1301bf;;;{audit})"
 )
 
 // layout returns the folders and files apply manages, parents first.

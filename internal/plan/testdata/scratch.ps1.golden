@@ -205,7 +205,7 @@ Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXGF1ZGl0') -Init 'd
 # it did not record is kept only if it passes the trust checks. Run adhibp apply before starting the services.
 
 # --- 10. create path C:\ProgramData\adhibp\state\names.key
-Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXG5hbWVzLmtleQ==') -Init 'random32' -Sddl (D 'TzpCQUQ6UEFJKEE7O0ZSOzs7e3N5bmN9KShBOztGUjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHN0YXRlXG5hbWVzLmtleQ==') -Init 'random32' -Sddl (D 'TzpCQUQ6UEFJKEE7OzB4MTIwMDgwOzs7QkEpKEE7O0ZSOzs7e3N5bmN9KShBOztGUjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false
 
 # --- 11. create path C:\ProgramData\adhibp\hashes
 Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGhhc2hlcw==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTtPSUNJOzB4MTMwMWJmOzs7e3N5bmN9KShBO09JQ0k7MHgxMjAwYTk7Ozt7YXVkaXR9KQ==') -Regenerate $false -ForceAdopt $false
@@ -226,10 +226,10 @@ Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXGV2ZW50c1xjbGk=') -Init 'd
 Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29s') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSkoQTs7MHgxMjAwYTk7Ozt7c3luY30pKEE7OzB4MTIwMGE5Ozs7e2F1ZGl0fSk=') -Regenerate $false -ForceAdopt $false
 
 # --- 17. create path C:\ProgramData\adhibp\spool\sync
-Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXHN5bmM=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTsweDEzMDFiZjs7O3tzeW5jfSk=') -Regenerate $false -ForceAdopt $false
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXHN5bmM=') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7OzB4MTIwMDgwOzs7QkEpKEE7T0lDSTsweDEzMDFiZjs7O3tzeW5jfSk=') -Regenerate $false -ForceAdopt $false
 
 # --- 18. create path C:\ProgramData\adhibp\spool\audit
-Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXGF1ZGl0') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTsweDEzMDFiZjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false
+Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXGF1ZGl0') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7OzB4MTIwMDgwOzs7QkEpKEE7T0lDSTsweDEzMDFiZjs7O3thdWRpdH0p') -Regenerate $false -ForceAdopt $false
 
 # --- 19. create path C:\ProgramData\adhibp\spool\cli
 Set-AdhibpPath -Path (D 'QzpcUHJvZ3JhbURhdGFcYWRoaWJwXHNwb29sXGNsaQ==') -Init 'dir' -Sddl (D 'TzpCQUQ6UEFJKEE7T0lDSTtGQTs7O1NZKShBO09JQ0k7RkE7OztCQSk=') -Regenerate $false -ForceAdopt $false
