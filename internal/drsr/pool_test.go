@@ -3,6 +3,9 @@ package drsr
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -108,5 +111,98 @@ func TestPwdLastSetValue(t *testing.T) {
 	}
 	if _, ok := pwdLastSetValue("x"); ok {
 		t.Fatal("non-integer accepted")
+	}
+}
+
+// deadRepl fails every call with a transport error.
+type deadRepl struct{ closed atomic.Bool }
+
+func (d *deadRepl) NTHash(context.Context, ad.GUID, *[16]byte) (Result, error) {
+	return Result{}, fmt.Errorf("drsr: GetNCChanges: %w", net.ErrClosed)
+}
+func (d *deadRepl) Close() error { d.closed.Store(true); return nil }
+
+// A member whose connection breaks is closed and replaced, and the call is
+// retried once on the new connection; a dead connection is not fed more work.
+func TestPoolReopensBrokenConnection(t *testing.T) {
+	var total atomic.Int32
+	dead := &deadRepl{}
+	reopened := 0
+	p := NewPoolWithReopen([]Replicator{dead}, func(context.Context) (Replicator, error) {
+		reopened++
+		return &countRepl{total: &total}, nil
+	})
+	var out [16]byte
+	res, err := p.NTHash(context.Background(), ad.GUID{5}, &out)
+	if err != nil || !res.HasPwd || out[0] != 5 {
+		t.Fatalf("retry on the new connection: %+v %v", res, err)
+	}
+	if !dead.closed.Load() || reopened != 1 {
+		t.Fatalf("closed=%v reopened=%d", dead.closed.Load(), reopened)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := p.NTHash(context.Background(), ad.GUID{byte(i)}, &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reopened != 1 {
+		t.Fatalf("reopened %d times", reopened)
+	}
+}
+
+// Reopening is bounded: a member that cannot be reopened is dropped, the
+// others keep serving, and with none left calls fail at once (no hang).
+func TestPoolDropsMembersThatCannotReopen(t *testing.T) {
+	var total atomic.Int32
+	good := &countRepl{total: &total}
+	attempts := 0
+	p := NewPoolWithReopen([]Replicator{&deadRepl{}, good}, func(context.Context) (Replicator, error) {
+		attempts++
+		return nil, errors.New("rpc refused")
+	})
+	var out [16]byte
+	for i := 0; i < 10; i++ {
+		_, _ = p.NTHash(context.Background(), ad.GUID{1}, &out)
+	}
+	if attempts > maxReopensPerMember {
+		t.Fatalf("%d reopen attempts", attempts)
+	}
+	if p.Live() != 1 {
+		t.Fatalf("%d live members, want 1", p.Live())
+	}
+	if _, err := p.NTHash(context.Background(), ad.GUID{2}, &out); err != nil {
+		t.Fatalf("healthy member not serving: %v", err)
+	}
+
+	only := NewPoolWithReopen([]Replicator{&deadRepl{}}, func(context.Context) (Replicator, error) {
+		return nil, errors.New("rpc refused")
+	})
+	done := make(chan error, 1)
+	go func() {
+		var o [16]byte
+		_, _ = only.NTHash(context.Background(), ad.GUID{1}, &o)
+		_, err := only.NTHash(context.Background(), ad.GUID{1}, &o)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNoConnection) {
+			t.Fatalf("err %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("empty pool hung")
+	}
+}
+
+func TestIsTransportError(t *testing.T) {
+	for _, err := range []error{net.ErrClosed, io.EOF, io.ErrUnexpectedEOF, &net.OpError{Op: "read", Err: errors.New("reset")}} {
+		if !IsTransportError(fmt.Errorf("drsr: GetNCChanges: %w", err)) {
+			t.Errorf("%v not a transport error", err)
+		}
+	}
+	for _, err := range []error{errors.New("ERROR_DS_DRA_ACCESS_DENIED"), context.Canceled} {
+		if IsTransportError(err) {
+			t.Errorf("%v taken for a transport error", err)
+		}
 	}
 }

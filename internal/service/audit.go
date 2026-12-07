@@ -288,7 +288,27 @@ func (a *AuditService) openReplication(ctx context.Context, dir ad.Directory, wr
 // and opens n DRSR connections to dc with the AES256 key, zeroing every
 // copy of the secret it holds before returning. The first connection must
 // open; later ones that fail are logged and the run uses those that opened.
+// A connection that breaks during the scan is replaced through the same
+// path (the password is read and the keys derived again, then zeroed);
+// see drsr.Pool.
 func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc string, dom *config.Domain, n int) (*drsr.Pool, error) {
+	rs, err := a.dialReplicators(ctx, dir, dc, dom, max(n, 1))
+	if err != nil {
+		return nil, err
+	}
+	return drsr.NewPoolWithReopen(rs, func(ctx context.Context) (drsr.Replicator, error) {
+		rs, err := a.dialReplicators(ctx, dir, dc, dom, 1)
+		if err != nil {
+			a.logf("audit: reopening a broken replication connection to %s: %v", dc, err)
+			return nil, err
+		}
+		a.logf("audit: replaced a broken replication connection to %s", dc)
+		return rs[0], nil
+	}), nil
+}
+
+// dialReplicators derives the keys once and opens up to n connections.
+func (a *AuditService) dialReplicators(ctx context.Context, dir ad.Directory, dc string, dom *config.Domain, n int) ([]drsr.Replicator, error) {
 	sam := strings.TrimSuffix(dom.Identities.Audit.GMSA, "$")
 	blob, err := dir.ReadManagedPassword(ctx, sam+"$")
 	if err != nil {
@@ -307,7 +327,7 @@ func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc 
 	defer keys.Zero()
 	principal := sam + "$@" + strings.ToUpper(dom.Name)
 	var rs []drsr.Replicator
-	for i := 0; i < max(n, 1); i++ {
+	for i := 0; i < n; i++ {
 		r, err := a.OpenRepl(ctx, dc, dom.Name, principal, keys.AES256)
 		if err != nil {
 			if i == 0 {
@@ -318,7 +338,7 @@ func (a *AuditService) openReplicator(ctx context.Context, dir ad.Directory, dc 
 		}
 		rs = append(rs, r)
 	}
-	return drsr.NewPool(rs), nil
+	return rs, nil
 }
 
 // setupFailed reports a run that could not start: an alert-severity 1300

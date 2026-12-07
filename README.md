@@ -533,7 +533,9 @@ an error for that account, never "not breached").
   audit's replication alone uses `dc.replicate` (default `nearest`), because
   one DRSR call per account to a distant PDC is slow (about 300 ms per call
   instead of 2 ms on a site-local DC). It replicates up to
-  `audit.replication_concurrency` accounts at once.
+  `audit.replication_concurrency` accounts at once. A replication connection
+  that breaks mid-run is replaced (at most twice per connection) rather than
+  failing every account it would have served.
 - **Diagnostic logs.** Under the service manager stderr is discarded, so each
   service also writes its log lines to `logs\<service>\service.log` (for
   example why a sync aborted with `ldap_error`, with the rule index and the

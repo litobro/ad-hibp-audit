@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/drsr"
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 )
@@ -163,5 +165,37 @@ func TestAuditPartialPoolStillRuns(t *testing.T) {
 	}
 	if d := e.deps[0]; d.Concurrency != 2 {
 		t.Fatalf("concurrency %d, want the 2 that opened", d.Concurrency)
+	}
+}
+
+type brokenRepl struct{}
+
+func (brokenRepl) NTHash(context.Context, ad.GUID, *[16]byte) (drsr.Result, error) {
+	return drsr.Result{}, fmt.Errorf("drsr: GetNCChanges: %w", net.ErrClosed)
+}
+func (brokenRepl) Close() error { return nil }
+
+// A connection that breaks mid-scan is replaced through the same open path
+// (keys derived again), and the call is retried on the new connection.
+func TestAuditReplacesBrokenReplicationConnection(t *testing.T) {
+	e := newAuditEnv(t)
+	e.withStore(t)
+	opens := 0
+	e.svc.OpenRepl = func(context.Context, string, string, string, [32]byte) (drsr.Replicator, error) {
+		opens++
+		if opens == 1 {
+			return brokenRepl{}, nil
+		}
+		return drsr.NewFake(map[ad.GUID][16]byte{{7}: {1}}), nil
+	}
+	p, err := e.svc.openReplicator(context.Background(), e.dir, "dc1.corp.contoso.com", e.svc.Cfg.Domain(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var out [16]byte
+	res, err := p.NTHash(context.Background(), ad.GUID{7}, &out)
+	if err != nil || !res.HasPwd || opens != 2 {
+		t.Fatalf("res %+v err %v opens %d", res, err, opens)
 	}
 }
