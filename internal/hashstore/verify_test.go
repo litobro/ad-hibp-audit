@@ -1,6 +1,7 @@
 package hashstore
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -141,5 +142,41 @@ func TestLookupDetectsCorruptBucket(t *testing.T) {
 	}
 	if bad == 0 {
 		t.Fatal("unsorted bucket never reported")
+	}
+}
+
+// A lookup error carries nothing derived from the probe: no bucket number,
+// no entry position, no hex from the hash (security review).
+func TestLookupErrorHasNoProbeDetail(t *testing.T) {
+	root := t.TempDir()
+	f := newFixture(15, 30)
+	writeVersion(t, root, "20261203T001500Z", f)
+	p := filepath.Join(root, "hashes", "20261203T001500Z", ntlmFile)
+	b, _ := os.ReadFile(p)
+	for i := range b {
+		b[i] = 0xEE // every entry has the wrong prefix for most buckets
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	probe := f.byBucket[3][0]
+	_, err = st.Lookup(&probe)
+	if err == nil {
+		t.Fatal("corrupt bucket not reported")
+	}
+	msg := strings.ToLower(err.Error())
+	hx := hex.EncodeToString(probe[:])
+	for n := 1; n <= 4; n++ { // any leading nibble run of the probe, e.g. the bucket "3"
+		if strings.Contains(msg, hx[:n]) && strings.ContainsAny(msg, "0123456789") {
+			t.Fatalf("error %q contains probe-derived hex %q", msg, hx[:n])
+		}
+	}
+	if err != ErrCorrupt {
+		t.Fatalf("err %v, want the bare ErrCorrupt", err)
 	}
 }

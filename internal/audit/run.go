@@ -181,9 +181,11 @@ type runner struct {
 	noPw       int // of those, accounts with no unicodePwd
 	replFailed int // accounts whose replication failed
 	lagged     int // accounts deferred for replication_lag
-	dropped    int // events that failed to build
-	sum        Summary
-	reportErr  error
+	// lookupLogged counts store_lookup_failed log lines (capped).
+	lookupLogged int
+	dropped      int // events that failed to build
+	sum          Summary
+	reportErr    error
 }
 
 func (r *runner) logf(format string, args ...any) {
@@ -679,7 +681,12 @@ func (r *runner) collect() {
 			r.sum.Errors++
 			a.known = false
 			a.errCode = "store_lookup_failed"
-			r.logf("audit: store lookup for %s: %v", guidHex(a.user.GUID), rr.lookupErr)
+			// A static code only: the lookup's details would derive from
+			// the account's hash.
+			if r.lookupLogged < maxReplErrLogs {
+				r.lookupLogged++
+				r.logf("audit: %s: store_lookup_failed", guidHex(a.user.GUID))
+			}
 			continue
 		}
 		if !rr.res.HasPwd {

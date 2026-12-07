@@ -65,8 +65,14 @@ func Open(root string) (*Store, error) {
 func (s *Store) Manifest() Manifest { return s.m }
 
 // ErrCorrupt is returned by Lookup when the bucket it searched is out of
-// bounds, out of order or holds an entry of another prefix.
-var ErrCorrupt = errors.New("hashstore: store bucket is corrupt")
+// bounds, out of order or holds an entry of another prefix. ErrRead is a
+// failed read of the bucket. Neither carries any detail: the bucket and the
+// entry positions derive from the probed hash, so they must never reach a
+// log line next to an account.
+var (
+	ErrCorrupt = errors.New("hashstore: store bucket is corrupt")
+	ErrRead    = errors.New("hashstore: store read failed")
+)
 
 // Contains reports whether h is in the store. A corrupt bucket reads as
 // not found; the audit uses Lookup, which reports it.
@@ -86,7 +92,7 @@ func (s *Store) Lookup(h *[16]byte) (bool, error) {
 	p := binary.BigEndian.Uint32(h[:4]) >> (32 - s.bits)
 	lo, hi := uint64(s.index[p]), bucketEnd(s.index, p, s.m.Count)
 	if lo > hi || hi > s.m.Count {
-		return false, fmt.Errorf("%w: bucket %X spans entries %d to %d of %d", ErrCorrupt, p, lo, hi, s.m.Count)
+		return false, ErrCorrupt
 	}
 	var e, below, above [16]byte
 	haveBelow, haveAbove := false, false
@@ -94,12 +100,12 @@ func (s *Store) Lookup(h *[16]byte) (bool, error) {
 	for lo < hi {
 		mid := lo + (hi-lo)/2
 		if _, err := s.data.ReadAt(e[:], int64(mid)*16); err != nil {
-			return false, fmt.Errorf("hashstore: read entry %d: %w", mid, err)
+			return false, ErrRead
 		}
 		if binary.BigEndian.Uint32(e[:4])>>(32-s.bits) != p ||
 			(haveBelow && bytes.Compare(e[:], below[:]) <= 0) ||
 			(haveAbove && bytes.Compare(e[:], above[:]) >= 0) {
-			return false, fmt.Errorf("%w: bucket %X", ErrCorrupt, p)
+			return false, ErrCorrupt
 		}
 		switch c := bytes.Compare(e[:], h[:]); {
 		case c == 0:
