@@ -166,35 +166,51 @@ func serveInstance(ctx context.Context, ph windows.Handle, h *Handler, logf func
 	}
 }
 
-// identify impersonates the client to read its account name and whether its
-// token is an elevated member of Administrators. A deny-only Administrators
-// SID (an unelevated admin) does not count.
+// identify impersonates the client to read its SID and whether its token
+// is an elevated member of Administrators (a deny-only Administrators SID,
+// an unelevated admin, does not count). The SID is turned into DOMAIN\name
+// after reverting to the service's own identity: the client's token is at
+// identification level, under which the account lookup fails, which is why
+// the caller used to be recorded as a bare SID. The SID stays the fallback.
 func identify(ph windows.Handle) (Caller, error) {
+	sid, admin, err := impersonateAndRead(ph)
+	var c Caller
+	if sid != nil {
+		c.Name = sid.String()
+		if acct, dom, _, lerr := sid.LookupAccount(""); lerr == nil {
+			c.Name = dom + `\` + acct
+		}
+	}
+	c.Admin = admin
+	return c, err
+}
+
+// impersonateAndRead returns a copy of the client's user SID and its
+// Administrators membership, read while impersonating it.
+func impersonateAndRead(ph windows.Handle) (*windows.SID, bool, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if r, _, err := procImpersonateNamedPipeClient.Call(uintptr(ph)); r == 0 {
-		return Caller{}, fmt.Errorf("ImpersonateNamedPipeClient: %w", err)
+		return nil, false, fmt.Errorf("ImpersonateNamedPipeClient: %w", err)
 	}
 	defer windows.RevertToSelf()
 	var tok windows.Token
 	if err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &tok); err != nil {
-		return Caller{}, fmt.Errorf("OpenThreadToken: %w", err)
+		return nil, false, fmt.Errorf("OpenThreadToken: %w", err)
 	}
 	defer tok.Close()
-	var c Caller
+	var sid *windows.SID
 	if tu, err := tok.GetTokenUser(); err == nil {
-		if acct, dom, _, err := tu.User.Sid.LookupAccount(""); err == nil {
-			c.Name = dom + `\` + acct
-		} else {
-			c.Name = tu.User.Sid.String()
+		if cp, err := tu.User.Sid.Copy(); err == nil {
+			sid = cp
 		}
 	}
 	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil {
-		return c, err
+		return sid, false, err
 	}
-	c.Admin, err = tok.IsMember(admins)
-	return c, err
+	admin, err := tok.IsMember(admins)
+	return sid, admin, err
 }
 
 // pipeConn is one client connection with overlapped I/O. Every read and

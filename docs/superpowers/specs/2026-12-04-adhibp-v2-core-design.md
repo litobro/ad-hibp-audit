@@ -237,7 +237,7 @@ Further rules *[designer]*:
 
 - All schedules are in one IANA zone (`schedule.timezone`, required).
 - A time that doesn't exist because of a DST change runs at the next valid minute. A time that repeats runs once. This applies to the window start as well as the audit time: a night whose window start or audit time falls in the skipped hour still gets its nightly run.
-- `audit.window` (for example `01:00–05:00`) bounds every replication, including catch-up and early re-checks, so EDR exclusions can be scoped to it. A missed nightly run catches up only if the service starts inside the window. Otherwise it waits for the next night and emits 1302.
+- `audit.window` (for example `01:00–05:00`) bounds every replication, including catch-up and early re-checks, so EDR exclusions can be scoped to it. A missed nightly run catches up only if the service starts inside the window. Otherwise it waits for the next night and emits 1302. A start outside the window when no nightly has ever been recorded is not a missed run and emits nothing; the nightly watch (1302 `nightly_unknown`) covers a nightly that never happens.
 
 ### 6.7 DC selection
 

@@ -518,7 +518,9 @@ an error for that account, never "not breached").
   in the skipped hour, that night's audit still runs once the clock is past the
   gap); a repeated time runs once. A missed nightly run
   catches up only if the service starts inside `audit.window`; otherwise it
-  waits for the next night and emits 1302.
+  waits for the next night and emits 1302. A service start outside the window
+  with no nightly ever recorded emits nothing (nothing was missed); the
+  hourly nightly watch raises 1302 `nightly_unknown` if none follows.
 - LDAP reads and writes (sync and audit) use the same DC within a run: the
   PDC emulator by default, with ordered fallbacks from `dc.fallbacks`. The
   audit's replication alone uses `dc.replicate` (default `nearest`), because

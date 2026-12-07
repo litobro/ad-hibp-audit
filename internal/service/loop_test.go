@@ -178,10 +178,25 @@ func TestLoopCatchUpOnlyInWindow(t *testing.T) {
 	w := schedule.Window{Start: "01:00", End: "05:00", Loc: time.UTC}
 	never := func() (time.Time, error) { return time.Time{}, nil }
 
-	t.Run("outside window: 1302, no run", func(t *testing.T) {
+	t.Run("outside window, never run: no 1302, no run", func(t *testing.T) {
+		// Nothing was missed: no run is recorded at all (a fresh install,
+		// or report-only testing with forced runs). The nightly watch
+		// raises nightly_unknown if that lasts (test-run fix item 5).
 		clk := newFakeClock(at(6, 0))
 		job, bus := newCounter(), &recEmitter{}
 		stop := startLoop(t, clk, []Job{{Name: "start-audit", Spec: schedule.Daily("01:30", time.UTC), Window: &w, Run: job.run, LastRun: never}}, WithEmitter(bus))
+		clk.waitBlocked(t)
+		stop()
+		if job.count() != 0 || len(bus.byID(events.EvRunMissedWindow)) != 0 {
+			t.Fatalf("runs %d, 1302 events %d; want none", job.count(), len(bus.byID(events.EvRunMissedWindow)))
+		}
+	})
+
+	t.Run("outside window, missed: 1302, no run", func(t *testing.T) {
+		clk := newFakeClock(at(6, 0))
+		job, bus := newCounter(), &recEmitter{}
+		yesterday := func() (time.Time, error) { return at(1, 31).Add(-24 * time.Hour), nil }
+		stop := startLoop(t, clk, []Job{{Name: "start-audit", Spec: schedule.Daily("01:30", time.UTC), Window: &w, Run: job.run, LastRun: yesterday}}, WithEmitter(bus))
 		clk.waitBlocked(t)
 		stop()
 		if job.count() != 0 {

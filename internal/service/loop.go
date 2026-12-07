@@ -143,6 +143,13 @@ func (l *loop) run() {
 			continue
 		}
 		if last.Before(prev) {
+			if last.IsZero() && j.Window != nil && !j.Window.Contains(now) {
+				// No run was ever recorded, so none was missed: starting
+				// outside the window is not an alert (the nightly watch
+				// reports a nightly that never happens).
+				l.o.logf("job %s: no run recorded yet; next at %s", j.Name, l.next[i].UTC().Format(time.RFC3339))
+				continue
+			}
 			l.o.logf("job %s: missed run at %s", j.Name, prev.UTC().Format(time.RFC3339))
 			l.due(i, now)
 		}
