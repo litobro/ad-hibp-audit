@@ -194,6 +194,9 @@ func TestToConfigReportOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load: %v\n%s", err, b)
 	}
+	if !strings.Contains(string(b), "replicate: nearest") || !strings.Contains(string(b), "replication_concurrency: 4") {
+		t.Errorf("import-v1 did not write dc.replicate / audit.replication_concurrency:\n%s", b)
+	}
 	if c.Hashes.MaxAge != config.DefaultHashesMaxAge || got.Hashes.MaxAge != config.DefaultHashesMaxAge {
 		t.Errorf("hashes.max_age = %v (loaded %v), want %v", c.Hashes.MaxAge, got.Hashes.MaxAge, config.DefaultHashesMaxAge)
 	}

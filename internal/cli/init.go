@@ -149,7 +149,7 @@ func buildConfig(o *initOptions) (*config.Config, error) {
 	}
 	dom := config.Domain{
 		Name: o.Domain,
-		DC:   config.DC{Prefer: "pdc"},
+		DC:   config.DC{Prefer: "pdc", Replicate: config.DefaultReplicate},
 		Identities: config.Identities{
 			Sync:  config.Identity{GMSA: o.SyncGMSA, Host: host},
 			Audit: config.Identity{GMSA: o.AuditGMSA, Host: host},
@@ -161,7 +161,8 @@ func buildConfig(o *initOptions) (*config.Config, error) {
 		},
 		Shadow: []config.Shadow{{Group: o.BaselineGroup, Include: shadowIn, Exclude: shadowEx,
 			EnabledOnly: &yes, MaxRemovedPerRun: config.DefaultMaxRemovedPerRun}},
-		Audit: config.Audit{Scope: []string{o.BaselineGroup}, GraceDays: o.GraceDays, Window: o.Window},
+		Audit: config.Audit{Scope: []string{o.BaselineGroup}, GraceDays: o.GraceDays, Window: o.Window,
+			ReplicationConcurrency: config.DefaultReplicationConcurrency},
 		Enforcement: config.Enforcement{Mode: "report-only", ReportOnlyRuns: config.DefaultReportOnlyRuns,
 			Backlog: config.Backlog{Mode: "waves", PerDay: 100}, MaxNewPerRun: config.DefaultMaxNewPerRun},
 	}

@@ -34,7 +34,9 @@ type env struct {
 	// --root and --config.
 	flags *flag.FlagSet
 
-	pickDC     func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
+	pickDC func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
+	// replDC resolves dc.replicate (ad.ReplicationDC).
+	replDC     func(ctx context.Context, realm, replicate, writeDC string) (string, error)
 	openAdmin  func(ctx context.Context, server, realm string) (ad.Admin, error)
 	newHost    func(root string) (plan.Host, error)
 	checkLDAPS func(ctx context.Context, server string) error
@@ -63,6 +65,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 		now:        time.Now,
 		caller:     currentCaller,
 		pickDC:     ad.PickDC,
+		replDC:     ad.ReplicationDC,
 		openAdmin:  ad.OpenAdmin,
 		newHost:    plan.NewHost,
 		checkLDAPS: checkLDAPS,
@@ -244,4 +247,20 @@ func findUser(ctx context.Context, adm ad.Admin, sam string) (ad.User, error) {
 		}
 	}
 	return ad.User{}, fmt.Errorf("user %s: %w", sam, ad.ErrNotFound)
+}
+
+// replicationDC says which DC the audit would replicate from now: the write
+// DC (dc.prefer, dc.fallbacks) and the replication DC (dc.replicate). fellBack
+// is the reason the configured choice could not be used, or nil.
+func (e *env) replicationDC(ctx context.Context, cfg *config.Config) (repl, write string, fellBack, err error) {
+	dom := cfg.Domain()
+	write, err = e.pickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("pick DC: %w", err)
+	}
+	repl, fellBack = e.replDC(ctx, dom.Name, dom.DC.Replicate, write)
+	if repl == "" {
+		repl = write
+	}
+	return repl, write, fellBack, nil
 }

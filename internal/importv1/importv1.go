@@ -418,8 +418,9 @@ func Convert(ctx context.Context, v *V1, d ad.Directory, host string, o Options)
 				Lockout: config.Lockout{Threshold: 10, Duration: config.Duration(15 * 60e9), Window: config.Duration(15 * 60e9)}},
 			Rotate: config.Rotate{Group: au.Group, Precedence: 10, Inherit: "baseline", MaxAge: "grace_days"},
 		},
-		Shadow:      shadows,
-		Audit:       config.Audit{Scope: []string{scope}, GraceDays: 14, Window: config.DefaultAuditWindow},
+		Shadow: shadows,
+		Audit: config.Audit{Scope: []string{scope}, GraceDays: 14, Window: config.DefaultAuditWindow,
+			ReplicationConcurrency: config.DefaultReplicationConcurrency},
 		Enforcement: config.Enforcement{Mode: "report-only", ReportOnlyRuns: config.DefaultReportOnlyRuns, Backlog: config.Backlog{Mode: "all"}, MaxNewPerRun: config.DefaultMaxNewPerRun},
 	}
 	for i := range dom.Shadow {
@@ -429,6 +430,7 @@ func Convert(ctx context.Context, v *V1, d ad.Directory, host string, o Options)
 		dom.DC.Fallbacks = []string{au.Server}
 	}
 	dom.DC.Prefer = "pdc"
+	dom.DC.Replicate = config.DefaultReplicate
 	if len(shadows) > 1 {
 		warn("%d shadow groups found; policies.baseline.group is %s (v2 has one baseline group)", len(shadows), shadows[0].Group)
 	}

@@ -62,6 +62,7 @@ func newHarness(t *testing.T) *harness {
 		caller: func() string { return `CORP\tester` },
 		emit:   func(ev events.Event) { h.events = append(h.events, ev) },
 		pickDC: func(context.Context, string, string, []string) (string, error) { return "dc1.corp.contoso.com", nil },
+		replDC: func(context.Context, string, string, string) (string, error) { return "dc7.corp.contoso.com", nil },
 		openAdmin: func(context.Context, string, string) (ad.Admin, error) {
 			return h.adm, nil
 		},
@@ -504,6 +505,11 @@ func TestInitUnattendedWritesReportOnly(t *testing.T) {
 	}
 	if b := d.Policies.Baseline; b.MinLength != 15 || b.Complexity || b.MaxAge != 0 {
 		t.Fatalf("NIST preset = %+v", b)
+	}
+	// init writes the replication keys explicitly (test-run fix items 1, 2).
+	raw, _ := os.ReadFile(h.paths().Config())
+	if !strings.Contains(string(raw), "replicate: nearest") || !strings.Contains(string(raw), "replication_concurrency: 4") {
+		t.Fatalf("init did not write dc.replicate / audit.replication_concurrency:\n%s", raw)
 	}
 	if ev := h.event(events.EvAdminAction); ev == nil || ev.Fields["action"] != "init" {
 		t.Fatalf("1900 = %+v", ev)
@@ -1169,5 +1175,36 @@ func TestSquatterIsRefusedNotRetried(t *testing.T) {
 		if !strings.Contains(h.err.String(), "possible squatter") {
 			t.Fatalf("%s: stderr %q", name, h.err.String())
 		}
+	}
+}
+
+// status and doctor replication-dc say which DC the audit would replicate
+// from (test-run fix item 1).
+func TestStatusAndDoctorShowReplicationDC(t *testing.T) {
+	h := newHarness(t)
+	h.addUser("alice", 1)
+	if code := runInit(initArgs(h), h.e); code != 0 {
+		t.Fatalf("init exit %d: %s", code, h.err.String())
+	}
+	one := 1
+	h.pipe = &service.Handler{Status: func(context.Context) service.Status {
+		return service.Status{Version: "test", Now: h.now, Mode: "report-only", Flagged: &one}
+	}}
+	h.reset()
+	if code := runStatus(h.args(), h.e); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(h.out.String(), "replication DC: dc7.corp.contoso.com (dc.replicate nearest; LDAP on dc1.corp.contoso.com)") {
+		t.Fatalf("status:\n%s", h.out.String())
+	}
+	h.reset()
+	if code := runDoctorReplDC(h.args(), h.e); code != 0 || !strings.Contains(h.out.String(), "replication-dc: ok, dc7.corp.contoso.com") {
+		t.Fatalf("doctor exit %d:\n%s%s", code, h.out.String(), h.err.String())
+	}
+	// Locator failure: falls back to the write DC, and doctor says so.
+	h.e.replDC = func(_ context.Context, _, _, w string) (string, error) { return w, errors.New("no site") }
+	h.reset()
+	if code := runDoctorReplDC(h.args(), h.e); code != 1 || !strings.Contains(h.out.String(), "dc1.corp.contoso.com") || !strings.Contains(h.out.String(), "no site") {
+		t.Fatalf("doctor fallback exit %d:\n%s", code, h.out.String())
 	}
 }

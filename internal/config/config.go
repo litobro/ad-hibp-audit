@@ -25,6 +25,12 @@ const (
 	DefaultConcurrency      = 32
 	DefaultReportOnlyRuns   = 7
 	DefaultHashesMode       = "full"
+	// DefaultReplicate is dc.replicate when absent; init writes it.
+	DefaultReplicate = "nearest"
+	// DefaultReplicationConcurrency is audit.replication_concurrency when
+	// absent; MaxReplicationConcurrency is its upper limit.
+	DefaultReplicationConcurrency = 4
+	MaxReplicationConcurrency     = 16
 	// DefaultAuditWindow and DefaultAuditTime are what init and import-v1
 	// write; both keys are required.
 	DefaultAuditWindow = "01:00-05:00"
@@ -133,8 +139,15 @@ type Domain struct {
 
 // DC selects domain controllers.
 type DC struct {
+	// Prefer is the DC for every LDAP read and write: pdc (the default)
+	// or a host name, then Fallbacks in order.
 	Prefer    string   `yaml:"prefer"`
 	Fallbacks []string `yaml:"fallbacks"`
+	// Replicate is the DC the audit replicates hashes from over DRSR:
+	// nearest (the default: DC locator, a DC in this host's site, falling
+	// back to Prefer), pdc, or a DC host name. LDAP writes and the reads
+	// they depend on always use Prefer.
+	Replicate string `yaml:"replicate,omitempty"`
 }
 
 // Identities names the two service gMSAs.
@@ -207,6 +220,9 @@ type Audit struct {
 	Scope     []string `yaml:"scope"`
 	GraceDays int      `yaml:"grace_days"`
 	Window    string   `yaml:"window"`
+	// ReplicationConcurrency is how many accounts the audit replicates at
+	// once, each on its own DRSR connection (default 4, 1..16).
+	ReplicationConcurrency int `yaml:"replication_concurrency,omitempty"`
 }
 
 // Backlog configures the first enforced run.
@@ -324,6 +340,12 @@ func (c *Config) applyDefaults() {
 		d := &c.Domains[i]
 		if d.DC.Prefer == "" {
 			d.DC.Prefer = "pdc"
+		}
+		if d.DC.Replicate == "" {
+			d.DC.Replicate = DefaultReplicate
+		}
+		if d.Audit.ReplicationConcurrency == 0 {
+			d.Audit.ReplicationConcurrency = DefaultReplicationConcurrency
 		}
 		if d.Policies.Rotate.Inherit == "" {
 			d.Policies.Rotate.Inherit = "baseline"

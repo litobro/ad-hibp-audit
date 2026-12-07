@@ -299,3 +299,50 @@ func TestRejectMorePrivilegedTargets(t *testing.T) {
         include`, "privileged group")
 	}
 }
+
+// dc.replicate selects the DC the audit replicates hashes from (test-run
+// fix item 1): nearest by default, pdc, or a DC host name.
+func TestDCReplicateDefaultAndValues(t *testing.T) {
+	c, err := Load("testdata/example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Domain().DC.Replicate; got != "nearest" {
+		t.Fatalf("default dc.replicate %q, want nearest", got)
+	}
+	for _, v := range []string{"nearest", "pdc", "PDC", "dc03.corp.contoso.com", "dc03"} {
+		c, err := loadMutated(t, "dc: { prefer: pdc,", "dc: { replicate: "+v+", prefer: pdc,")
+		if err != nil {
+			t.Fatalf("%s: %v", v, err)
+		}
+		if c.Domain().DC.Replicate != v {
+			t.Fatalf("%s: got %q", v, c.Domain().DC.Replicate)
+		}
+	}
+	for _, v := range []string{`"dc 03"`, `"-dc03"`, `"dc03..corp"`, `"ldap://dc03"`, `"dc03:389"`} {
+		wantErr(t, "dc: { prefer: pdc,", "dc: { replicate: "+v+", prefer: pdc,", "dc.replicate")
+	}
+}
+
+// audit.replication_concurrency: default 4, valid 1..16 (item 2).
+func TestReplicationConcurrency(t *testing.T) {
+	c, err := Load("testdata/example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Domain().Audit.ReplicationConcurrency; got != 4 {
+		t.Fatalf("default %d, want 4", got)
+	}
+	for _, n := range []string{"1", "16"} {
+		c, err := loadMutated(t, "      grace_days: 14\n", "      grace_days: 14\n      replication_concurrency: "+n+"\n")
+		if err != nil {
+			t.Fatalf("%s: %v", n, err)
+		}
+		if got := c.Domain().Audit.ReplicationConcurrency; got < 1 || got > 16 {
+			t.Fatalf("%s: got %d", n, got)
+		}
+	}
+	for _, n := range []string{"-1", "17"} {
+		wantErr(t, "      grace_days: 14\n", "      grace_days: 14\n      replication_concurrency: "+n+"\n", "audit.replication_concurrency")
+	}
+}

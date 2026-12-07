@@ -27,9 +27,13 @@ func runDoctor(args []string, out, errOut io.Writer, open openFunc) int {
 	if len(args) > 0 && args[0] == "ldaps" {
 		return runDoctorLDAPS(args[1:], out, errOut, checkLDAPS, ad.PickDC)
 	}
+	if len(args) > 0 && args[0] == "replication-dc" {
+		return runDoctorReplDC(args[1:], defaultEnv(out, errOut))
+	}
 	if len(args) == 0 || args[0] != "gmsa-self" {
 		fmt.Fprintln(errOut, "usage: adhibp doctor gmsa-self --gmsa <sam> --realm <realm> [--server <dc>] [--out <file>] [--as-service]")
 		fmt.Fprintln(errOut, "       adhibp doctor ldaps --realm <realm> [--server <dc>]")
+		fmt.Fprintln(errOut, "       adhibp doctor replication-dc [--root dir] [--config file]")
 		return 2
 	}
 	fs := flag.NewFlagSet("doctor gmsa-self", flag.ContinueOnError)
@@ -145,5 +149,36 @@ func runDoctorLDAPS(args []string, out, errOut io.Writer, check func(context.Con
 		return 1
 	}
 	fmt.Fprintf(out, "ldaps: ok, %s:636 reachable and its certificate is trusted\n", *server)
+	return 0
+}
+
+// runDoctorReplDC prints the DC the audit would replicate from under the
+// config's dc.replicate, and the DC its LDAP reads and writes use. It exits
+// 1 when the configured choice could not be used (the audit would fall
+// back to the write DC) or no DC answered.
+func runDoctorReplDC(args []string, e *env) int {
+	var c common
+	fs := e.newFlags("doctor replication-dc")
+	c.add(fs, false)
+	if _, err := parse(fs, args); err != nil {
+		return 2
+	}
+	cfg, _, err := c.loadConfig()
+	if err != nil {
+		return e.finish("doctor replication-dc", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	repl, write, fellBack, err := e.replicationDC(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(e.out, "replication-dc: FAILED: %v\n", err)
+		return 1
+	}
+	mode := cfg.Domain().DC.Replicate
+	if fellBack != nil {
+		fmt.Fprintf(e.out, "replication-dc: FALLBACK, %s (dc.replicate %s could not be used: %v); LDAP on %s\n", repl, mode, fellBack, write)
+		return 1
+	}
+	fmt.Fprintf(e.out, "replication-dc: ok, %s (dc.replicate %s); LDAP reads and writes on %s\n", repl, mode, write)
 	return 0
 }

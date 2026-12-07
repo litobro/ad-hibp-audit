@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -102,7 +103,29 @@ func runStatus(args []string, e *env) int {
 	for _, m := range st.Errors {
 		fmt.Fprintf(e.out, "could not read: %s\n", m)
 	}
+	e.printReplicationDC(&c)
 	return 0
+}
+
+// printReplicationDC prints the DC the audit would replicate from. It is
+// best effort: status works without a readable config or a DC.
+func (e *env) printReplicationDC(c *common) {
+	cfg, _, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(e.out, "replication DC: unknown (config: %v)\n", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	repl, write, fellBack, err := e.replicationDC(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(e.out, "replication DC: unknown (%v)\n", err)
+		return
+	}
+	fmt.Fprintf(e.out, "replication DC: %s (dc.replicate %s; LDAP on %s)\n", repl, cfg.Domain().DC.Replicate, write)
+	if fellBack != nil {
+		fmt.Fprintf(e.out, "  fallback: %v\n", fellBack)
+	}
 }
 
 func (e *env) readSnapshot(c *common) (*state.Snapshot, error) {
@@ -119,6 +142,7 @@ func (e *env) snapshotStatus(c *common) int {
 	if !snap.LastNightly.IsZero() {
 		fmt.Fprintf(e.out, "last nightly audit: %s\n", snap.LastNightly.Format(time.RFC3339))
 	}
+	e.printReplicationDC(c)
 	return 0
 }
 

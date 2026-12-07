@@ -7,6 +7,7 @@ domains:
       dc:
         prefer: pdc
         fallbacks: []
+        replicate: nearest
       identities:
         sync:
             gmsa: gmsa-hibp-sync
@@ -46,6 +47,7 @@ domains:
             - PSO-Baseline
         grace_days: 14
         window: 01:00-05:00
+        replication_concurrency: 4
       enforcement:
         mode: report-only
         report_only_runs: 7

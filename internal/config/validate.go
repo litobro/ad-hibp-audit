@@ -150,7 +150,16 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 		}
 	}
 
+	switch r := d.DC.Replicate; {
+	case strings.EqualFold(r, "nearest"), strings.EqualFold(r, "pdc"):
+	case !ValidHostName(r):
+		add("%s.dc.replicate: must be nearest, pdc or a DC host name, got %q", p, r)
+	}
+
 	a := d.Audit
+	if a.ReplicationConcurrency < 1 || a.ReplicationConcurrency > MaxReplicationConcurrency {
+		add("%s.audit.replication_concurrency: must be 1 to %d, got %d", p, MaxReplicationConcurrency, a.ReplicationConcurrency)
+	}
 	if len(a.Scope) == 0 {
 		add("%s.audit.scope: at least one group is required", p)
 	}
@@ -283,4 +292,21 @@ func isAbsPath(p string) bool {
 	}
 	return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
 		(p[0] >= 'A' && p[0] <= 'Z' || p[0] >= 'a' && p[0] <= 'z')
+}
+
+// hostLabel is one DNS label: letters, digits and inner hyphens.
+var hostLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+// ValidHostName reports whether s is a DNS host name (no port, no scheme).
+func ValidHostName(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if !hostLabel.MatchString(l) {
+			return false
+		}
+	}
+	return true
 }
