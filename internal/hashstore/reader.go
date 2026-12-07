@@ -64,30 +64,55 @@ func Open(root string) (*Store, error) {
 // Manifest returns the manifest of the open version, with Dir set.
 func (s *Store) Manifest() Manifest { return s.m }
 
-// Contains reports whether h is in the store. It does not allocate, and it
-// zeroes its copy of the last entry it compared before returning.
+// ErrCorrupt is returned by Lookup when the bucket it searched is out of
+// bounds, out of order or holds an entry of another prefix.
+var ErrCorrupt = errors.New("hashstore: store bucket is corrupt")
+
+// Contains reports whether h is in the store. A corrupt bucket reads as
+// not found; the audit uses Lookup, which reports it.
 func (s *Store) Contains(h *[16]byte) bool {
+	found, err := s.Lookup(h)
+	return found && err == nil
+}
+
+// Lookup reports whether h is in the store. It does not allocate, and it
+// zeroes its copies of the entries it compared before returning. With no
+// I/O beyond the bucket's own entries it checks that the bucket lies within
+// the file, that every entry it reads carries the probe's prefix, and that
+// each lies strictly between the entries already seen below and above the
+// probe (the bucket is sorted around it). A failed check is ErrCorrupt,
+// never "not found".
+func (s *Store) Lookup(h *[16]byte) (bool, error) {
 	p := binary.BigEndian.Uint32(h[:4]) >> (32 - s.bits)
 	lo, hi := uint64(s.index[p]), bucketEnd(s.index, p, s.m.Count)
-	var e [16]byte
-	found := false
+	if lo > hi || hi > s.m.Count {
+		return false, fmt.Errorf("%w: bucket %X spans entries %d to %d of %d", ErrCorrupt, p, lo, hi, s.m.Count)
+	}
+	var e, below, above [16]byte
+	haveBelow, haveAbove := false, false
+	defer func() { clear(e[:]); clear(below[:]); clear(above[:]) }()
 	for lo < hi {
 		mid := lo + (hi-lo)/2
 		if _, err := s.data.ReadAt(e[:], int64(mid)*16); err != nil {
-			break
+			return false, fmt.Errorf("hashstore: read entry %d: %w", mid, err)
+		}
+		if binary.BigEndian.Uint32(e[:4])>>(32-s.bits) != p ||
+			(haveBelow && bytes.Compare(e[:], below[:]) <= 0) ||
+			(haveAbove && bytes.Compare(e[:], above[:]) >= 0) {
+			return false, fmt.Errorf("%w: bucket %X", ErrCorrupt, p)
 		}
 		switch c := bytes.Compare(e[:], h[:]); {
 		case c == 0:
-			found = true
-			lo = hi
+			return true, nil
 		case c < 0:
+			below, haveBelow = e, true
 			lo = mid + 1
 		default:
+			above, haveAbove = e, true
 			hi = mid
 		}
 	}
-	clear(e[:])
-	return found
+	return false, nil
 }
 
 // Close unmaps the store.

@@ -95,6 +95,9 @@ type Deps struct {
 	RequireReplPwdLastSet bool
 	// Logf is the diagnostic logger (the service log). Nil discards.
 	Logf func(format string, args ...any)
+	// StoreHasher computes a store file's SHA-256 (hex). Nil: the real
+	// one. A seam for tests: the full hash runs once per store version.
+	StoreHasher func(path string) (string, error)
 }
 
 // ErrStoreInvalid is returned when the hash store failed validation; the run
@@ -143,9 +146,10 @@ type account struct {
 
 // replResult is what one replication worker found for an account.
 type replResult struct {
-	res      drsr.Result
-	breached bool
-	err      error
+	res       drsr.Result
+	breached  bool
+	err       error
+	lookupErr error // the store bucket failed its sanity check
 }
 
 type runner struct {
@@ -161,6 +165,7 @@ type runner struct {
 	privFailed  bool // a privileged-group lookup failed: no new enforcement
 	backlogRan  bool // this run performed backlog selection
 	storeVer    string
+	verified    hashstore.Verified // the store's files as checkStore found them
 
 	openFlags  map[ad.GUID]*state.Flag
 	excepted   map[ad.GUID]bool
@@ -305,9 +310,19 @@ func (r *runner) checkStore() string {
 	if prev == nil && !bootstrapOK(cur, r.d.AllowTestStore) {
 		return "no_baseline"
 	}
-	if err := hashstore.Validate(cur, prev); err != nil {
+	// The full SHA-256 of ntlm.bin and index.bin runs once per store
+	// version: the audit's own record (audit.db, never anything the sync
+	// side writes) of a verified version lets a run with unchanged file
+	// identities skip it. Every other check runs each time.
+	opts := hashstore.ValidateOptions{Hasher: r.d.StoreHasher}
+	if known, ok, err := r.d.Ledger.StoreVerified(); err == nil && ok {
+		opts.Known = &known
+	}
+	v, err := hashstore.ValidateWith(cur, prev, opts)
+	if err != nil {
 		return "invalid"
 	}
+	r.verified = v
 	if prev != nil && notNewer(cur.Version, prev.Version) {
 		return "rollback"
 	}
@@ -358,6 +373,9 @@ func (r *runner) recordStoreBaseline() error {
 		Version: m.Version, Count: m.Count, PrefixBits: m.PrefixBits, At: r.now(),
 	}); err != nil {
 		return fmt.Errorf("audit: recording the store baseline: %w", err)
+	}
+	if err := r.d.Ledger.SetStoreVerified(r.verified); err != nil {
+		return fmt.Errorf("audit: recording the verified store: %w", err)
 	}
 	return nil
 }
@@ -619,7 +637,7 @@ func (r *runner) replicate(g ad.GUID, buf *[16]byte) *replResult {
 	res, err := r.d.Repl.NTHash(r.ctx, g, buf)
 	out := &replResult{res: res, err: err}
 	if err == nil && res.HasPwd {
-		out.breached = r.d.Store.Contains(buf)
+		out.breached, out.lookupErr = r.d.Store.Lookup(buf)
 	}
 	clear(buf[:])
 	return out
@@ -650,6 +668,16 @@ func (r *runner) collect() {
 			continue
 		}
 		r.pwChecked++
+		if rr.lookupErr != nil {
+			// A corrupt bucket is never "not breached": nothing is decided
+			// for the account and the run is partial.
+			r.partial = true
+			r.sum.Errors++
+			a.known = false
+			a.errCode = "store_lookup_failed"
+			r.logf("audit: store lookup for %s: %v", guidHex(a.user.GUID), rr.lookupErr)
+			continue
+		}
 		if !rr.res.HasPwd {
 			r.noPw++
 			a.noPassword = true

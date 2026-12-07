@@ -461,6 +461,15 @@ name lies in the future (more than 5 minutes ahead of the clock) is refused
 (1300 `future`) before it can become that record. If the store fails,
 it aborts with event 1300 and enforces nothing new; existing flags stay.
 
+The full SHA-256 of the store files (about 3 minutes for the 32 GB
+`ntlm.bin`) runs once per store version. The audit records the verified
+version, its sums and the files' identities (size, last write time, volume
+serial and file index) in `audit.db`; later runs of the same version with
+unchanged files skip the full hash, and any change verifies in full again.
+The other checks run every time, and each lookup checks that the bucket it
+searches is within the file and sorted around the probe (a corrupt bucket is
+an error for that account, never "not breached").
+
 ## Security notes and limits
 
 - **NT hashes exist only in process memory.** They are held in one reused

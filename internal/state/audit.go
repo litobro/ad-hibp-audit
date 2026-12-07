@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 )
 
 // Mode is the enforcement mode.
@@ -409,5 +410,34 @@ func (a *AuditDB) SetStoreBaseline(b StoreBaseline) error {
 		ON CONFLICT (id) DO UPDATE SET version = excluded.version, count = excluded.count,
 		prefix_bits = excluded.prefix_bits, accepted_at = excluded.accepted_at`,
 		b.Version, int64(b.Count), b.PrefixBits, ts(b.At))
+	return err
+}
+
+// StoreVerified returns the audit's record of the last fully verified store
+// version; ok is false when there is none.
+func (a *AuditDB) StoreVerified() (v hashstore.Verified, ok bool, err error) {
+	err = a.db.QueryRow(`SELECT version, ntlm_size, ntlm_mtime, ntlm_id, ntlm_sha256,
+		index_size, index_mtime, index_id, index_sha256 FROM store_verified WHERE id = 1`).
+		Scan(&v.Version, &v.NTLM.Size, &v.NTLM.ModTime, &v.NTLM.ID, &v.NTLMSHA,
+			&v.Index.Size, &v.Index.ModTime, &v.Index.ID, &v.IndexSHA)
+	if errors.Is(err, sql.ErrNoRows) {
+		return hashstore.Verified{}, false, nil
+	}
+	if err != nil {
+		return hashstore.Verified{}, false, err
+	}
+	return v, true, nil
+}
+
+// SetStoreVerified records v as the last fully verified store version.
+func (a *AuditDB) SetStoreVerified(v hashstore.Verified) error {
+	_, err := a.db.Exec(`INSERT INTO store_verified (id, version, ntlm_size, ntlm_mtime, ntlm_id, ntlm_sha256,
+		index_size, index_mtime, index_id, index_sha256) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET version = excluded.version, ntlm_size = excluded.ntlm_size,
+		ntlm_mtime = excluded.ntlm_mtime, ntlm_id = excluded.ntlm_id, ntlm_sha256 = excluded.ntlm_sha256,
+		index_size = excluded.index_size, index_mtime = excluded.index_mtime, index_id = excluded.index_id,
+		index_sha256 = excluded.index_sha256`,
+		v.Version, v.NTLM.Size, v.NTLM.ModTime, v.NTLM.ID, v.NTLMSHA,
+		v.Index.Size, v.Index.ModTime, v.Index.ID, v.IndexSHA)
 	return err
 }

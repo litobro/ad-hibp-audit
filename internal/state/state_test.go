@@ -3,10 +3,12 @@ package state
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 )
 
 func g(b byte) (x ad.GUID) { x[0] = b; return }
@@ -394,5 +396,31 @@ func TestFlagGroupOnlyRoundTrip(t *testing.T) {
 	}
 	if fs, _ := a.Flags(); len(fs) != 1 || fs[0].GroupOnly {
 		t.Fatalf("flags = %+v, want GroupOnly cleared", fs)
+	}
+}
+
+// The audit's record of a fully verified store version (test-run fix item 6).
+func TestStoreVerified(t *testing.T) {
+	a, _ := newAudit(t)
+	if _, ok, err := a.StoreVerified(); err != nil || ok {
+		t.Fatalf("fresh db: ok=%v err=%v", ok, err)
+	}
+	v := hashstore.Verified{Version: "20261203T001500Z",
+		NTLM:    hashstore.FileIdentity{Size: 32 << 30, ModTime: 1764720000000000000, ID: "1a2b3c4d:0000000100000002"},
+		Index:   hashstore.FileIdentity{Size: 4 << 20, ModTime: 1764720000000000001, ID: "1a2b3c4d:0000000100000003"},
+		NTLMSHA: strings.Repeat("ab", 32), IndexSHA: strings.Repeat("cd", 32)}
+	if err := a.SetStoreVerified(v); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := a.StoreVerified()
+	if err != nil || !ok || got != v {
+		t.Fatalf("got %+v ok=%v err=%v", got, ok, err)
+	}
+	v.Version = "20261204T001500Z"
+	if err := a.SetStoreVerified(v); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := a.StoreVerified(); got != v {
+		t.Fatalf("not replaced: %+v", got)
 	}
 }

@@ -89,4 +89,21 @@ CREATE TABLE store_baseline (
 -- 1 when a privileged flag's pwdLastSet = 0 write was denied and the
 -- account was only added to the rotate group: the audit retries the write.
 ALTER TABLE flags ADD COLUMN group_only INTEGER NOT NULL DEFAULT 0;
+`, `
+-- The last store version whose files the audit hashed in full and found to
+-- match their manifest SHA-256 sums, with the files' identities (size, last
+-- write time, file system ID) at the time. A later run of the same version
+-- with the same identities skips the 32 GB hash. Only the audit writes it.
+CREATE TABLE store_verified (
+	id            INTEGER PRIMARY KEY CHECK (id = 1),
+	version       TEXT NOT NULL,
+	ntlm_size     INTEGER NOT NULL,
+	ntlm_mtime    INTEGER NOT NULL,
+	ntlm_id       TEXT NOT NULL,
+	ntlm_sha256   TEXT NOT NULL,
+	index_size    INTEGER NOT NULL,
+	index_mtime   INTEGER NOT NULL,
+	index_id      TEXT NOT NULL,
+	index_sha256  TEXT NOT NULL
+);
 `}

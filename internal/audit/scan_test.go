@@ -3,6 +3,8 @@ package audit
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -360,3 +362,54 @@ func (errRepl) NTHash(context.Context, ad.GUID, *[16]byte) (drsr.Result, error) 
 func (errRepl) Close() error { return nil }
 
 var _ = errors.New
+
+// --- item 6: the full store hash once per version ---
+
+func TestRunHashesTheStoreOncePerVersion(t *testing.T) {
+	e := newEnv(t)
+	e.addUser(false, 90*24*time.Hour, nil)
+	n := 0
+	e.deps.StoreHasher = func(p string) (string, error) { n++; return sha256File(p) }
+	e.mustRun(Nightly)
+	if n != 2 {
+		t.Fatalf("first run hashed %d files, want 2", n)
+	}
+	n = 0
+	e.mustRun(Recheck)
+	e.mustRun(Nightly)
+	if n != 0 {
+		t.Fatalf("later runs of the same version hashed %d files", n)
+	}
+	// A changed file identity forces a full verification again.
+	cur := e.store.Manifest()
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(cur.Dir, "ntlm.bin"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	e.mustRun(Nightly)
+	if n != 2 {
+		t.Fatalf("identity change: hashed %d files, want 2", n)
+	}
+}
+
+// A store whose sums do not match on the first verification is refused
+// (1300 invalid) as before, and nothing is recorded as verified.
+func TestRunStoreMismatchStillRefused(t *testing.T) {
+	e := newEnv(t)
+	e.addUser(false, 90*24*time.Hour, nil)
+	e.deps.StoreHasher = func(string) (string, error) { return strings.Repeat("00", 32), nil }
+	s, err := e.run(Nightly)
+	assertStoreRefused(t, e, s, err, "invalid")
+	if _, ok, _ := e.ledger.StoreVerified(); ok {
+		t.Fatal("a refused store was recorded as verified")
+	}
+}
+
+func sha256File(p string) (string, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
