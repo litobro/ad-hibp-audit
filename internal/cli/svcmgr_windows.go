@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -141,34 +142,42 @@ func restartSyncService(ctx context.Context) (restarted bool, err error) {
 	return restartVia(ctx, winSvcManager{}, service.SyncServiceName)
 }
 
-// copySecurity puts the owner and DACL of from on to, protected from
-// inheritance if from's is, so a file restored by rename keeps the ACL of
-// the file it replaces instead of taking its folder's.
+// copySecurity puts the DACL of from on to, protected from inheritance if
+// from's is, so a file restored by rename keeps the ACL of the file it
+// replaces instead of taking its folder's. The owner is not copied: the copy
+// is already owned by the elevated administrator's Administrators group, and
+// setting another owner (a gMSA owns the databases' -wal files) needs a
+// privilege an administrator's token does not have enabled. With an
+// unprotected DACL, SetNamedSecurityInfo drops the inherited ACEs given and
+// derives them again from to's folder, which is from's folder, so nothing is
+// duplicated. A file without a DACL is left as the copy made it; a NULL DACL
+// (everyone full control) is refused.
 func copySecurity(from, to string) error {
-	sd, err := windows.GetNamedSecurityInfo(from, windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	sd, err := windows.GetNamedSecurityInfo(from, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("read the security of %s: %w", from, err)
 	}
-	owner, _, err := sd.Owner()
+	dacl, _, err := sd.DACL()
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
+	if dacl == nil {
+		return fmt.Errorf("%s has a NULL DACL (everyone full control); not copying it", from)
 	}
 	control, _, err := sd.Control()
 	if err != nil {
 		return err
 	}
-	info := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION)
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
 	if control&windows.SE_DACL_PROTECTED != 0 {
 		info |= windows.PROTECTED_DACL_SECURITY_INFORMATION
 	} else {
 		info |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
 	}
-	if err := windows.SetNamedSecurityInfo(to, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil); err != nil {
+	if err := windows.SetNamedSecurityInfo(to, windows.SE_FILE_OBJECT, info, nil, nil, dacl, nil); err != nil {
 		return fmt.Errorf("set the security of %s: %w", to, err)
 	}
 	return nil

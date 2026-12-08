@@ -75,8 +75,8 @@ type env struct {
 	renameFile func(old, new string) error
 	// copyFile copies a file to a path that must not exist (copyFileSync).
 	copyFile func(src, dst string) error
-	// keepSecurity copies the owner and DACL of one file (including whether
-	// the DACL is protected from inheritance) onto another (upgrade restores).
+	// keepSecurity copies the DACL of one file (including whether it is
+	// protected from inheritance) onto another (upgrade restores).
 	keepSecurity func(from, to string) error
 }
 
