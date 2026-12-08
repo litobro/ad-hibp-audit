@@ -168,6 +168,10 @@ func serveInstance(ctx context.Context, ph windows.Handle, h *Handler, logf func
 			logf("status pipe: %v", err)
 		}
 		c.drain()
+		if c.stuck {
+			logf("status pipe: a cancelled read or write did not complete; this instance stops serving")
+			return
+		}
 		_ = windows.DisconnectNamedPipe(ph)
 	}
 }
@@ -249,6 +253,7 @@ type pipeConn struct {
 	h        windows.Handle
 	ev       windows.Handle
 	deadline time.Time
+	stuck    bool // an operation is still owned by the kernel: stop using h and ev
 }
 
 func (c *pipeConn) Read(p []byte) (int, error) {
@@ -274,10 +279,17 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 // waits for it. ReadFile and WriteFile get a nil byte count, as Windows
 // requires for overlapped I/O; the count comes from GetOverlappedResult.
 func (c *pipeConn) overlapped(p []byte, start func(*ioOp) error) (uint32, error) {
+	if c.stuck {
+		return 0, errIOStuck
+	}
 	op := newIOOp(c.ev, p)
 	err := start(op)
 	if err == nil || errors.Is(err, windows.ERROR_IO_PENDING) {
-		return waitIO(c.ctx, c.h, op, c.deadline)
+		n, err := waitIO(c.ctx, c.h, op, c.deadline)
+		if errors.Is(err, errIOStuck) {
+			c.stuck = true
+		}
+		return n, err
 	}
 	op.release()
 	return 0, err
@@ -330,6 +342,22 @@ func newIOOp(ev windows.Handle, buf []byte) *ioOp {
 // release unpins once the kernel is done with the operation.
 func (op *ioOp) release() { op.pin.Unpin() }
 
+// stuckOps keeps every abandoned operation reachable for the life of the
+// process: a Pinner that still holds pins must never be garbage collected
+// (the runtime treats that as a leak and panics), and the kernel may still
+// write into the pinned OVERLAPPED and buffer.
+var (
+	stuckMu  sync.Mutex
+	stuckOps []*ioOp
+)
+
+// abandon keeps op pinned and reachable forever.
+func (op *ioOp) abandon() {
+	stuckMu.Lock()
+	stuckOps = append(stuckOps, op)
+	stuckMu.Unlock()
+}
+
 // waitIO waits for a pending overlapped operation until deadline (zero: no
 // limit) or ctx is done. Then it cancels every I/O on the handle and waits at
 // most ioCancelWait for the cancellation to complete; if it does not, it
@@ -338,7 +366,8 @@ func waitIO(ctx context.Context, h windows.Handle, op *ioOp, deadline time.Time)
 	for {
 		ev, err := windows.WaitForSingleObject(op.ov.HEvent, 250)
 		if err != nil {
-			return 0, err // op stays pinned: its state is unknown
+			op.abandon() // state unknown: keep it pinned and reachable
+			return 0, errIOStuck
 		}
 		if ev == windows.WAIT_OBJECT_0 {
 			break
@@ -346,6 +375,7 @@ func waitIO(ctx context.Context, h windows.Handle, op *ioOp, deadline time.Time)
 		if ctx.Err() != nil || (!deadline.IsZero() && time.Now().After(deadline)) {
 			_ = windows.CancelIoEx(h, nil)
 			if w, err := windows.WaitForSingleObject(op.ov.HEvent, uint32(ioCancelWait/time.Millisecond)); err != nil || w != windows.WAIT_OBJECT_0 {
+				op.abandon()
 				return 0, errIOStuck
 			}
 			var n uint32
