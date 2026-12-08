@@ -499,15 +499,29 @@ func (d *ldapDir) SetPwdLastSetNow(ctx context.Context, user GUID) error {
 	if err != nil {
 		return err
 	}
+	return restartPwdClock(d.conn.Modify, dn)
+}
+
+// restartPwdClock writes pwdLastSet = 0 and then -1 to dn. If the 0 fails
+// nothing changed and its error is returned. A -1 refused by the DC
+// (insufficientAccessRights) is not retried; any other -1 error (a busy
+// DC, a timeout, a dropped connection) is retried once. A -1 that still
+// fails leaves the password expired and returns an error wrapping
+// ErrUnexpireFailed (and the cause).
+func restartPwdClock(modify func(*ldap.ModifyRequest) error, dn string) error {
 	zero := ldap.NewModifyRequest(dn, nil)
 	zero.Replace("pwdLastSet", []string{"0"})
-	if err := mapErr(d.conn.Modify(zero)); err != nil {
+	if err := mapErr(modify(zero)); err != nil {
 		return err
 	}
 	now := ldap.NewModifyRequest(dn, nil)
 	now.Replace("pwdLastSet", []string{"-1"}) // turns into the current time
-	if err := mapErr(d.conn.Modify(now)); err != nil {
-		return fmt.Errorf("%w: %v", ErrUnexpireFailed, err)
+	err := mapErr(modify(now))
+	if err != nil && !errors.Is(err, ErrAccessDenied) {
+		err = mapErr(modify(now))
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrUnexpireFailed, err)
 	}
 	return nil
 }

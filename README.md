@@ -69,7 +69,7 @@ controls the host, or controls the audit service's gMSA, can do the same.
 | Identity | Rights |
 |---|---|
 | **Sync gMSA** (default `gmsa-hibp-sync`) | Password retrievable by the host's computer account. Write `member` on the shadow (baseline) groups. Start and query status of the `adhibp-audit` service. Default read access elsewhere. |
-| **Audit gMSA** (default `gmsa-hibp-aud`) | Password retrievable by the host's computer account and by itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the rotate group. Write the `pwdLastSet` property and *Reset Password* on user objects in the audit scope's OUs (inherited ACEs): a flag restarts the password clock by writing `pwdLastSet = 0` then `-1` (a lone `-1` on a password that is not expired is ignored), and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user. The audit never sets a password. If the `-1` is refused the password is left expired (must change at next sign-in), the account is still flagged, and 1107 `unexpire_failed` is raised at severity 7. |
+| **Audit gMSA** (default `gmsa-hibp-aud`) | Password retrievable by the host's computer account and by itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the rotate group. Write the `pwdLastSet` property and *Reset Password* on user objects in the audit scope's OUs (inherited ACEs): a flag restarts the password clock by writing `pwdLastSet = 0` then `-1` (a lone `-1` on a password that is not expired is ignored), and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user. The audit never sets a password. A `-1` that fails for any reason other than access denied is retried once. If the `-1` is refused, or fails twice, the password is left expired (must change at next sign-in), the account is still flagged, 1107 `unexpire_failed` is raised at severity 7 (before the group add, so a failed add cannot hide it) and the unexpire brake trips for the rest of the run (see below). |
 | **Services** | `adhibp-sync` and `adhibp-audit`. Both get "Log on as a service" granted locally. `plan` warns if a GPO defines that right, because the GPO overwrites local grants. |
 
 `apply` also creates the baseline and rotate groups and PSOs, the state
@@ -310,10 +310,21 @@ Other rules worth knowing:
   (reason `no_reset`).
 - Accounts whose password never expires, accounts with an SPN, and accounts
   with a valid exception are reported (events 1103 to 1105) but not enforced.
-- If the `pwdLastSet` write fails (denied, AdminSDHolder, blocked
-  inheritance), the account is **not** added to the rotate group, so an old
-  password never expires without warning. It is recorded as an enforcement
-  failure (event 1107) and retried the next run.
+- If the `pwdLastSet = 0` write fails (denied, AdminSDHolder, blocked
+  inheritance), nothing changed and the account is **not** added to the
+  rotate group, so an old password never expires without warning. It is
+  recorded as an enforcement failure (event 1107 `reset_denied` or
+  `reset_failed`) and retried the next run.
+- If the `0` succeeds but the `-1` is refused, or fails twice, the
+  password is left expired: the account is flagged with an immediate expiry
+  and 1107 `unexpire_failed` is raised at severity 7. **The unexpire brake**
+  then trips: for the rest of that run no further `0`-then-`-1` write is
+  made, since each could expire another user's password with no warning.
+  The remaining would-be flags are recorded as enforcement failures (1107
+  `unexpire_brake`, `outcome=deferred`, severity 5) and retried the next
+  run; accounts already at `pwdLastSet = 0` or already expired are still
+  added to the rotate group. One 1200 `detail=unexpire_failed` (severity 8)
+  gives the number held (`held`), and the run is not clean.
 - A user who changes the password to another breached one stays in the rotate
   group and the offence count goes up (event 1106). A privileged account gets
   no grace this time either: its password is expired again at once as above

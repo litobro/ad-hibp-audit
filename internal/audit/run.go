@@ -169,9 +169,14 @@ type runner struct {
 	cleanRuns   int
 	backlogDone bool
 	privFailed  bool // a privileged-group lookup failed: no new enforcement
-	backlogRan  bool // this run performed backlog selection
-	storeVer    string
-	verified    hashstore.Verified // the store's files as checkStore found them
+	// unexpireBrake is set by the first unexpire_failed: no further
+	// pwdLastSet clock restart is written this run. held counts the flags
+	// it stopped.
+	unexpireBrake bool
+	held          int
+	backlogRan    bool // this run performed backlog selection
+	storeVer      string
+	verified      hashstore.Verified // the store's files as checkStore found them
 
 	openFlags  map[ad.GUID]*state.Flag
 	excepted   map[ad.GUID]bool

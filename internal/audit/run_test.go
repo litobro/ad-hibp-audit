@@ -2270,3 +2270,88 @@ func TestRunNotBlind(t *testing.T) {
 		t.Fatalf("summary = %+v", s)
 	}
 }
+
+// I-2 (a): after the first unexpire_failed in a run, no further 0-then-(-1)
+// write is made. The remaining would-be flags are recorded as
+// enforce_failed (retried next run) and one 1200 unexpire_failed alert
+// gives their count. An account already at 0 is still flagged.
+func TestRunUnexpireBrake(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	first := e.addUser(true, 90*24*time.Hour, nil)
+	held1 := e.addUser(true, 90*24*time.Hour, nil)
+	held2 := e.addUser(true, 90*24*time.Hour, nil)
+	atZero := e.addUser(true, 90*24*time.Hour, func(u *ad.User) { u.PwdLastSet = 0 })
+	e.dir.DenyUnexpire(first.GUID)
+	s := e.mustRun(Nightly)
+
+	if n := strings.Count(strings.Join(e.dir.Calls, " "), "pwdlastset"); n != 1 {
+		t.Fatalf("%d pwdLastSet writes after the brake, want 1: %v", n, e.dir.Calls)
+	}
+	m := e.members()
+	if !m[first.GUID] || !m[atZero.GUID] || m[held1.GUID] || m[held2.GUID] {
+		t.Fatalf("rotate group %v", m)
+	}
+	for _, u := range []ad.User{held1, held2} {
+		f := e.flagOf(u.GUID)
+		if f == nil || f.Status != state.StatusEnforceFailed || f.OrigPwdLastSet != u.PwdLastSet {
+			t.Fatalf("%s flag %+v, want enforce_failed", u.SAM, f)
+		}
+		cur, err := e.dir.ReadUser(context.Background(), u.GUID)
+		if err != nil || cur.PwdLastSet != u.PwdLastSet {
+			t.Fatalf("%s pwdLastSet changed: %d", u.SAM, cur.PwdLastSet)
+		}
+	}
+	if f := e.flagOf(atZero.GUID); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("account at 0 not flagged: %+v", f)
+	}
+	brake := e.bus.byID(events.EvCircuitBreaker)
+	if len(brake) != 1 || brake[0].Fields["detail"] != "unexpire_failed" || brake[0].Fields["held"] != "2" || brake[0].Severity < 7 {
+		t.Fatalf("1200 = %+v", brake)
+	}
+	if s.Clean || s.Errors == 0 || s.Flagged != 2 {
+		t.Fatalf("summary = %+v", s)
+	}
+	// Next run the held accounts are retried and flagged.
+	e.bus = &recBus{}
+	e.deps.Bus = e.bus
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.mustRun(Nightly)
+	for _, u := range []ad.User{held1, held2} {
+		if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+			t.Fatalf("%s not flagged on the retry: %+v", u.SAM, f)
+		}
+	}
+	if n := len(e.bus.byID(events.EvCircuitBreaker)); n != 0 {
+		t.Fatalf("%d 1200 on the retry run", n)
+	}
+}
+
+// I-2 (c): unexpire_failed is raised even when the following group add
+// fails; the account is recorded as enforce_failed.
+func TestRunUnexpireFailedAlertsWhenGroupAddFails(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.DenyUnexpire(u.GUID)
+	e.deps.Dir = &failAddDir{e.dir}
+	s := e.mustRun(Nightly)
+	reasons := map[string]int{}
+	for _, ev := range e.bus.byID(events.EvEnforceFailed) {
+		if ev.Fields["reason"] == "unexpire_failed" && ev.Severity < 7 {
+			t.Fatalf("unexpire_failed below alert severity: %+v", ev)
+		}
+		reasons[ev.Fields["reason"]]++
+	}
+	if reasons["unexpire_failed"] != 1 || reasons["group_add_failed"] != 1 {
+		t.Fatalf("1107 reasons %v", reasons)
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusEnforceFailed {
+		t.Fatalf("flag %+v", f)
+	}
+	if s.Clean {
+		t.Fatalf("summary = %+v", s)
+	}
+}

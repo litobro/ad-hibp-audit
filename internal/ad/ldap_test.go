@@ -213,3 +213,52 @@ func TestEntryToUserPasswordExpiry(t *testing.T) {
 		t.Error("user reads do not request msDS-UserPasswordExpiryTimeComputed")
 	}
 }
+
+// fakeModify records the pwdLastSet values written and fails them from a
+// script: errs[i] is the error for the i-th write (nil = success).
+type fakeModify struct {
+	vals []string
+	errs []error
+}
+
+func (m *fakeModify) modify(req *ldap.ModifyRequest) error {
+	i := len(m.vals)
+	m.vals = append(m.vals, req.Changes[0].Modification.Vals[0])
+	if i < len(m.errs) {
+		return m.errs[i]
+	}
+	return nil
+}
+
+func TestRestartPwdClock(t *testing.T) {
+	denied := ldap.NewError(ldap.LDAPResultInsufficientAccessRights, errors.New("denied"))
+	busy := ldap.NewError(ldap.LDAPResultBusy, errors.New("busy"))
+	for _, c := range []struct {
+		name      string
+		errs      []error
+		want      []string
+		unexpire  bool // ErrUnexpireFailed
+		otherFail bool // any other error
+	}{
+		{"ok", nil, []string{"0", "-1"}, false, false},
+		{"zero refused: nothing else written", []error{denied}, []string{"0"}, false, true},
+		{"-1 refused: no retry", []error{nil, denied}, []string{"0", "-1"}, true, false},
+		{"-1 transient then ok: retried once", []error{nil, busy}, []string{"0", "-1", "-1"}, false, false},
+		{"-1 fails twice", []error{nil, busy, busy}, []string{"0", "-1", "-1"}, true, false},
+		{"-1 transient then refused", []error{nil, busy, denied}, []string{"0", "-1", "-1"}, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := &fakeModify{errs: c.errs}
+			err := restartPwdClock(m.modify, "CN=u,DC=corp,DC=contoso,DC=com")
+			if strings.Join(m.vals, ",") != strings.Join(c.want, ",") {
+				t.Fatalf("writes %v, want %v", m.vals, c.want)
+			}
+			if got := errors.Is(err, ErrUnexpireFailed); got != c.unexpire {
+				t.Fatalf("err %v: unexpire_failed=%v, want %v", err, got, c.unexpire)
+			}
+			if got := err != nil && !errors.Is(err, ErrUnexpireFailed); got != c.otherFail {
+				t.Fatalf("err %v", err)
+			}
+		})
+	}
+}

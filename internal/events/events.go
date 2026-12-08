@@ -166,7 +166,7 @@ func ApplyNames(e Event, mode string, key []byte) Event {
 var safeFields = map[string]bool{
 	"run_id": true, "expires_at": true, "store_version": true, "pwdLastSet_original": true,
 	"reason": true, "counts": true, "job": true, "mode": true, "adopted": true, "offences": true,
-	"limit": true, "new_flags": true, "added": true, "removed": true, "gaps": true, "dry_run": true,
+	"limit": true, "new_flags": true, "held": true, "added": true, "removed": true, "gaps": true, "dry_run": true,
 	"partial": true, "duration": true, "from": true, "to": true, "versions": true, "next_runs": true,
 	"action": true, "domain": true, "outcome": true, "errors": true,
 	// Numeric sync fields: counts and the rule index.

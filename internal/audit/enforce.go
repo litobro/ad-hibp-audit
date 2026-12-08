@@ -23,7 +23,7 @@ const (
 	outDryRun     = "dry_run"    // report-only: decided, not written
 	outSuppressed = "suppressed" // breaker tripped
 	outQueued     = "queued"     // backlog wave limit
-	outDeferred   = "deferred"   // clear skipped on a partial run
+	outDeferred   = "deferred"   // clear skipped on a partial run, or flag held by the unexpire brake
 	outFailed     = "failed"
 	outGroupOnly  = "group_only" // privileged: expiry not forced, group add only
 	outNone       = "none"
@@ -62,6 +62,7 @@ func (r *runner) apply() error {
 		return nil // rotate group unreadable: no decisions were made
 	}
 	enforcing := r.mode == state.ModeEnforced
+	defer r.emitUnexpireBrake()
 
 	allowed := map[ad.GUID]string{} // new flags: outcome when not applied
 	if r.kind == Nightly {
@@ -304,11 +305,19 @@ func (r *runner) enforce(a *account) error {
 	return nil
 }
 
-// enforceFlag handles Flag and EnforceRetry: write pwdLastSet=-1 (unless
-// NoReset), read the DC's new pwdLastSet back as the flag time, then add the
-// account to the rotate group. If the reset is denied or fails the account
-// is not added to the group: that would expire an old password with no
-// warning.
+// enforceFlag handles Flag and EnforceRetry: restart the password clock
+// (pwdLastSet = 0, then -1) unless NoReset, read the DC's new pwdLastSet
+// back as the flag time, then add the account to the rotate group. If the
+// 0 is denied or fails the account is not added to the group: that would
+// expire an old password with no warning.
+//
+// If the -1 fails (ad.ErrUnexpireFailed) the password is left expired, which
+// is stricter than the grace period: 1107 unexpire_failed is raised at once
+// at alert severity (before the group add, so a failed add cannot hide it),
+// the run is not clean, the account is still added to the group and flagged
+// with an immediate expiry, and the unexpire brake trips: no further clock
+// restart is written this run (see holdFlag), since each one could expire
+// another user's password with no warning.
 func (r *runner) enforceFlag(a *account) error {
 	g := a.user.GUID
 	orig := a.user.PwdLastSet
@@ -321,13 +330,22 @@ func (r *runner) enforceFlag(a *account) error {
 
 	unexpireFailed := false
 	if !a.dec.NoReset {
+		if r.unexpireBrake {
+			return r.holdFlag(a, orig)
+		}
 		err := r.d.Dir.SetPwdLastSetNow(r.ctx, g)
 		if errors.Is(err, ad.ErrUnexpireFailed) {
 			// pwdLastSet is 0: the password is already expired, which is
 			// stricter than the grace period. Keep going so the account is
 			// still in the rotate group and on record, and raise an alert.
 			r.logf("audit: %s: unexpire_failed: %v", guidHex(g), err)
-			unexpireFailed = true
+			unexpireFailed, r.unexpireBrake = true, true
+			r.ldapErr = true
+			r.sum.Errors++
+			r.emit(events.EvEnforceFailed, max(a.dec.Severity, alertSeverity), map[string]string{
+				"user": a.user.SAM, "objectGUID": guidHex(g), "reason": "unexpire_failed", "outcome": "expired_now",
+				"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
+			})
 			err = nil
 		}
 		if err != nil {
@@ -368,13 +386,42 @@ func (r *runner) enforceFlag(a *account) error {
 	a.outcome = outApplied
 	r.sum.Flagged++
 	r.emitFlagged(a, f, evFlagged, nil)
-	if unexpireFailed {
-		r.emit(events.EvEnforceFailed, max(a.dec.Severity, alertSeverity), map[string]string{
-			"user": a.user.SAM, "objectGUID": guidHex(g), "reason": "unexpire_failed", "outcome": "expired_now",
-			"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
-		})
-	}
 	return nil
+}
+
+// heldSeverity is the severity of each held account's 1107: below the
+// email threshold, since the one 1200 unexpire_failed alert covers them.
+const heldSeverity = 5
+
+// holdFlag records a would-be flag the unexpire brake stopped: nothing is
+// written to the directory, the account is recorded as enforce_failed so
+// the next run retries it (as EnforceRetry, outside the breaker and the
+// backlog waves), and 1107 unexpire_brake (outcome deferred) is emitted
+// below alert severity.
+func (r *runner) holdFlag(a *account, orig int64) error {
+	r.held++
+	if err := r.markEnforceFailed(a, orig); err != nil {
+		return err
+	}
+	a.outcome, a.errCode = outDeferred, "unexpire_brake"
+	r.emit(events.EvEnforceFailed, heldSeverity, map[string]string{
+		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": "unexpire_brake", "outcome": outDeferred,
+		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
+	})
+	return nil
+}
+
+// emitUnexpireBrake raises one 1200 (severity 8) detail=unexpire_failed when
+// the unexpire brake tripped this run, with the number of flags it held.
+func (r *runner) emitUnexpireBrake() {
+	if !r.unexpireBrake {
+		return
+	}
+	r.sum.BreakerTripped = true
+	r.emit(events.EvCircuitBreaker, 0, map[string]string{
+		"detail": "unexpire_failed", "held": strconv.Itoa(r.held),
+		"mode": r.eventMode(true), "run_id": r.runID,
+	})
 }
 
 // enforceNoGrace expires a privileged account's password now (pwdLastSet =
@@ -509,6 +556,20 @@ func (r *runner) adopt(a *account) error {
 // account). A retry that fails again keeps its existing row.
 func (r *runner) enforceFailed(a *account, orig int64, code string) error {
 	a.outcome, a.errCode = outFailed, code
+	if err := r.markEnforceFailed(a, orig); err != nil {
+		return err
+	}
+	r.emit(events.EvEnforceFailed, a.dec.Severity, map[string]string{
+		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": code,
+		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
+	})
+	return nil
+}
+
+// markEnforceFailed records the account as enforce_failed in the ledger: a
+// new row, or an open row moved to enforce_failed. A row already
+// enforce_failed is kept.
+func (r *runner) markEnforceFailed(a *account, orig int64) error {
 	if a.flag == nil {
 		now := r.now()
 		f := state.Flag{GUID: a.user.GUID, SAM: a.user.SAM, FlaggedAt: now, OrigPwdLastSet: orig,
@@ -523,10 +584,6 @@ func (r *runner) enforceFailed(a *account, orig int64, code string) error {
 			return err
 		}
 	}
-	r.emit(events.EvEnforceFailed, a.dec.Severity, map[string]string{
-		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": code,
-		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
-	})
 	return nil
 }
 
