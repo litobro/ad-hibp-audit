@@ -2313,6 +2313,18 @@ func TestRunUnexpireBrake(t *testing.T) {
 	if s.Clean || s.Errors == 0 || s.Flagged != 2 {
 		t.Fatalf("summary = %+v", s)
 	}
+	heldEv := 0
+	for _, ev := range e.bus.byID(events.EvFlagged) {
+		if ev.Fields["detail"] == "unexpire_brake" {
+			if ev.Fields["outcome"] != "deferred" || ev.Fields["mode"] != "report-only" || ev.Severity >= 7 {
+				t.Fatalf("held 1100 = %+v", ev)
+			}
+			heldEv++
+		}
+	}
+	if heldEv != 2 {
+		t.Fatalf("%d held 1100 events, want 2", heldEv)
+	}
 	// Next run the held accounts are retried and flagged.
 	e.bus = &recBus{}
 	e.deps.Bus = e.bus

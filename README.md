@@ -320,9 +320,11 @@ Other rules worth knowing:
   and 1107 `unexpire_failed` is raised at severity 7. **The unexpire brake**
   then trips: for the rest of that run no further `0`-then-`-1` write is
   made, since each could expire another user's password with no warning.
-  The remaining would-be flags are recorded as enforcement failures (1107
-  `unexpire_brake`, `outcome=deferred`, severity 5) and retried the next
-  run; accounts already at `pwdLastSet = 0` or already expired are still
+  The remaining would-be flags write nothing: they are recorded as
+  enforcement failures and retried the next run, and their decision event
+  (1100, or 1107 for a retry) is sent as not applied (`mode=report-only`)
+  with `outcome=deferred` and `detail=unexpire_brake`, as for flags the
+  circuit breaker holds; accounts already at `pwdLastSet = 0` or already expired are still
   added to the rotate group. One 1200 `detail=unexpire_failed` (severity 8)
   gives the number held (`held`), and the run is not clean.
 - A user who changes the password to another breached one stays in the rotate

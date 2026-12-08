@@ -389,25 +389,19 @@ func (r *runner) enforceFlag(a *account) error {
 	return nil
 }
 
-// heldSeverity is the severity of each held account's 1107: below the
-// email threshold, since the one 1200 unexpire_failed alert covers them.
-const heldSeverity = 5
-
 // holdFlag records a would-be flag the unexpire brake stopped: nothing is
-// written to the directory, the account is recorded as enforce_failed so
-// the next run retries it (as EnforceRetry, outside the breaker and the
-// backlog waves), and 1107 unexpire_brake (outcome deferred) is emitted
-// below alert severity.
+// written to the directory, and the account is recorded as enforce_failed
+// so the next run retries it (as EnforceRetry, outside the breaker and the
+// backlog waves). Like a flag the circuit breaker holds, its decision event
+// is emitted as not applied (mode=report-only) with outcome=deferred and
+// detail=unexpire_brake; the one 1200 from emitUnexpireBrake is the alert.
 func (r *runner) holdFlag(a *account, orig int64) error {
 	r.held++
 	if err := r.markEnforceFailed(a, orig); err != nil {
 		return err
 	}
 	a.outcome, a.errCode = outDeferred, "unexpire_brake"
-	r.emit(events.EvEnforceFailed, heldSeverity, map[string]string{
-		"user": a.user.SAM, "objectGUID": guidHex(a.user.GUID), "reason": "unexpire_brake", "outcome": outDeferred,
-		"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
-	})
+	r.emitDecision(a, false, map[string]string{"outcome": outDeferred, "detail": "unexpire_brake"})
 	return nil
 }
 
