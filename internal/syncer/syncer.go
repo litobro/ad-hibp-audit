@@ -94,6 +94,10 @@ type Result struct {
 	PerGroup      map[string]GroupResult
 	Gaps          []ad.User
 	RecheckNeeded bool
+	// Unreadable lists the DNs of user objects skipped by the domain-wide
+	// read because their attributes could not be read (treated as non-user
+	// members, never removed).
+	Unreadable []string
 }
 
 type runner struct {
@@ -106,9 +110,10 @@ type runner struct {
 
 	// users is every user account in the domain, enabled or not, loaded
 	// once per run by allUsers. usersErr caches a failed load.
-	users    map[ad.GUID]ad.User
-	usersErr error
-	nonUser  int // direct members of shadow groups that are not users
+	users      map[ad.GUID]ad.User
+	usersErr   error
+	nonUser    int // direct members of shadow groups that are not users
+	unreadable []string
 }
 
 // Run syncs every shadow rule of dom. It writes nothing to AD when dryRun is
@@ -122,9 +127,10 @@ type runner struct {
 // when the ledger could not be read. An event that cannot be built is not
 // emitted; that is reported as an error only if no AD write happened, so a
 // caller never mistakes a run that changed AD for one that did nothing.
-func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, ledger FlagReader, bus Emitter, dryRun bool) (Result, error) {
+func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, ledger FlagReader, bus Emitter, dryRun bool) (res Result, err error) {
 	r := &runner{d: d, dom: dom, bus: bus, dry: dryRun}
-	res := Result{PerGroup: map[string]GroupResult{}}
+	res = Result{PerGroup: map[string]GroupResult{}}
+	defer func() { res.Unreadable = r.unreadable }()
 
 	objs, err := reg.Registry()
 	if err != nil {
@@ -448,7 +454,21 @@ func (r *runner) allUsers(ctx context.Context) (map[ad.GUID]ad.User, error) {
 		r.usersErr = errors.New("syncer: no domain name")
 		return nil, r.usersErr
 	}
-	list, err := r.d.SearchUsers(ctx, base, userFilter, false)
+	// This read only classifies group members and reports coverage gaps, so
+	// an object whose attributes the sync cannot read (for example a hidden
+	// Kerberos service object) is skipped rather than aborting every rule. A
+	// skipped object counts as a non-user member, which is never removed.
+	var list []ad.User
+	var err error
+	if sk, ok := r.d.(ad.UnreadableSkipper); ok {
+		var skipped []string
+		list, skipped, err = sk.SearchUsersSkipUnreadable(ctx, base, userFilter, false)
+		if err == nil {
+			r.unreadable = skipped
+		}
+	} else {
+		list, err = r.d.SearchUsers(ctx, base, userFilter, false)
+	}
 	if err != nil {
 		r.usersErr = err
 		return nil, err

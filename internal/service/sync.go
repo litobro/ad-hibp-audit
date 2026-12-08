@@ -209,6 +209,13 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	}
 
 	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr))
+	if n := len(res.Unreadable); n > 0 {
+		show := res.Unreadable
+		if n > 5 {
+			show = show[:5]
+		}
+		s.logf("sync: %d user object(s) with unreadable attributes skipped in the domain-wide read (left alone as non-user members): %s", n, strings.Join(show, "; "))
+	}
 	aborted := errors.Is(runErr, syncer.ErrAborted)
 
 	run := state.SyncRun{Started: started, Finished: s.Now(), Version: version.Version, Aborted: aborted}

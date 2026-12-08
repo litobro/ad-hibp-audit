@@ -754,3 +754,38 @@ func TestWouldBeMembersOf(t *testing.T) {
 	}
 	noWrites(t, e.f)
 }
+
+// skipDir reports some user objects as unreadable in the domain-wide read,
+// as a directory does for an object whose ACL hides userAccountControl
+// (found on a real domain: the hidden Kerberos object aborted every rule).
+type skipDir struct {
+	*dir
+	skipped []string
+}
+
+func (s *skipDir) SearchUsersSkipUnreadable(ctx context.Context, base, filter string, enabledOnly bool) ([]ad.User, []string, error) {
+	us, err := s.SearchUsers(ctx, base, filter, enabledOnly)
+	return us, s.skipped, err
+}
+
+func TestSyncSkipsUnreadableUsersInDomainWideRead(t *testing.T) {
+	e := newEnv(t)
+	alice := e.user("alice", staffOU, true)
+	hidden := ug(900) // a member the domain-wide read could not parse
+	e.f.AddMember(groupDN, hidden)
+	sd := &skipDir{dir: e.d, skipped: []string{"CN=hidden-kerberos,CN=Users,DC=corp,DC=contoso,DC=com"}}
+	res, err := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gr := res.PerGroup[groupCN]; gr.Aborted != "" || gr.Added != 1 {
+		t.Fatalf("group result %+v, want the rule to run", gr)
+	}
+	if len(res.Unreadable) != 1 {
+		t.Fatalf("Unreadable = %v", res.Unreadable)
+	}
+	m := e.members(t)
+	if !m[alice] || !m[hidden] {
+		t.Fatalf("members %v: alice must be added and the unreadable member left alone", m)
+	}
+}

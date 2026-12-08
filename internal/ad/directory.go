@@ -83,3 +83,11 @@ type Directory interface {
 	PDC(ctx context.Context) (string, error)
 	Close() error
 }
+
+// UnreadableSkipper is implemented by directories that can list users while
+// skipping entries whose attributes cannot be read (see
+// SearchUsersSkipUnreadable on the LDAP directory). Only informational reads
+// may use it.
+type UnreadableSkipper interface {
+	SearchUsersSkipUnreadable(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, []string, error)
+}

@@ -336,6 +336,36 @@ func entriesToUsers(es []*ldap.Entry) ([]User, error) {
 	return out, nil
 }
 
+// SearchUsersSkipUnreadable is SearchUsers for broad, informational reads
+// (domain-wide member classification and coverage): an entry whose
+// userAccountControl or pwdLastSet cannot be read or parsed, such as an
+// object whose ACL hides them from the reader, is skipped and its DN
+// returned instead of failing the whole search. Reads that decide group
+// membership must keep using SearchUsers, which fails closed.
+func (d *ldapDir) SearchUsersSkipUnreadable(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, []string, error) {
+	es, err := d.search(ctx, baseDN, ldap.ScopeWholeSubtree, userSearchFilter(filter, enabledOnly), userAttrs)
+	if err != nil {
+		return nil, nil, err
+	}
+	us, skipped := entriesToUsersSkipping(es)
+	return us, skipped, nil
+}
+
+// entriesToUsersSkipping converts what it can and returns the DNs it could not.
+func entriesToUsersSkipping(es []*ldap.Entry) ([]User, []string) {
+	out := make([]User, 0, len(es))
+	var skipped []string
+	for _, e := range es {
+		u, err := entryToUser(e)
+		if err != nil {
+			skipped = append(skipped, e.DN)
+			continue
+		}
+		out = append(out, u)
+	}
+	return out, skipped
+}
+
 func (d *ldapDir) SearchUsers(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, error) {
 	es, err := d.search(ctx, baseDN, ldap.ScopeWholeSubtree, userSearchFilter(filter, enabledOnly), userAttrs)
 	if err != nil {
