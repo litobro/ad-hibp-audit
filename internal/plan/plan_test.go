@@ -872,3 +872,45 @@ func TestCheckAdminFolder(t *testing.T) {
 		t.Error("reparse parent passed")
 	}
 }
+
+// A v1 install names its PSOs freely (import-v1 reports "adopt pso <name>"):
+// an unregistered PSO that already applies to the role's group is adopted,
+// whatever its name, instead of a second PSO being created beside it.
+func TestPlanAdoptsUnregisteredPSOAppliedToGroup(t *testing.T) {
+	e := newEnv(t)
+	f := e.ad
+	f.AddGroupNamed("PSO-Rotate", usersCN)
+	_, rot := e.cfg.Domain().ResolvedPolicies()
+	f.AddPSO("Legacy-Rotate", psoSettings(rot), "CN=PSO-Rotate,"+usersCN)
+	p := e.build(t)
+	if c := find(p, "pso", "adopt", "Legacy-Rotate"); c == nil {
+		t.Fatalf("Legacy-Rotate not adopted: %+v", p.Changes)
+	}
+	if c := find(p, "pso", "create", "PSO-Rotate"); c != nil {
+		t.Fatalf("a second rotate PSO would be created: %+v", c)
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(f.AdminCalls, "create-pso:PSO-Rotate") {
+		t.Fatalf("rotate PSO recreated: %v", f.AdminCalls)
+	}
+	if got := e.build(t); len(got.Changes) != 0 {
+		t.Fatalf("plan after apply: %+v", got.Changes)
+	}
+}
+
+func TestPlanRefusesTwoUnregisteredPSOsOnGroup(t *testing.T) {
+	e := newEnv(t)
+	f := e.ad
+	f.AddGroupNamed("PSO-Rotate", usersCN)
+	_, rot := e.cfg.Domain().ResolvedPolicies()
+	s := psoSettings(rot)
+	f.AddPSO("Old-A", s, "CN=PSO-Rotate,"+usersCN)
+	s.Precedence++
+	f.AddPSO("Old-B", s, "CN=PSO-Rotate,"+usersCN)
+	_, err := Build(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host)
+	if err == nil || !strings.Contains(err.Error(), "Old-A") || !strings.Contains(err.Error(), "Old-B") {
+		t.Fatalf("err = %v, want both PSOs named", err)
+	}
+}
