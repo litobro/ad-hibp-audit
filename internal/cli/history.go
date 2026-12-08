@@ -29,13 +29,30 @@ func Diff(args []string, out, errOut io.Writer) int { return runDiff(args, defau
 // Show runs `adhibp show`.
 func Show(args []string, out, errOut io.Writer) int { return runShow(args, defaultEnv(out, errOut)) }
 
-// ledgerRecorded are admin actions that audit.db also records (mode_history
-// and exceptions).
-var ledgerRecorded = map[string]bool{"enforce_on": true, "enforce_off": true, "enforce_auto": true, "exception_add": true}
+// ledgerKind says which audit.db table also records an admin action.
+var ledgerKind = map[string]string{"enforce_on": "mode", "enforce_off": "mode", "enforce_auto": "mode", "exception_add": "exception"}
 
 type histRow struct {
 	id, caller, kind, reason, build string
 	at                              time.Time
+	// For audit.db rows: the table and the raw values an admin_actions row
+	// is matched against.
+	ledger, rawCaller, rawReason string
+}
+
+// absorbs reports whether ledger row l is the audit.db copy of admin action
+// x: same table, same reason, within 5 s, and for mode changes the same
+// caller. (An exception's owner is the risk owner named on the command line,
+// not the caller, so exceptions match on reason and time only.)
+func absorbs(l histRow, x state.AdminAction) bool {
+	if l.ledger == "" || l.ledger != ledgerKind[x.Action] || l.rawReason != x.Reason {
+		return false
+	}
+	if l.ledger == "mode" && l.rawCaller != x.Caller {
+		return false
+	}
+	d := l.at.Sub(x.At)
+	return d >= -5*time.Second && d <= 5*time.Second
 }
 
 // oneLine keeps a free-text field from breaking the table.
@@ -86,7 +103,7 @@ func runHistory(args []string, e *env) int {
 			kind += "*"
 			baseline = true
 		}
-		rows = append(rows, histRow{strconv.FormatInt(v.ID, 10), v.Caller, kind, v.Reason, v.ExeVersion, v.AppliedAt})
+		rows = append(rows, histRow{strconv.FormatInt(v.ID, 10), v.Caller, kind, v.Reason, v.ExeVersion, v.AppliedAt, "", "", ""})
 	}
 	if all {
 		xs, err := reg.AdminActions()
@@ -97,13 +114,21 @@ func runHistory(args []string, e *env) int {
 		if lerr != nil {
 			fmt.Fprintf(e.errOut, "history: enforcement mode changes and exceptions omitted: %v\n", lerr)
 		}
+		used := make([]bool, len(more))
 		for _, x := range xs {
-			// The ledger rows are the richer copy of these actions; keep the
-			// admin_actions rows only when the ledger could not be read.
-			if lerr == nil && ledgerRecorded[x.Action] {
+			// A ledger row is the richer copy of the admin action that made
+			// it; each absorbs at most one. Unmatched admin rows always show.
+			dup := false
+			for i, l := range more {
+				if !used[i] && absorbs(l, x) {
+					used[i], dup = true, true
+					break
+				}
+			}
+			if dup {
 				continue
 			}
-			rows = append(rows, histRow{"-", x.Caller, x.Action, x.Reason, x.ExeVersion, x.At})
+			rows = append(rows, histRow{"-", x.Caller, x.Action, x.Reason, x.ExeVersion, x.At, "", "", ""})
 		}
 		rows = append(rows, more...)
 	}
@@ -146,7 +171,7 @@ func (c *common) ledgerRows() ([]histRow, error) {
 		return nil, err
 	}
 	for _, m := range ms {
-		rows = append(rows, histRow{"-", m.By, "enforce", string(m.Mode) + ": " + m.Reason, "", m.At})
+		rows = append(rows, histRow{"-", m.By, "enforce", string(m.Mode) + ": " + m.Reason, "", m.At, "mode", m.By, m.Reason})
 	}
 	xs, err := db.AllExceptions()
 	if err != nil {
@@ -157,7 +182,7 @@ func (c *common) ledgerRows() ([]histRow, error) {
 		if x.SAM != "" {
 			reason = x.SAM + ": " + reason
 		}
-		rows = append(rows, histRow{"-", x.Owner, "exception", reason, "", x.Created})
+		rows = append(rows, histRow{"-", x.Owner, "exception", reason, "", x.Created, "exception", x.Owner, x.Reason})
 	}
 	return rows, nil
 }

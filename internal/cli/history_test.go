@@ -46,7 +46,7 @@ func TestHistoryAllMergesModeChanges(t *testing.T) {
 		t.Fatalf("apply: %s", h.err.String())
 	}
 	h.newLedger().Close()
-	h.now = time.Now().Add(-time.Minute)
+	h.now = time.Now()
 	h.reset()
 	if code := runEnforce([]string{"on", "-m", "go live", "--root", h.root}, h.e); code != 0 {
 		t.Fatalf("enforce: %s", h.err.String())
@@ -153,5 +153,53 @@ func TestHistoryAllKeepsAdminActionsWithoutLedger(t *testing.T) {
 	code, out := h.cmdOut(runHistory, "--all")
 	if code != 0 || !strings.Contains(out, "enforce_on") || !strings.Contains(h.err.String(), "omitted") {
 		t.Fatalf("exit %d out %q err %q", code, out, h.err.String())
+	}
+}
+
+func TestHistoryAllDedupsExceptionAdd(t *testing.T) {
+	h := installed(t)
+	h.now = time.Now()
+	h.newLedger().Close()
+	h.addUser("alice", 1)
+	if code := runException(h.sargs("add", "alice", "--owner", "ops", "--reason", "legacy app", "--expires", "90d"), h.e); code != 0 {
+		t.Fatalf("add: %s", h.err.String())
+	}
+	_, out := h.cmdOut(runHistory, "--all")
+	if n := strings.Count(out, "legacy app"); n != 1 || strings.Contains(out, "exception_add") {
+		t.Fatalf("want one exception row:\n%s", out)
+	}
+}
+
+func TestHistoryAllKeepsAddAfterRemove(t *testing.T) {
+	h := installed(t)
+	h.now = time.Now()
+	h.newLedger().Close()
+	h.addUser("alice", 1)
+	if code := runException(h.sargs("add", "alice", "--owner", "ops", "--reason", "legacy app", "--expires", "90d"), h.e); code != 0 {
+		t.Fatalf("add: %s", h.err.String())
+	}
+	if code := runException(h.sargs("remove", "alice", "-m", "retired"), h.e); code != 0 {
+		t.Fatalf("remove: %s", h.err.String())
+	}
+	_, out := h.cmdOut(runHistory, "--all")
+	if !strings.Contains(out, "exception_add") || !strings.Contains(out, "exception_remove") {
+		t.Fatalf("add or remove row lost:\n%s", out)
+	}
+}
+
+func TestHistoryAllKeepsEnforceRowAfterLedgerReset(t *testing.T) {
+	h := installed(t)
+	h.now = time.Now()
+	h.newLedger().Close()
+	if code := runEnforce([]string{"on", "-m", "go live", "--root", h.root}, h.e); code != 0 {
+		t.Fatalf("enforce: %s", h.err.String())
+	}
+	if err := os.Remove(h.paths().AuditDB()); err != nil {
+		t.Fatal(err)
+	}
+	h.newLedger().Close() // fresh ledger: its mode_history is empty
+	_, out := h.cmdOut(runHistory, "--all")
+	if !strings.Contains(out, "enforce_on") {
+		t.Fatalf("admin row hidden:\n%s", out)
 	}
 }
