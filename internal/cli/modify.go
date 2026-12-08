@@ -116,6 +116,7 @@ type modifier struct {
 	cfg    *config.Config
 	fields map[string]modField
 	latest map[string]string // accepted answers, for the baseline/rotate cross-check
+	orig   map[string]string // the config's current values, normalised
 	psos   []ad.PSOInfo
 	psoErr error
 	psoOK  bool
@@ -127,8 +128,13 @@ func (m *modifier) validate(key, value string) error {
 		return fmt.Errorf("unknown setting %q", key)
 	}
 	v := normAnswer(f, value)
-	if err := m.check(f, v); err != nil {
-		return err
+	// An unchanged answer is accepted as it is: what it names may have
+	// gone from the directory since (a deleted OU), and modify must still
+	// let the operator change everything else. It is not written either.
+	if o, ok := m.orig[key]; !ok || v != o {
+		if err := m.check(f, v); err != nil {
+			return err
+		}
 	}
 	m.latest[key] = v
 	return nil
@@ -245,9 +251,9 @@ func runModify(c *common, e *env) int {
 	}
 	defer adm.Close()
 
-	m := &modifier{ctx: ctx, adm: adm, cfg: cfg, fields: map[string]modField{}, latest: map[string]string{}}
-	var fields []wizard.Field
 	orig := map[string]string{}
+	m := &modifier{ctx: ctx, adm: adm, cfg: cfg, fields: map[string]modField{}, latest: map[string]string{}, orig: orig}
+	var fields []wizard.Field
 	for _, f := range modFields {
 		if !config.CanSet(raw, f.Path) {
 			continue // the config has no such section (for example no syslog)

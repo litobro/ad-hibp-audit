@@ -180,3 +180,24 @@ func TestModifyUsageErrors(t *testing.T) {
 		t.Fatalf("with --domain: exit %d", code)
 	}
 }
+
+// An answer left as it was is not checked again: an OU deleted from the
+// directory since must not keep the operator from changing anything else.
+func TestModifyAcceptsUnchangedAnswer(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.RemoveOU(staffOU)
+	verrs, _ := h.scriptWizard(map[string]string{
+		"domains[0].shadow[0].include": staffOU, // Enter on the current value
+		"domains[0].dc.replicate":      "dc7.corp.contoso.com",
+	})
+	if code := h.modify("-m", "pin replication DC"); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if len(*verrs) != 0 {
+		t.Fatalf("validate errors %v", *verrs)
+	}
+	if v, _ := os.ReadFile(h.paths().Config()); !strings.Contains(string(v), "replicate: dc7.corp.contoso.com") || !strings.Contains(string(v), staffOU) {
+		t.Fatalf("not written:\n%s", v)
+	}
+}

@@ -84,6 +84,14 @@ func (f *FakeAdmin) AddOU(dn string) GUID {
 	return g
 }
 
+// RemoveOU deletes an OU added with AddOU, as if it were deleted from the
+// directory.
+func (f *FakeAdmin) RemoveOU(dn string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.ous, strings.ToLower(dn))
+}
+
 // AddGroupNamed creates a group (CN = sAMAccountName = name) under parent
 // and gives it a SID.
 func (f *FakeAdmin) AddGroupNamed(name, parent string) GUID {
