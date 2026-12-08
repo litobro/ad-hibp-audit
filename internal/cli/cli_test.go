@@ -46,7 +46,10 @@ type harness struct {
 	pipe       *service.Handler
 	pipeDown   int // dial failures left before the pipe answers
 	syncStarts int
-	// syncRestarts counts restartSync calls; restartErr is what they return.
+	// syncStopped makes the fake adhibp-sync stopped: restartSync then
+	// restarts nothing. syncRestarts counts restarts of the running
+	// service; restartErr is what they return.
+	syncStopped  bool
 	syncRestarts int
 	restartErr   error
 }
@@ -78,9 +81,12 @@ func newHarness(t *testing.T) *harness {
 		isTTY:      func() bool { return false },
 		startSync:  func(context.Context) error { h.syncStarts++; h.pipeDown = 0; return nil },
 		sleep:      func(time.Duration) {},
-		restartSync: func(context.Context) error {
+		restartSync: func(context.Context) (bool, error) {
+			if h.syncStopped {
+				return false, nil
+			}
 			h.syncRestarts++
-			return h.restartErr
+			return h.restartErr == nil, h.restartErr
 		},
 		dialPipe: func() (io.ReadWriteCloser, error) {
 			if h.pipe == nil || h.pipeDown > 0 {

@@ -81,9 +81,6 @@ func runApply(args []string, e *env) int {
 		fmt.Fprintf(e.out, "wrote %s (%d changes); it changes nothing until run\n", ps1, len(p.Changes))
 		return 0
 	}
-	// An install made before history existed records its config as a
-	// baseline first, when it matches the live state.
-	e.maybeBaseline(reg, p, raw, hash)
 	// The plan applied is the same as p (ApplyWith refuses otherwise), so
 	// p says whether this apply discards service data files.
 	resets := len(p.ResetsLedger()) > 0
@@ -102,6 +99,13 @@ func runApply(args []string, e *env) int {
 		return e.finish("apply", hintRegistry(err))
 	}
 	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
+	// An install made before history existed records its config as a
+	// baseline, only now that ApplyWith has checked the plan (a saved one
+	// may be stale) and only when it changed nothing: with changes, this
+	// apply's own version is version 1.
+	if len(p.Changes) == 0 {
+		e.maybeBaseline(reg, p, raw, hash)
+	}
 	// Record the bytes whose hash apply checked, then emit 1900 with the
 	// version (none when nothing was written).
 	id, recErr := e.recordApplied(ctx, reg, applied{kind: "apply", reason: reason, raw: raw, sha: hash, p: p})

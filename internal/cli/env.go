@@ -50,9 +50,10 @@ type env struct {
 	// startAudit and startSync start the services through the SCM.
 	startAudit func(ctx context.Context) error
 	startSync  func(ctx context.Context) error
-	// restartSync stops adhibp-sync (if running) and starts it again, so it
-	// reads an applied config. apply never restarts the audit service.
-	restartSync func(ctx context.Context) error
+	// restartSync restarts adhibp-sync only if it is running (stop, then
+	// start), so it reads an applied config; a stopped service is left
+	// stopped and restarted is false. apply never restarts the audit service.
+	restartSync func(ctx context.Context) (restarted bool, err error)
 	// sleep waits between pipe retries.
 	sleep    func(time.Duration)
 	startErr error // set when startAudit failed (so run withdraws its override)

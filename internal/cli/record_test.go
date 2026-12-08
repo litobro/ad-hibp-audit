@@ -287,7 +287,12 @@ func (h *harness) seedRegistry() {
 	if code := h.apply("first install"); code != 0 {
 		h.t.Fatalf("apply: exit %d: %s", code, h.err.String())
 	}
-	// Drop the history apply just wrote, keeping the objects.
+	h.dropHistory()
+}
+
+// dropHistory deletes every config version, keeping the objects.
+func (h *harness) dropHistory() {
+	h.t.Helper()
 	db, err := sql.Open("sqlite", "file:"+plan.ApplyDBPath(h.root))
 	if err != nil {
 		h.t.Fatal(err)
@@ -393,5 +398,75 @@ func TestAdminActionWritesHistoryRow(t *testing.T) {
 	h.e.adminAction("unflag", "again")
 	if h.event(events.EvAdminAction) == nil || h.err.Len() != 0 {
 		t.Fatalf("events %v stderr %q", h.ids(), h.err.String())
+	}
+}
+
+// A saved zero-change plan made before history existed must not become a
+// baseline when apply then refuses it as stale.
+func TestStalePlanFileWritesNoBaseline(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	h.seedRegistry()
+	planFile := filepath.Join(t.TempDir(), "plan.json")
+	h.reset()
+	if code := runPlan(h.args("-out", planFile), h.e); code != 0 {
+		t.Fatalf("plan: exit %d: %s", code, h.err.String())
+	}
+	h.dropHistory() // plan recorded a baseline from its fresh plan; start over
+	h.editConfig("grace_days: 14", "grace_days: 21")
+	h.reset()
+	if code := runApply(h.args(planFile, "-m", "stale"), h.e); code == 0 {
+		t.Fatal("a stale plan was applied")
+	}
+	if !strings.Contains(h.err.String(), "run plan again") {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+	if vs := h.versions(); len(vs) != 0 {
+		t.Fatalf("stale plan wrote versions %+v", vs)
+	}
+}
+
+// A stopped adhibp-sync is not started: it reads the new config when it
+// starts, and the apply succeeds.
+func TestApplyDoesNotStartStoppedSync(t *testing.T) {
+	h := newHarness(t)
+	h.syncStopped = true
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	if code := h.apply("first install"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.out.String(), "adhibp-sync is not running; it reads the new config when it starts") ||
+		strings.Contains(h.out.String(), "restarted adhibp-sync") {
+		t.Fatalf("output:\n%s", h.out.String())
+	}
+	h.editConfig("replicate: nearest", "replicate: dc7.corp.contoso.com")
+	if code := h.apply("replicate from dc7"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	if h.syncRestarts != 0 || h.syncStarts != 0 || len(h.versions()) != 2 {
+		t.Fatalf("restarts %d starts %d", h.syncRestarts, h.syncStarts)
+	}
+	if !strings.Contains(h.out.String(), "adhibp-sync is not running; it reads the new config when it starts") {
+		t.Fatalf("output:\n%s", h.out.String())
+	}
+}
+
+// apply records the baseline after a zero-change apply has been checked.
+func TestBaselineRecordedByApply(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	h.seedRegistry()
+	if code := h.apply("upgrade check"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	vs := h.versions()
+	if len(vs) != 1 || !vs[0].Baseline || vs[0].Reason != "baseline (recorded at upgrade)" {
+		t.Fatalf("versions %+v", vs)
+	}
+	if !strings.Contains(h.out.String(), "no changes; config matches version 1") {
+		t.Fatalf("output:\n%s", h.out.String())
 	}
 }

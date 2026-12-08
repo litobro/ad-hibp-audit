@@ -60,7 +60,7 @@ func keyPaths(changes []config.KeyChange) string {
 const auditNextStart = "the audit service reads the new config at its next start; a running audit finishes with the old one"
 
 // recordApplied writes the config version for a successful apply and
-// restarts adhibp-sync when a key it reads changed. It returns the new
+// restarts adhibp-sync, if it is running, when a key it reads changed. It returns the new
 // version's id, or 0 when nothing was written. A history that is not
 // available (the registry still held, or admin\ missing) is retried once
 // and then reported on stderr without failing the apply. A failed restart
@@ -110,9 +110,16 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 		fmt.Fprintln(e.out, auditNextStart)
 	}
 	if restart {
-		if err := e.restartSync(ctx); err != nil {
+		// Only a running adhibp-sync is restarted; a stopped one is left
+		// stopped (first install: apply, then start the services).
+		restarted, err := e.restartSync(ctx)
+		if err != nil {
 			fmt.Fprintf(e.errOut, "adhibp-sync was not restarted: %v\nhint: start it with: sc start adhibp-sync\n", err)
 			return id, fmt.Errorf("restart adhibp-sync: %w", err)
+		}
+		if !restarted {
+			fmt.Fprintln(e.out, "adhibp-sync is not running; it reads the new config when it starts")
+			return id, nil
 		}
 		reads := "every key; no earlier version to compare"
 		if have {
@@ -168,7 +175,7 @@ func sayConfigDiffers(w io.Writer, reg *plan.ApplyRegistry, p *plan.Plan, raw []
 	fmt.Fprintf(w, "\n%sconfig differs from version %d in: %s\n", prefix, latest.ID, keyPaths(changes))
 	fx := effectsOf(changes)
 	if len(fx.syncPaths) > 0 {
-		fmt.Fprintf(w, "  apply restarts adhibp-sync (it reads: %s)\n", strings.Join(fx.syncPaths, ", "))
+		fmt.Fprintf(w, "  apply restarts adhibp-sync if it is running (it reads: %s)\n", strings.Join(fx.syncPaths, ", "))
 	}
 	if fx.auditChanged {
 		fmt.Fprintf(w, "  %s\n", auditNextStart)
