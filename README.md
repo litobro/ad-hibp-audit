@@ -180,8 +180,8 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `show N` | Prints the config as it was in version N. |
 | `rollback N -m <reason> [--discard-edits] [--yes]` | Returns the config to version N: shows the plan, asks to confirm, then applies it and records a new version of kind `rollback`. `--discard-edits` replaces edits to `adhibp.yaml` that were not applied; without it, such edits stop the rollback. |
 | `version` | Prints the version, commit and build date. |
-| `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. |
-| `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once the previous build's `plan` accepts the current state. If it does not (newer database schema or config keys), the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. It also recovers an install whose exe is missing while `.prev` exists. |
+| `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. |
+| `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once no database (`apply.db`, `state.db`, `audit.db`) is at a higher schema than its copy in the snapshot taken before the upgrade from that build (`admin\upgrade-<previous version>\`) and the previous build's `plan` accepts the current state. If either fails because of a newer database schema or config keys, the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. A `plan` failure for any other reason (the directory unreachable, say) is shown with its first line: fix it and retry. Rolling back to a build from before config history always needs `--restore-snapshot`: its `apply.db` has no history tables, the new build adds them, and the old build refuses a schema newer than its own. It also recovers an install whose exe is missing while `.prev` exists. |
 | `service sync\|audit` | The service entry points. `apply` configures the services to run these; you do not run them by hand. |
 
 Notes on specific commands:
@@ -501,7 +501,7 @@ Under `C:\ProgramData\adhibp\`:
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |
 | `admin\apply.db` | What `apply` created or adopted, for `plan` and `uninstall --plan`. Administrators and SYSTEM only. If it is lost, `plan` re-adopts the ledger files that pass the trust checks (see `--reset-ledger`). |
-| `admin\apply.db` (tables `config_versions`, `admin_actions`) | Also holds the config history: every config version `apply` or `rollback` recorded (with the exact YAML) and a record of each admin action. `history`, `diff`, `show` and `rollback` read them. |
+| `admin\apply.db` (tables `config_versions`, `admin_actions`) | Also holds the config history: every config version `apply` or `rollback` recorded (with the exact YAML) and a record of each admin action. `history`, `diff`, `show` and `rollback` read them. Only recording a config version (`apply`, `rollback`, `plan`'s baseline) adds these tables to an older `apply.db`; reading history and noting admin actions never change its schema, so admin actions before the first such record are in event 1900 only. |
 | `admin\upgrade-<version>\` | Copy of `apply.db`, `state.db`, `audit.db` (with any `-wal`/`-shm`) and `adhibp.yaml` taken by `upgrade` while the services were stopped, named for the build it replaced. Administrators only. |
 | `admin\rollback-<version>\` | The state in place before `upgrade --rollback --restore-snapshot` replaced it, named for the build that was installed. |
 | `adhibp.exe.prev` | In the install folder: the build `upgrade` replaced (or `upgrade --rollback` swapped out). |
@@ -625,9 +625,11 @@ go vet ./...
 make windows
 ```
 
-`make windows` stamps the version (from `git describe`), commit and build
-date into `adhibp.exe`. An unstamped build reports `dev`, and `upgrade` refuses
-it without `--allow-dev`.
+`make windows` stamps the version (from `git describe`, matching only
+`vX.Y.Z` tags), commit and build date into `adhibp.exe`. Tag the release
+commit first, for example `git tag v2.1.0`, then run `make windows`; a commit
+after the tag builds as `v2.1.0-3-g<commit>`. With no such tag the build is
+stamped `dev`, and `upgrade` refuses it without `--allow-dev`.
 
 The module is `github.com/litobro/ad-hibp-audit`. The binary is `adhibp`.
 

@@ -479,14 +479,18 @@ checks 3 and 5, not production): config history, rollback to an earlier
 version and the exe upgrade with its rollbacks. Run it after check 3 and
 before the teardown in check 5, or on any test host with a working install.
 Use a throwaway reason text; do not put user names in it. You need two
-builds: the one installed (`OLD.exe`) and a newer stamped one (`NEW.exe`,
-from `make windows`; an unstamped `dev` build is refused). Copy `NEW.exe`
-somewhere outside the install folder.
+builds: the one installed (`OLD.exe`) and a newer stamped one (`NEW.exe`).
+Build `NEW.exe` by tagging the release commit with its version first
+(`git tag vX.Y.Z`), then `make windows`: the stamp comes from the newest
+`vX.Y.Z` tag, and without one the build is `dev`, which `upgrade` refuses.
+Copy `NEW.exe` somewhere outside the install folder.
 
 ### Steps
 
-1. `adhibp version` on `NEW.exe` prints a semantic version, the commit and
-   the build date. A build made without `make windows` prints `dev`.
+1. `adhibp version` on `NEW.exe` prints a semantic version (the tag, or
+   `vX.Y.Z-N-g<commit>` for a commit after it), the commit and the build
+   date. A build made without `make windows`, or with no `vX.Y.Z` tag,
+   prints `dev`.
 2. `adhibp upgrade NEW.exe -m "check 7"`. It prints both versions and the
    SHA-256 and asks to confirm. Then: the services stop, the folder
    `admin\upgrade-<old version>\` appears with the databases and
@@ -497,7 +501,8 @@ somewhere outside the install folder.
    baseline: `adhibp history` lists version 1 as `apply*` (the `*` marks a
    baseline recorded for an install made before history existed).
 3. Change a setting that only the sync reads, for example
-   `adhibp init --modify -m "check 7"` and change `dc.replicate`, then `adhibp
+   `adhibp init --modify -m "check 7"` and change `schedule.hashes` (the
+   time of the nightly hash refresh), then `adhibp
    plan` and `adhibp apply -m "check 7 settings"`. `adhibp history` shows
    version 2 with the new build, `apply` says it restarted `adhibp-sync` (it
    restarts it only if it was running), and `adhibp diff 1 2` shows exactly one
@@ -509,7 +514,11 @@ somewhere outside the install folder.
    answers on the status pipe (`adhibp status`, or `version` of the installed
    exe), 1931 with `detail=manual` is in the log, and `adhibp.exe.prev` now
    holds the newer build. Upgrade again with `NEW.exe` to leave the host on
-   it.
+   it. If `OLD.exe` predates config history, this step is refused instead:
+   step 2's `plan` added the history tables to `apply.db`, so it is at a
+   higher schema than in `admin\upgrade-<old version>\`. The message says
+   so; run it again with `--restore-snapshot` (it lists what is lost) and
+   check the same things.
 6. The automatic rollback inside `upgrade` (the new build fails to start,
    does not answer, or reports the wrong version) is covered by unit tests
    and is **not** forced on the host. If an upgrade fails on its own during
