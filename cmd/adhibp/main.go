@@ -36,7 +36,7 @@ var commands = map[string]subcommand{
 }
 
 func cmdVersion(_ []string, out, _ io.Writer) int {
-	fmt.Fprintln(out, version.Version)
+	fmt.Fprintln(out, version.String())
 	return 0
 }
 

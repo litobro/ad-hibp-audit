@@ -586,8 +586,12 @@ build trust before you enforce.
 ```
 go test ./... -count=1
 go vet ./...
-GOOS=windows go build -o adhibp.exe ./cmd/adhibp
+make windows
 ```
+
+`make windows` stamps the version (from `git describe`), commit and build
+date into `adhibp.exe`. An unstamped build reports `dev`, and `upgrade` refuses
+it without `--allow-dev`.
 
 The module is `github.com/litobro/ad-hibp-audit`. The binary is `adhibp`.
 

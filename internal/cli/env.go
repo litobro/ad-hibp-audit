@@ -16,6 +16,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
 // env holds everything a command touches outside its own arguments, so tests
@@ -171,7 +172,7 @@ func needReason(reason string) (string, error) {
 // failure to build or deliver the event is reported on stderr and never
 // aborts the command.
 func (e *env) adminAction(action, reason string, kv ...string) {
-	f := map[string]string{"caller": e.caller(), "action": action}
+	f := map[string]string{"caller": e.caller(), "action": action, "version": version.Version}
 	if reason != "" {
 		f["reason"] = reason
 	}

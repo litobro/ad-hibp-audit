@@ -22,6 +22,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
 const (
@@ -1256,5 +1257,35 @@ func TestStatusAndDoctorShowReplicationDC(t *testing.T) {
 	h.reset()
 	if code := runDoctorReplDC(h.args(), h.e); code != 1 || !strings.Contains(h.out.String(), "dc1.corp.contoso.com") || !strings.Contains(h.out.String(), "no site") {
 		t.Fatalf("doctor fallback exit %d:\n%s", code, h.out.String())
+	}
+}
+
+func TestAdminActionCarriesVersion(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.newLedger().Close()
+	if code := runEnforce(h.sargs("on", "-m", "cutover approved"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	e1900 := h.event(events.EvAdminAction)
+	if e1900 == nil {
+		t.Fatalf("events = %v", h.ids())
+	}
+	if got := e1900.Fields["version"]; got != version.Version {
+		t.Fatalf("1900 version = %q, want %q", got, version.Version)
+	}
+}
+
+func TestStatusFirstLineIsCLIVersion(t *testing.T) {
+	h := newHarness(t)
+	h.pipe = &service.Handler{Status: func(context.Context) service.Status {
+		return service.Status{Version: "test", Now: h.now}
+	}}
+	if code := runStatus(h.args(), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	first := strings.SplitN(h.out.String(), "\n", 2)[0]
+	if want := "cli: " + version.String(); first != want {
+		t.Fatalf("first line = %q, want %q", first, want)
 	}
 }

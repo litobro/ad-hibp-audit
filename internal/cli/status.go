@@ -11,6 +11,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
 // ask sends one request to the status pipe and returns the response.
@@ -60,6 +61,7 @@ func runStatus(args []string, e *env) int {
 	if len(pos) > 1 {
 		return e.finish("status", usagef("%s", statusHelp))
 	}
+	fmt.Fprintf(e.out, "cli: %s\n", version.String())
 	if len(pos) == 1 {
 		return e.statusUser(&c, pos[0])
 	}

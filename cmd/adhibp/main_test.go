@@ -19,13 +19,13 @@ func TestRunUnknownCommand(t *testing.T) {
 	}
 }
 
-func TestRunVersion(t *testing.T) {
+func TestVersionCommand(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"version"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (stderr=%q)", code, stderr.String())
 	}
-	if got, want := strings.TrimSpace(stdout.String()), version.Version; got != want {
+	if got, want := strings.TrimSpace(stdout.String()), version.String(); got != want {
 		t.Fatalf("stdout = %q, want %q", got, want)
 	}
 }
