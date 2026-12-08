@@ -390,6 +390,8 @@ Email: a daily digest (counts, report-only lists, coverage gaps, store age, age 
 3. Hardening checks: `recommend` / `--fix`, including the Windows expiry-prompt GPO check against `grace_days`.
 4. Extras: `import-list` for known-compromised account lists, optional user email, filter, top-N and online hash modes, and XOAUTH2 SMTP. Later still: setting an Entra user risk level for flagged accounts.
 
+5. Per-class handling instead of enforcement: some OUs or account classes, such as service accounts, must not get forced rotation. A breached account in such a class gets a **notification** instead: an email to a configured address for manual review, or a ticket raised automatically by emailing the service desk (one per account, with owner/description, OU, password age and last logon, never the password or hash). Configurable per shadow rule or OU, for example `handling: enforce | notify | ticket` with a recipient, re-notified on a schedule until the password changes, and tracked in the ledger as an open item rather than a flag. Typical first users are OUs that hold service or device accounts.
+
 ## 13. Decisions this design depends on
 
 All 19 decisions recorded on 2026-12-04, plus the grace-period method (4.4) and the identity model (4.2, option A). Calls made by the designer rather than the author are marked here:
