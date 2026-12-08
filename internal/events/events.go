@@ -86,10 +86,11 @@ type Event struct {
 var hexRun = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
 
 // hexAllowed are the fields allowed to carry 32 or more hex characters:
-// objectGUID holds an undashed GUID, and user holds the account name as
-// the directory returns it (a service account may be named after a GUID).
-// Neither is ever derived from a password hash.
-var hexAllowed = map[string]bool{"objectGUID": true, "user": true}
+// objectGUID holds an undashed GUID, user holds the account name as the
+// directory returns it (a service account may be named after a GUID), and
+// config_sha256 and sha256 hold the SHA-256 of a config or exe file. None is
+// ever derived from a password hash.
+var hexAllowed = map[string]bool{"objectGUID": true, "user": true, "config_sha256": true, "sha256": true}
 
 // New builds an event with the name and severity from the table and the
 // current UTC time. It returns an error (it does not panic) for an unknown

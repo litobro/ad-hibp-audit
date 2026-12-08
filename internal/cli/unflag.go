@@ -32,7 +32,7 @@ func runUnflag(args []string, e *env) int {
 		return e.finish("unflag", err)
 	}
 	ctx := context.Background()
-	cfg, _, err := c.loadConfig()
+	cfg, _, _, err := c.loadConfig()
 	if err != nil {
 		return e.finish("unflag", err)
 	}

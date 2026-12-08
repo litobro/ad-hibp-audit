@@ -36,7 +36,7 @@ func runRun(args []string, e *env) int {
 	if err != nil {
 		return e.finish("run", err)
 	}
-	cfg, _, err := c.loadConfig()
+	cfg, _, _, err := c.loadConfig()
 	if err != nil {
 		return e.finish("run", err)
 	}

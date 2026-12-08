@@ -50,6 +50,9 @@ type env struct {
 	// startAudit and startSync start the services through the SCM.
 	startAudit func(ctx context.Context) error
 	startSync  func(ctx context.Context) error
+	// restartSync stops adhibp-sync (if running) and starts it again, so it
+	// reads an applied config. apply never restarts the audit service.
+	restartSync func(ctx context.Context) error
 	// sleep waits between pipe retries.
 	sleep    func(time.Duration)
 	startErr error // set when startAudit failed (so run withdraws its override)
@@ -63,21 +66,22 @@ type env struct {
 func defaultEnv(out, errOut io.Writer) *env {
 	e := &env{
 		out: out, errOut: errOut, in: os.Stdin,
-		now:        time.Now,
-		caller:     currentCaller,
-		pickDC:     ad.PickDC,
-		replDC:     ad.ReplicationDC,
-		openAdmin:  ad.OpenAdmin,
-		newHost:    plan.NewHost,
-		checkLDAPS: checkLDAPS,
-		joined:     domainJoined,
-		readSecret: readSecretNoEcho,
-		dialPipe:   dialStatusPipe,
-		startAudit: startAuditService,
-		isTTY:      stdinIsTTY,
-		wizard:     runWizard,
-		startSync:  startSyncService,
-		sleep:      time.Sleep,
+		now:         time.Now,
+		caller:      currentCaller,
+		pickDC:      ad.PickDC,
+		replDC:      ad.ReplicationDC,
+		openAdmin:   ad.OpenAdmin,
+		newHost:     plan.NewHost,
+		checkLDAPS:  checkLDAPS,
+		joined:      domainJoined,
+		readSecret:  readSecretNoEcho,
+		dialPipe:    dialStatusPipe,
+		startAudit:  startAuditService,
+		isTTY:       stdinIsTTY,
+		wizard:      runWizard,
+		startSync:   startSyncService,
+		restartSync: restartSyncService,
+		sleep:       time.Sleep,
 	}
 	e.emit = e.deliverEvent
 	return e
@@ -182,6 +186,7 @@ func (e *env) adminAction(action, reason string, kv ...string) {
 		}
 	}
 	e.send(events.EvAdminAction, f)
+	e.recordAdminAction(f)
 }
 
 // send builds and emits an event, logging a plain error if it cannot.
@@ -194,17 +199,14 @@ func (e *env) send(id int, f map[string]string) {
 	e.emit(ev)
 }
 
-// loadConfig loads and validates the config and returns its hash.
-func (c *common) loadConfig() (*config.Config, string, error) {
-	cfg, err := config.Load(c.configPath())
+// loadConfig reads the config once and returns it validated, with the exact
+// bytes read and their SHA-256. apply records those bytes, never a re-read.
+func (c *common) loadConfig() (cfg *config.Config, raw []byte, sha string, err error) {
+	cfg, raw, sha, err = config.Read(c.configPath())
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	h, err := config.Hash(c.configPath())
-	if err != nil {
-		return nil, "", err
-	}
-	return cfg, h, nil
+	return cfg, raw, sha, nil
 }
 
 // connect picks a DC and opens the admin directory as the current identity.

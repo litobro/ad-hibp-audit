@@ -27,6 +27,8 @@ func startAuditService(context.Context) error { return errWindowsOnly }
 
 func startSyncService(context.Context) error { return errWindowsOnly }
 
+func restartSyncService(context.Context) error { return errWindowsOnly }
+
 // platformEventLog: there is no Event Log off Windows; CLI events are
 // printed to stderr as CEF instead.
 const platformEventLog = false

@@ -167,7 +167,7 @@ func sortStrings(s []string) []string {
 
 // userGUID finds a user's objectGUID through the directory.
 func (e *env) userGUID(ctx context.Context, c *common, sam string) (ad.GUID, error) {
-	cfg, _, err := c.loadConfig()
+	cfg, _, _, err := c.loadConfig()
 	if err != nil {
 		return ad.GUID{}, err
 	}
@@ -187,7 +187,7 @@ func (e *env) userGUID(ctx context.Context, c *common, sam string) (ad.GUID, err
 // anything it cannot resolve (no config, no directory).
 func (e *env) guidNames(ctx context.Context, c *common) func(ad.GUID) string {
 	none := func(ad.GUID) string { return "" }
-	cfg, _, err := c.loadConfig()
+	cfg, _, _, err := c.loadConfig()
 	if err != nil {
 		return none
 	}

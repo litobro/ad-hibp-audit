@@ -200,3 +200,19 @@ func TestAlertRelayEventName(t *testing.T) {
 		t.Fatalf("name = %q", e.Name)
 	}
 }
+
+// config_sha256 and sha256 carry the SHA-256 of a config or exe file, never
+// anything derived from a password; every other field still refuses hex runs.
+func TestShaFieldsAllowed(t *testing.T) {
+	sum := strings.Repeat("0123456789abcdef", 4)
+	for _, k := range []string{"config_sha256", "sha256"} {
+		if _, err := New(EvAdminAction, map[string]string{k: sum}); err != nil {
+			t.Errorf("%s rejected: %v", k, err)
+		}
+	}
+	for _, k := range []string{"detail", "reason", "config_version", "caller", "sha1"} {
+		if _, err := New(EvAdminAction, map[string]string{k: sum}); err == nil {
+			t.Errorf("%s accepted a hex run", k)
+		}
+	}
+}

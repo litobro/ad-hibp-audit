@@ -914,3 +914,26 @@ func TestPlanRefusesTwoUnregisteredPSOsOnGroup(t *testing.T) {
 		t.Fatalf("err = %v, want both PSOs named", err)
 	}
 }
+
+// Summary is Render's change lines without numbers, marks or details.
+func TestSummaryMatchesRender(t *testing.T) {
+	p := &Plan{Changes: []Change{
+		{Kind: "gmsa", Action: "create", Target: "gmsa-hibp-sync$", NeedsDA: true, Detail: "KDS key ok"},
+		{Kind: "path", Action: "ensure", Target: `C:\ProgramData\adhibp\admin`},
+	}}
+	if got, want := p.Summary(), "create gmsa gmsa-hibp-sync$\nensure path C:\\ProgramData\\adhibp\\admin\n"; got != want {
+		t.Fatalf("Summary = %q, want %q", got, want)
+	}
+	var b strings.Builder
+	if err := p.Render(&b); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(strings.TrimSpace(p.Summary()), "\n") {
+		if !strings.Contains(b.String(), ". "+l) {
+			t.Fatalf("Render lacks %q:\n%s", l, b.String())
+		}
+	}
+	if (&Plan{}).Summary() != "" {
+		t.Fatal("empty plan has a summary")
+	}
+}

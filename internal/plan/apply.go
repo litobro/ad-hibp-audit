@@ -462,13 +462,27 @@ func (p *Plan) Render(w io.Writer) error {
 	return err
 }
 
+// Summary is the plan's change lines, one per change ("<action> <kind>
+// <target>"), as Render prints them; config history stores it.
+func (p *Plan) Summary() string {
+	var b strings.Builder
+	for _, c := range p.Changes {
+		b.WriteString(c.line())
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// line is a change as Render and Summary print it.
+func (c Change) line() string { return c.Action + " " + c.Kind + " " + c.Target }
+
 func writeChanges(b *strings.Builder, cs []Change) {
 	for i, c := range cs {
 		da := ""
 		if c.NeedsDA {
 			da = " [DA]"
 		}
-		fmt.Fprintf(b, "%3d. %s %s %s%s\n", i+1, c.Action, c.Kind, c.Target, da)
+		fmt.Fprintf(b, "%3d. %s%s\n", i+1, c.line(), da)
 		if c.Detail != "" {
 			fmt.Fprintf(b, "       %s\n", c.Detail)
 		}

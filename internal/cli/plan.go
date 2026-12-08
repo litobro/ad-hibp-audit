@@ -25,7 +25,7 @@ func runPlan(args []string, e *env) int {
 		return 2
 	}
 	ctx := context.Background()
-	cfg, hash, err := c.loadConfig()
+	cfg, raw, hash, err := c.loadConfig()
 	if err != nil {
 		return e.finish("plan", err)
 	}
@@ -46,9 +46,11 @@ func runPlan(args []string, e *env) int {
 	if err != nil {
 		return e.finish("plan", err)
 	}
+	e.maybeBaseline(reg, p, raw, hash)
 	if err := p.Render(e.out); err != nil {
 		return e.finish("plan", err)
 	}
+	sayConfigDiffers(e.out, reg, p, raw)
 	warnModeMismatch(e.out, &c, cfg.Domain().Enforcement.Mode)
 	if outFile != "" {
 		if err := p.WriteFile(outFile); err != nil {

@@ -112,7 +112,7 @@ func runStatus(args []string, e *env) int {
 // printReplicationDC prints the DC the audit would replicate from. It is
 // best effort: status works without a readable config or a DC.
 func (e *env) printReplicationDC(c *common) {
-	cfg, _, err := c.loadConfig()
+	cfg, _, _, err := c.loadConfig()
 	if err != nil {
 		fmt.Fprintf(e.out, "replication DC: unknown (config: %v)\n", err)
 		return

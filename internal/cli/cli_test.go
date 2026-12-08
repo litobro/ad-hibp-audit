@@ -46,6 +46,9 @@ type harness struct {
 	pipe       *service.Handler
 	pipeDown   int // dial failures left before the pipe answers
 	syncStarts int
+	// syncRestarts counts restartSync calls; restartErr is what they return.
+	syncRestarts int
+	restartErr   error
 }
 
 func newHarness(t *testing.T) *harness {
@@ -75,6 +78,10 @@ func newHarness(t *testing.T) *harness {
 		isTTY:      func() bool { return false },
 		startSync:  func(context.Context) error { h.syncStarts++; h.pipeDown = 0; return nil },
 		sleep:      func(time.Duration) {},
+		restartSync: func(context.Context) error {
+			h.syncRestarts++
+			return h.restartErr
+		},
 		dialPipe: func() (io.ReadWriteCloser, error) {
 			if h.pipe == nil || h.pipeDown > 0 {
 				return nil, os.ErrNotExist

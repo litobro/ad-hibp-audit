@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 )
@@ -46,7 +47,7 @@ func runApply(args []string, e *env) int {
 		}
 	}
 	ctx := context.Background()
-	cfg, hash, err := c.loadConfig()
+	cfg, raw, hash, err := c.loadConfig()
 	if err != nil {
 		return e.finish("apply", err)
 	}
@@ -80,6 +81,9 @@ func runApply(args []string, e *env) int {
 		fmt.Fprintf(e.out, "wrote %s (%d changes); it changes nothing until run\n", ps1, len(p.Changes))
 		return 0
 	}
+	// An install made before history existed records its config as a
+	// baseline first, when it matches the live state.
+	e.maybeBaseline(reg, p, raw, hash)
 	// The plan applied is the same as p (ApplyWith refuses otherwise), so
 	// p says whether this apply discards service data files.
 	resets := len(p.ResetsLedger()) > 0
@@ -97,10 +101,17 @@ func runApply(args []string, e *env) int {
 		}
 		return e.finish("apply", hintRegistry(err))
 	}
-	e.adminAction("apply", reason)
+	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
+	// Record the bytes whose hash apply checked, then emit 1900 with the
+	// version (none when nothing was written).
+	id, recErr := e.recordApplied(ctx, reg, applied{kind: "apply", reason: reason, raw: raw, sha: hash, p: p})
+	ver := ""
+	if id > 0 {
+		ver = strconv.FormatInt(id, 10)
+	}
+	e.adminAction("apply", reason, "config_version", ver, "config_sha256", hash)
 	if resets {
 		e.adminAction("reset_ledger", reason)
 	}
-	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
-	return 0
+	return e.finish("apply", recErr)
 }

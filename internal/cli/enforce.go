@@ -79,7 +79,7 @@ func runEnforce(args []string, e *env) int {
 // is returned only when the sync cannot be shown the new mode at all.
 func (e *env) refreshSnapshot(c *common, db *state.AuditDB, to state.Mode) error {
 	err := func() error {
-		cfg, _, err := c.loadConfig()
+		cfg, _, _, err := c.loadConfig()
 		if err != nil {
 			return fmt.Errorf("config unreadable: %w", err)
 		}
