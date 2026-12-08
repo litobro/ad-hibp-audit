@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,6 +136,7 @@ func newUpgrade(t *testing.T, oldV, newV string) *upHarness {
 	e.svc = u.svc
 	e.renameFile = os.Rename
 	e.copyFile = copyFileSync
+	e.keepSecurity = copySecurity
 	e.sleep = func(d time.Duration) { u.sleeps = append(u.sleeps, d) }
 	e.runExe = func(_ context.Context, path string, args ...string) (string, string, error) {
 		if len(args) > 0 && args[0] == "plan" {
@@ -1482,4 +1484,67 @@ func TestUpgradeRollbackPlanFailsForOtherReason(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, u.dump())
 	}
 	u.assertUnchanged()
+}
+
+// TestReplaceFileKeepsTargetSecurity: a restored file takes the security
+// descriptor of the file it replaces (a config with an explicit, protected
+// DACL must not come back with the folder's inherited one), applied to the
+// temporary copy before it is renamed into place.
+func TestReplaceFileKeepsTargetSecurity(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "snap.yaml")
+	dst := filepath.Join(dir, "adhibp.yaml")
+	if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	e := &env{
+		copyFile:   copyFileSync,
+		renameFile: os.Rename,
+		sleep:      func(time.Duration) {},
+		keepSecurity: func(from, to string) error {
+			if b, err := os.ReadFile(to); err != nil || string(b) != "new" {
+				t.Errorf("keepSecurity ran on %s before the copy was complete (%q, %v)", to, b, err)
+			}
+			calls = append(calls, from+" -> "+to)
+			return nil
+		},
+	}
+	if err := e.replaceFile(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if want := dst + " -> " + dst + ".restore"; len(calls) != 1 || calls[0] != want {
+		t.Fatalf("keepSecurity calls = %v, want [%s]", calls, want)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "new" {
+		t.Fatalf("dst = %q, want new", b)
+	}
+
+	// A target that does not exist has no security to keep.
+	calls = nil
+	missing := filepath.Join(dir, "state.db-wal")
+	if err := e.replaceFile(src, missing); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("keepSecurity called for a missing target: %v", calls)
+	}
+
+	// A failure to copy the security leaves the target untouched.
+	e.keepSecurity = func(string, string) error { return errors.New("access denied") }
+	if err := os.WriteFile(dst, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.replaceFile(src, dst); err == nil {
+		t.Fatal("replaceFile succeeded although the security could not be kept")
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "old" {
+		t.Fatalf("dst = %q after a failed restore, want old", b)
+	}
+	if _, err := os.Lstat(dst + ".restore"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("temporary copy left behind: %v", err)
+	}
 }

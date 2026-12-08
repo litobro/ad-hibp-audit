@@ -140,3 +140,36 @@ func (winSvcManager) BinaryPath(name string) (string, error) {
 func restartSyncService(ctx context.Context) (restarted bool, err error) {
 	return restartVia(ctx, winSvcManager{}, service.SyncServiceName)
 }
+
+// copySecurity puts the owner and DACL of from on to, protected from
+// inheritance if from's is, so a file restored by rename keeps the ACL of
+// the file it replaces instead of taking its folder's.
+func copySecurity(from, to string) error {
+	sd, err := windows.GetNamedSecurityInfo(from, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read the security of %s: %w", from, err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	info := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION)
+	if control&windows.SE_DACL_PROTECTED != 0 {
+		info |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+	} else {
+		info |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
+	}
+	if err := windows.SetNamedSecurityInfo(to, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil); err != nil {
+		return fmt.Errorf("set the security of %s: %w", to, err)
+	}
+	return nil
+}

@@ -13,3 +13,7 @@ func (otherSvcManager) State(string) (string, error)        { return "", errWind
 func (otherSvcManager) Stop(context.Context, string) error  { return errWindowsOnly }
 func (otherSvcManager) Start(context.Context, string) error { return errWindowsOnly }
 func (otherSvcManager) BinaryPath(string) (string, error)   { return "", errWindowsOnly }
+
+// copySecurity has nothing to copy off Windows: file modes are left as the
+// copy made them.
+func copySecurity(from, to string) error { return nil }
