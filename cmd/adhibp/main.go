@@ -27,6 +27,7 @@ var commands = map[string]subcommand{
 	"import-v1": cli.ImportV1,
 	"init":      cli.Init,
 	"plan":      cli.Plan,
+	"rollback":  cli.Rollback,
 	"run":       cli.Run,
 	"secrets":   cli.Secrets,
 	"service":   service.Main,
