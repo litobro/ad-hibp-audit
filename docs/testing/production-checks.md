@@ -103,7 +103,7 @@ Also remove the "Log on as a service" grant for the gMSA.
 
 ## Before checks 2 to 6
 
-**Run order: 1, 3, 2, 5, 4, 6, then the cutover.** Check 3 installs the test
+**Run order: 1, 3, 2, 5, 4, 6, then the cutover. Check 7 (change control) runs on a test install at any point after check 3.** Check 3 installs the test
 setup that checks 2 and 5 use; the teardown at the end of check 5 removes it;
 check 4 then reviews the v1 import against a clean host.
 
@@ -471,6 +471,72 @@ Requirements:
 - Pass: the two flagged sets match exactly.
 - Fail: any account in one set and not the other that a timing difference does
   not explain. Stop and report back.
+
+## Check 7: change control (history, rollback, upgrade)
+
+Proves the release 1 commands against a **test install** (the host from
+checks 3 and 5, not production): config history, rollback to an earlier
+version and the exe upgrade with its rollbacks. Run it after check 3 and
+before the teardown in check 5, or on any test host with a working install.
+Use a throwaway reason text; do not put user names in it. You need two
+builds: the one installed (`OLD.exe`) and a newer stamped one (`NEW.exe`,
+from `make windows`; an unstamped `dev` build is refused). Copy `NEW.exe`
+somewhere outside the install folder.
+
+### Steps
+
+1. `adhibp version` on `NEW.exe` prints a semantic version, the commit and
+   the build date. A build made without `make windows` prints `dev`.
+2. `adhibp upgrade NEW.exe -m "check 7"`. It prints both versions and the
+   SHA-256 and asks to confirm. Then: the services stop, the folder
+   `admin\upgrade-<old version>\` appears with the databases and
+   `adhibp.yaml`, `adhibp.exe.prev` sits beside the installed exe, `adhibp
+   status` answers with the new version, the Application log has event 1930
+   (and a 1900 with `action=upgrade`), and the command prints either nothing
+   or a one-line plan summary. `adhibp plan` shows no changes and records the
+   baseline: `adhibp history` lists version 1 as `apply*` (the `*` marks a
+   baseline recorded for an install made before history existed).
+3. Change a setting that only the sync reads, for example
+   `adhibp init --modify -m "check 7"` and change `dc.replicate`, then `adhibp
+   plan` and `adhibp apply -m "check 7 settings"`. `adhibp history` shows
+   version 2 with the new build, `apply` says it restarted `adhibp-sync` (it
+   restarts it only if it was running), and `adhibp diff 1 2` shows exactly one
+   changed key.
+4. `adhibp rollback 1 -m "check 7 back"`. It shows the plan, asks to confirm,
+   and applies. `adhibp.yaml` is back to version 1's content (`adhibp diff 1`
+   shows nothing) and `history` shows version 3 with kind `rollback`.
+5. `adhibp upgrade --rollback -m "check 7 rollback"`. The previous build
+   answers on the status pipe (`adhibp status`, or `version` of the installed
+   exe), 1931 with `detail=manual` is in the log, and `adhibp.exe.prev` now
+   holds the newer build. Upgrade again with `NEW.exe` to leave the host on
+   it.
+6. The automatic rollback inside `upgrade` (the new build fails to start,
+   does not answer, or reports the wrong version) is covered by unit tests
+   and is **not** forced on the host. If an upgrade fails on its own during
+   this check, read the console output: it says which build is installed, and
+   1931 carries `detail` codes (README, "Events").
+7. First upgrade from an unstamped build: if the installed build predates
+   history (it never recorded versions), repeat step 2 from it. After the
+   upgrade, `adhibp plan` records the config in force as version 1, and
+   `history` shows it as `apply*`. If `plan` had changes pending it prints
+   "no history yet; the next apply records version 1" and the baseline is
+   written by the first plan or apply that finds no changes.
+
+### Pass and fail
+
+- Pass: every step above shows what it says; no step needed a manual file
+  edit in the install folder.
+- Fail: a service left stopped, an install folder without `adhibp.exe`,
+  history missing a version, or `status` reporting a build other than the one
+  the last command installed. Stop and report back. `adhibp upgrade
+  --rollback` also recovers an install whose exe is missing while
+  `adhibp.exe.prev` exists.
+
+### Cleanup
+
+`adhibp.exe.prev` and the `admin\upgrade-*` and `admin\rollback-*` folders
+may stay. They hold copies of the databases, so remove them from a test host
+you retire.
 
 ## Cutover
 

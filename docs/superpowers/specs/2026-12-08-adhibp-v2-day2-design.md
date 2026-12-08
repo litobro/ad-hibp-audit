@@ -101,7 +101,7 @@ Each release gets its own plan, review, PR and install, and must leave a working
 
 ### 5.2 Services pick up applied changes
 
-`apply` knows which config keys the sync service reads at start. When an applied version changes any of them, `apply` restarts `adhibp-sync` at the end and says so. The audit service is demand-start and reads the config at every start, so it is never restarted: a running audit finishes with the config it started with, and the next run uses the new one (`apply` says which applies when). *[designer]* No service gains a stop right on another.
+`apply` knows which config keys the sync service reads at start. When an applied version changes any of them, `apply` restarts `adhibp-sync` at the end and says so (as built: only if it is running). The audit service is demand-start and reads the config at every start, so it is never restarted: a running audit finishes with the config it started with, and the next run uses the new one (`apply` says which applies when). *[designer]* No service gains a stop right on another.
 
 ### 5.3 Commands
 
@@ -125,17 +125,17 @@ Builds set `version.Version`, `version.Commit` and `version.Date` with `-ldflags
 
 1. Runs `<new.exe> version` and refuses if it fails, reports `dev` (unless `--allow-dev`), or is older than the installed build (unless `--allow-downgrade`). It prints old and new versions and the SHA-256, and asks for confirmation (`--yes` skips it).
 2. Waits for a running audit to finish (or `--now` to stop it, which makes that run partial).
-3. Stops every adhibp service, copies the current exe to `C:\Program Files\adhibp\adhibp.exe.prev` (one backup, replaced each upgrade), and copies the new one in, keeping the folder ACL.
+3. Stops every adhibp service, copies the current exe to `C:\Program Files\adhibp\adhibp.exe.prev` (one backup, replaced each upgrade), and copies the new one in, keeping the folder ACL. *(As built: the new exe is first staged as `adhibp.exe.new` in the install folder and its hash verified, before any service stops. The swap is then two renames, installed to `.prev` and `.new` to installed, each retried. Stop waits until the service process has exited.)*
 4. Starts `adhibp-sync` and waits up to 60 s for the status pipe to answer with the new version.
 5. On any failure in 3–4 it restores `.prev`, starts the service again, confirms the old version answers, and exits non-zero with 1931.
 6. Emits 1930 (old version, new version, SHA-256, reason) and records an admin-action row. It then runs the new build's `plan` read-only and prints a one-line summary ("plan: 3 changes pending, run adhibp plan") when the new build wants changes (for example R4's new gMSA).
 
-`upgrade --rollback -m <reason>` swaps `.prev` back the same way.
+`upgrade --rollback -m <reason>` swaps `.prev` back the same way. *(As built: it also recovers an install whose exe is missing while `.prev` exists.)*
 
 **State the new build migrates.** A new build may migrate `apply.db`, `state.db` and `audit.db` when it first opens them, and core makes an older build refuse a newer schema (and unknown config keys). So *[designer]*:
 
 - In step 3, while every service is stopped, `upgrade` copies the three databases (with any `-wal`/`-shm`) and `adhibp.yaml` to `C:\ProgramData\adhibp\admin\upgrade-<from-version>\` (Administrators only). The automatic rollback in step 5 restores them along with the old exe, since nothing has acted on the new state yet.
-- `upgrade --rollback` later is different: restoring the snapshot would discard flags, clears and history made since. It first runs `<.prev> plan` read-only against the current state. If the old build accepts the current databases and config, it swaps the exe only. If it refuses (newer schema or new keys), `upgrade --rollback` refuses and names the reason; `--restore-snapshot` then restores the snapshot as well, after a warning listing what is lost (ledger rows and config versions after the snapshot time).
+- `upgrade --rollback` later is different: restoring the snapshot would discard flags, clears and history made since. It first runs `<.prev> plan` read-only against the current state. If the old build accepts the current databases and config, it swaps the exe only. If it refuses (newer schema or new keys), `upgrade --rollback` refuses and names the reason; `--restore-snapshot` then restores the snapshot as well, after a warning listing what is lost (ledger rows and config versions after the snapshot time). *(As built: the current state is first kept in `admin\rollback-<installed version>\`.)*
 - Migrations stay additive (new tables and columns only) in all four releases. Config keys added by R3 and R4 are optional with defaults, and nothing writes them into the YAML unless an admin sets them, so an old build keeps accepting a config that does not use them.
 
 ## 6. Release 2: drift
