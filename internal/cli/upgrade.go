@@ -39,8 +39,9 @@ for it to report the new version. If anything fails after the services stop,
 the old exe and the snapshot are put back and the old version is started.
 
 --rollback swaps adhibp.exe.prev back in (the build it replaces becomes
-adhibp.exe.prev), once the previous build's plan accepts the current state.
-If it does not (a newer database schema or config keys), --restore-snapshot
+adhibp.exe.prev), once no database is at a higher schema than in the
+snapshot taken before the upgrade from that build and its plan accepts the
+current state. If not (a newer database schema or config keys), --restore-snapshot
 also puts back the state snapshot taken before the upgrade to it, after
 listing the config versions and ledger changes that are lost; the state it
 replaces is kept in admin\rollback-<installed version>\.`
@@ -195,7 +196,7 @@ func (u *upgrade) check(ctx context.Context, allowDev, allowDowngrade bool) erro
 	if err != nil {
 		return err
 	}
-	for _, p := range []string{u.installed, u.prev} {
+	for _, p := range []string{u.installed, u.prev, u.installed + ".new"} {
 		if pi, err := os.Stat(p); err == nil && os.SameFile(ni, pi) {
 			return fmt.Errorf("%s is %s: give a copy of the new build from somewhere else", u.newExe, p)
 		}
@@ -206,7 +207,14 @@ func (u *upgrade) check(ctx context.Context, allowDev, allowDowngrade bool) erro
 	if u.to == "dev" && !allowDev {
 		return fmt.Errorf("%s is an unstamped dev build; use --allow-dev to install it anyway", u.newExe)
 	}
-	if u.from, err = exeVersion(ctx, e, u.installed); err != nil {
+	if u.from, err = exeVersion(ctx, e, u.installed); errors.Is(err, errBadVersion) {
+		// Nothing to compare with: the new build may be older.
+		fmt.Fprintf(e.errOut, "warning: the installed build: %v; treating its version as %s\n", err, unknownVersion)
+		u.from = unknownVersion
+		if !allowDowngrade {
+			return fmt.Errorf("the installed build's version is unknown, so %s may be older than it; use --allow-downgrade to install it anyway", u.to)
+		}
+	} else if err != nil {
 		return fmt.Errorf("the installed build: %w", err)
 	}
 	if !allowDowngrade && u.to != "dev" && u.from != "dev" {
@@ -238,6 +246,10 @@ func exeVersion(ctx context.Context, e *env, path string) (string, error) {
 	return v, nil
 }
 
+// errBadVersion is a `version` output that does not hold a version this
+// build understands.
+var errBadVersion = errors.New("unrecognised version")
+
 // versionToken is what a version may hold: it names the snapshot folder.
 var versionToken = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
 
@@ -253,13 +265,13 @@ func parseVersionOutput(out string) (string, error) {
 	case len(f) == 1:
 		v = f[0]
 	default:
-		return "", fmt.Errorf("unrecognised version output %q", firstLine(out))
+		return "", fmt.Errorf("%w output %q", errBadVersion, firstLine(out))
 	}
 	if v == "dev" {
 		return v, nil
 	}
 	if _, err := version.Parse(v); err != nil || !versionToken.MatchString(v) {
-		return "", fmt.Errorf("unrecognised version %q", v)
+		return "", fmt.Errorf("%w %q", errBadVersion, v)
 	}
 	return v, nil
 }
@@ -391,7 +403,7 @@ func (u *upgrade) rollBack(ctx context.Context, files []snapFile, cause error) i
 		fmt.Fprintf(e.errOut, "no service was started; put the old exe and the snapshot back, then start %s\n", service.SyncServiceName)
 		return u.rolledBack(detail, exeBack)
 	}
-	if err := u.startVerify(ctx, u.from); err != nil {
+	if err := u.startVerify(ctx, verifyWant(u.from)); err != nil {
 		detail += ",old_" + causeCode(err)
 		fmt.Fprintf(e.errOut, "old exe and snapshot restored, but: %v\n", err)
 		return u.rolledBack(detail, true)
@@ -740,9 +752,18 @@ func causeCode(err error) string {
 	return "failed"
 }
 
-// unknownVersion stands for an installed build whose version could not be
-// read: it is rolled back anyway, and an undo accepts any version from it.
+// unknownVersion stands for a build whose version could not be read: it is
+// rolled back (or upgraded from) anyway, and starting it again accepts any
+// version on the status pipe.
 const unknownVersion = "unknown"
+
+// verifyWant is what startVerify waits for when starting the build v.
+func verifyWant(v string) string {
+	if v == unknownVersion {
+		return "" // nothing to compare with: any answer will do
+	}
+	return v
+}
 
 // manualRollback runs `upgrade --rollback`: it swaps adhibp.exe.prev back
 // in, once the previous build's plan accepts the current state, or with
@@ -775,7 +796,11 @@ func (u *upgrade) manualRollback(ctx context.Context, now, restore, yes bool) in
 	if ok, err := pathExists(rb); err != nil || ok {
 		return e.finish("upgrade", fmt.Errorf("%s exists (left by an earlier rollback): check which build it is and move it away", rb))
 	}
-	if u.to, err = exeVersion(ctx, e, u.prev); err != nil {
+	if u.to, err = exeVersion(ctx, e, u.prev); errors.Is(err, errBadVersion) {
+		// An upgrade from it named its snapshot upgrade-unknown.
+		fmt.Fprintf(e.errOut, "warning: the previous build: %v; treating its version as %s\n", err, unknownVersion)
+		u.to = unknownVersion
+	} else if err != nil {
 		return e.finish("upgrade", fmt.Errorf("the previous build: %w", err))
 	}
 	if u.from, err = exeVersion(ctx, e, u.installed); err != nil {
@@ -794,7 +819,7 @@ func (u *upgrade) manualRollback(ctx context.Context, now, restore, yes bool) in
 			return e.finish("upgrade", err)
 		}
 		u.listLoss(snapDir, at)
-	} else if err := u.prevAccepts(ctx); err != nil {
+	} else if err := u.prevAccepts(ctx, snapDir); err != nil {
 		return e.finish("upgrade", err)
 	}
 	fmt.Fprintf(e.out, "installed: %s\nprevious: %s\nsha256: %s\n", u.from, u.to, u.sha)
@@ -854,7 +879,7 @@ func (u *upgrade) manualRollback(ctx context.Context, now, restore, yes bool) in
 	if got, herr := fileSHA256(u.installed); herr != nil || got != u.sha {
 		return u.undoRollback(work, failed("hash_mismatch", fmt.Errorf("the installed copy does not have the sha256 shown (%v)", herr)), true, restore, files, keepDir)
 	}
-	if err := u.startVerify(work, u.to); err != nil {
+	if err := u.startVerify(work, verifyWant(u.to)); err != nil {
 		return u.undoRollback(work, err, true, restore, files, keepDir)
 	}
 
@@ -927,10 +952,19 @@ func (u *upgrade) recoverInstalled(ctx context.Context, now, restore, yes bool) 
 	return 0
 }
 
-// prevAccepts runs the previous build's plan read-only against the current
-// state: a build that refuses it (a newer schema, unknown config keys)
-// must not be swapped in on its own.
-func (u *upgrade) prevAccepts(ctx context.Context) error {
+// prevAccepts decides whether the previous build may be swapped in on its
+// own, without the snapshot. First, when the snapshot taken before the
+// upgrade from it (admin\upgrade-<prev>\) is there, no live database may
+// be at a higher schema than its copy there: the installed build migrated
+// it, and a build from before history cannot say so itself. Then the
+// previous build's plan runs read-only against the current state; when it
+// refuses a newer schema or unknown config keys the answer is
+// --restore-snapshot, otherwise the cause is to be fixed first. Without
+// the snapshot the plan alone decides.
+func (u *upgrade) prevAccepts(ctx context.Context, snapDir string) error {
+	if err := u.schemasMatchSnapshot(snapDir); err != nil {
+		return err
+	}
 	_, errOut, err := u.e.runExe(ctx, u.prev, u.planArgs()...)
 	if err == nil {
 		return nil
@@ -939,7 +973,36 @@ func (u *upgrade) prevAccepts(ctx context.Context) error {
 	if why == "" {
 		why = err.Error()
 	}
-	return fmt.Errorf("the previous build (%s) does not accept the current state: %s; --restore-snapshot restores the state saved before the upgrade", u.to, why)
+	if strings.Contains(errOut, "newer than this build") || strings.Contains(errOut, "not found in type") {
+		return fmt.Errorf("the previous build (%s) does not accept the current state: %s; --restore-snapshot restores the state saved before the upgrade", u.to, why)
+	}
+	return fmt.Errorf("the previous build's (%s) plan failed: %s; fix the cause and retry the rollback", u.to, why)
+}
+
+// schemasMatchSnapshot refuses an exe-only rollback when apply.db, state.db
+// or audit.db is at a higher schema than its copy in snapDir (absent counts
+// as 0). A missing snapDir is not checked. Schemas are read without
+// migrating anything.
+func (u *upgrade) schemasMatchSnapshot(snapDir string) error {
+	if ok, err := pathExists(snapDir); err != nil || !ok {
+		return err
+	}
+	p := u.c.paths()
+	for _, live := range []string{p.ApplyDB(), p.StateDB(), p.AuditDB()} {
+		name := filepath.Base(live)
+		lv, err := state.SchemaVersion(live)
+		if err != nil {
+			return fmt.Errorf("read the schema of %s: %w; --restore-snapshot restores the state saved before the upgrade", live, err)
+		}
+		sv, err := state.SchemaVersion(filepath.Join(snapDir, name))
+		if err != nil {
+			return fmt.Errorf("read the schema of %s in %s: %w", name, snapDir, err)
+		}
+		if lv > sv {
+			return fmt.Errorf("the previous build (%s) cannot use the current state: %s is at schema %d but the snapshot taken before the upgrade from it (%s) holds schema %d, so a later build migrated it; --restore-snapshot restores the state saved before the upgrade", u.to, name, lv, snapDir, sv)
+		}
+	}
+	return nil
 }
 
 // checkSnapshot returns the time of the snapshot in dir (the folder's
@@ -1074,11 +1137,7 @@ func (u *upgrade) undoRollback(ctx context.Context, cause error, swapped, restor
 		fmt.Fprintf(e.errOut, "no service was started; put them back, then start %s\n", service.SyncServiceName)
 		return u.rollbackFailed(detail)
 	}
-	want := u.from
-	if want == unknownVersion {
-		want = "" // nothing to compare with: any answer will do
-	}
-	if err := u.startVerify(ctx, want); err != nil {
+	if err := u.startVerify(ctx, verifyWant(u.from)); err != nil {
 		detail += ",undo_" + causeCode(err)
 		fmt.Fprintf(e.errOut, "%s is back in place, but: %v\n", u.from, err)
 		return u.rollbackFailed(detail)

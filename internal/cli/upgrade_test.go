@@ -1343,3 +1343,140 @@ func TestUpgradeFromBareDevRollbackKeepsApplySchema(t *testing.T) {
 		t.Fatalf("old build not confirmed\n%s", u.dump())
 	}
 }
+
+// The staged copy's path is the installed one's too: giving it as the new
+// exe would have stage() delete the file it is about to copy.
+func TestUpgradeRefusesStagedPathAsNewExe(t *testing.T) {
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	u.newExe = u.installed + ".new"
+	u.write(u.newExe, "exe:v1.3.0")
+	if code := u.run("--yes"); code == 0 || !strings.Contains(u.err.String(), "give a copy of the new build from somewhere else") {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.read(u.newExe) != "exe:v1.3.0" || u.read(u.installed) != "exe:v1.2.0" || len(u.events) != 0 {
+		t.Fatalf("refusal changed something\n%s", u.dump())
+	}
+}
+
+// An installed build whose version does not parse (a build stamped from a
+// git describe that is not vX.Y.Z) is treated as unknown: the new build may
+// be older, so --allow-downgrade is required, and a rollback to it accepts
+// any version on the pipe.
+func TestUpgradeUnparseableInstalledVersion(t *testing.T) {
+	u := newUpgrade(t, "v1-140-g910f2ce", "v1.3.0")
+	if code := u.run("--yes"); code == 0 || !strings.Contains(u.err.String(), "--allow-downgrade") {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if !strings.Contains(u.err.String(), "warning: the installed build") || u.read(u.installed) != "exe:v1-140-g910f2ce" || len(u.events) != 0 {
+		t.Fatalf("refusal\n%s", u.dump())
+	}
+
+	u.reset()
+	u.svc.startErrs = []error{errors.New("service did not start")}
+	if code := u.run("--yes", "--allow-downgrade"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.read(u.installed) != "exe:v1-140-g910f2ce" || !strings.Contains(u.err.String(), "rolled back: unknown answers") {
+		t.Fatalf("not rolled back\n%s", u.dump())
+	}
+	if _, err := os.Stat(filepath.Join(u.paths().AdminDir(), "upgrade-unknown")); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if e := u.event(events.EvUpgradeRolledBack); e == nil || e.Fields["to"] != "unknown" || e.Fields["detail"] != "start_failed" {
+		t.Fatalf("1931 = %+v", e)
+	}
+
+	u.reset()
+	if code := u.run("--yes", "--allow-downgrade"); code != 0 || u.read(u.installed) != "exe:v1.3.0" {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if e := u.event(events.EvUpgraded); e == nil || e.Fields["from"] != "unknown" {
+		t.Fatalf("1930 = %+v", e)
+	}
+}
+
+// realState makes the live apply.db (at applySchema), state.db and audit.db
+// real databases and snapshots them as the upgrade from v1.2.0 would have,
+// with the snapshot's apply.db at snapApply.
+func (u *upHarness) realState(applySchema, snapApply int) {
+	u.t.Helper()
+	p := u.paths()
+	for _, f := range []string{p.ApplyDB(), p.StateDB(), p.StateDB() + "-wal", p.AuditDB()} {
+		os.Remove(f)
+	}
+	if err := state.CreateApplyAtSchema(p.ApplyDB(), snapApply); err != nil {
+		u.t.Fatal(err)
+	}
+	s, err := state.OpenState(p.StateDB())
+	if err != nil {
+		u.t.Fatal(err)
+	}
+	s.Close()
+	u.newLedger().Close()
+	if err := takeSnapshot(copyFileSync, filepath.Join(p.AdminDir(), "upgrade-v1.2.0"), snapshotFiles(p, p.Config())); err != nil {
+		u.t.Fatal(err)
+	}
+	os.Remove(p.ApplyDB())
+	if err := state.CreateApplyAtSchema(p.ApplyDB(), applySchema); err != nil {
+		u.t.Fatal(err)
+	}
+}
+
+// An exe-only rollback is refused when a live database is at a higher
+// schema than the snapshot taken before the upgrade from the previous
+// build: the installed build migrated it, even if the previous build's
+// plan cannot tell (a build from before history).
+func TestUpgradeRollbackRefusesLiveSchemaAboveSnapshot(t *testing.T) {
+	u := newRollback(t)
+	u.realState(2, 1)
+	if code := u.rollback("--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	msg := u.err.String()
+	for _, want := range []string{"apply.db is at schema 2", "holds schema 1", "--restore-snapshot"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("message lacks %q\n%s", want, u.dump())
+		}
+	}
+	if u.read(u.installed) != "exe:v1.3.0" || u.svc.index("stop adhibp-sync") >= 0 || len(u.events) != 0 || len(u.planCalls) != 0 {
+		t.Fatalf("refusal changed something\n%s", u.dump())
+	}
+	if v := schemaOf(t, u.paths().ApplyDB()); v != 2 {
+		t.Fatalf("apply.db at %d", v)
+	}
+
+	// The same schemas as the snapshot: the previous build's plan decides.
+	u = newRollback(t)
+	u.realState(1, 1)
+	if code := u.rollback("--yes"); code != 0 || u.read(u.installed) != "exe:v1.2.0" {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if len(u.planCalls) != 1 {
+		t.Fatalf("plan calls %v", u.planCalls)
+	}
+}
+
+// A previous build's plan that fails for some other reason (the directory
+// is unreachable) is not a case for --restore-snapshot.
+func TestUpgradeRollbackPlanFailsForOtherReason(t *testing.T) {
+	u := newRollback(t)
+	u.planErr = errors.New("exit status 1")
+	u.planStderr = "plan: connect to dc1.corp.contoso.com: connection refused\n"
+	if code := u.rollback("--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	msg := u.err.String()
+	if !strings.Contains(msg, "connection refused") || !strings.Contains(msg, "fix the cause") || strings.Contains(msg, "--restore-snapshot") {
+		t.Fatalf("message\n%s", u.dump())
+	}
+	u.assertUnchanged()
+
+	// Unknown config keys: the config was edited for the newer build.
+	u = newRollback(t)
+	u.planErr = errors.New("exit status 1")
+	u.planStderr = "plan: parse adhibp.yaml: yaml: unmarshal errors:\n  line 9: field drift not found in type config.Config\n"
+	if code := u.rollback("--yes"); code != 1 || !strings.Contains(u.err.String(), "--restore-snapshot restores the state saved before the upgrade") {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	u.assertUnchanged()
+}
