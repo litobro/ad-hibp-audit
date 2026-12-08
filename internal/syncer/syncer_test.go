@@ -760,10 +760,10 @@ func TestWouldBeMembersOf(t *testing.T) {
 // (found on a real domain: the hidden Kerberos object aborted every rule).
 type skipDir struct {
 	*dir
-	skipped []string
+	skipped []ad.Skipped
 }
 
-func (s *skipDir) SearchUsersSkipUnreadable(ctx context.Context, base, filter string, enabledOnly bool) ([]ad.User, []string, error) {
+func (s *skipDir) SearchUsersSkipUnreadable(ctx context.Context, base, filter string, enabledOnly bool) ([]ad.User, []ad.Skipped, error) {
 	us, err := s.SearchUsers(ctx, base, filter, enabledOnly)
 	return us, s.skipped, err
 }
@@ -771,9 +771,10 @@ func (s *skipDir) SearchUsersSkipUnreadable(ctx context.Context, base, filter st
 func TestSyncSkipsUnreadableUsersInDomainWideRead(t *testing.T) {
 	e := newEnv(t)
 	alice := e.user("alice", staffOU, true)
-	hidden := ug(900) // a member the domain-wide read could not parse
-	e.f.AddMember(groupDN, hidden)
-	sd := &skipDir{dir: e.d, skipped: []string{"CN=hidden-kerberos,CN=Users,DC=corp,DC=contoso,DC=com"}}
+	other := ug(901) // a non-user member (for example a nested group)
+	e.f.AddMember(groupDN, other)
+	// An unreadable object that is NOT a member of the group.
+	sd := &skipDir{dir: e.d, skipped: []ad.Skipped{{DN: "CN=hidden-kerberos,CN=Users,DC=corp,DC=contoso,DC=com", GUID: ug(900), HasGUID: true}}}
 	res, err := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
 	if err != nil {
 		t.Fatal(err)
@@ -785,7 +786,33 @@ func TestSyncSkipsUnreadableUsersInDomainWideRead(t *testing.T) {
 		t.Fatalf("Unreadable = %v", res.Unreadable)
 	}
 	m := e.members(t)
-	if !m[alice] || !m[hidden] {
-		t.Fatalf("members %v: alice must be added and the unreadable member left alone", m)
+	if !m[alice] || !m[other] {
+		t.Fatalf("members %v: alice must be added and the non-user member left alone", m)
 	}
+}
+
+// Fail closed: an unreadable user object that IS a member of the shadow
+// group aborts the rule instead of being kept as a "non-user".
+func TestSyncAbortsWhenAnUnreadableUserIsAMember(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice", staffOU, true)
+	hidden := ug(900)
+	e.f.AddMember(groupDN, hidden)
+	sd := &skipDir{dir: e.d, skipped: []ad.Skipped{{DN: "CN=hidden,OU=Staff,DC=corp,DC=contoso,DC=com", GUID: hidden, HasGUID: true}}}
+	res, _ := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
+	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError {
+		t.Fatalf("group result %+v, want ldap_error abort", gr)
+	}
+	noWrites(t, e.f)
+}
+
+func TestSyncAbortsWhenAnUnreadableUserHasNoGUID(t *testing.T) {
+	e := newEnv(t)
+	e.user("alice", staffOU, true)
+	sd := &skipDir{dir: e.d, skipped: []ad.Skipped{{DN: "CN=x,DC=corp,DC=contoso,DC=com"}}}
+	res, _ := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
+	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError {
+		t.Fatalf("group result %+v, want ldap_error abort", gr)
+	}
+	noWrites(t, e.f)
 }

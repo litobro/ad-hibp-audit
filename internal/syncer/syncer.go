@@ -114,6 +114,10 @@ type runner struct {
 	usersErr   error
 	nonUser    int // direct members of shadow groups that are not users
 	unreadable []string
+	// unreadableGUIDs are skipped objects whose GUID was readable; nil
+	// together with a non-empty unreadable list means some had no GUID.
+	unreadableGUIDs  map[ad.GUID]string
+	unreadableNoGUID bool
 }
 
 // Run syncs every shadow rule of dom. It writes nothing to AD when dryRun is
@@ -369,6 +373,20 @@ func (r *runner) syncRule(ctx context.Context, idx int, rule config.Shadow, ous 
 	if err != nil {
 		return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("read all users: %w", err)}, desired
 	}
+	// Fail closed: a group member that is a user the read could not parse
+	// must not be treated as a non-user (and so silently kept). If any
+	// skipped object lacked a readable GUID, membership cannot be checked
+	// against them, so the rule aborts whenever anything was skipped.
+	if len(r.unreadable) > 0 {
+		if r.unreadableNoGUID {
+			return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("read all users: %d unreadable user object(s), some without a readable objectGUID: %s", len(r.unreadable), r.unreadable[0])}, desired
+		}
+		for _, g := range members {
+			if dn, bad := r.unreadableGUIDs[g]; bad {
+				return GroupResult{Aborted: ReasonLDAPError, Err: fmt.Errorf("member %s of %s is a user object whose attributes cannot be read", dn, rule.Group)}, desired
+			}
+		}
+	}
 	current := map[ad.GUID]bool{}
 	for _, g := range members {
 		if _, isUser := users[g]; isUser {
@@ -461,10 +479,18 @@ func (r *runner) allUsers(ctx context.Context) (map[ad.GUID]ad.User, error) {
 	var list []ad.User
 	var err error
 	if sk, ok := r.d.(ad.UnreadableSkipper); ok {
-		var skipped []string
+		var skipped []ad.Skipped
 		list, skipped, err = sk.SearchUsersSkipUnreadable(ctx, base, userFilter, false)
 		if err == nil {
-			r.unreadable = skipped
+			r.unreadableGUIDs = map[ad.GUID]string{}
+			for _, k := range skipped {
+				r.unreadable = append(r.unreadable, k.DN)
+				if k.HasGUID {
+					r.unreadableGUIDs[k.GUID] = k.DN
+				} else {
+					r.unreadableNoGUID = true
+				}
+			}
 		}
 	} else {
 		list, err = r.d.SearchUsers(ctx, base, userFilter, false)

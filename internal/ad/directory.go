@@ -89,5 +89,14 @@ type Directory interface {
 // SearchUsersSkipUnreadable on the LDAP directory). Only informational reads
 // may use it.
 type UnreadableSkipper interface {
-	SearchUsersSkipUnreadable(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, []string, error)
+	SearchUsersSkipUnreadable(ctx context.Context, baseDN, filter string, enabledOnly bool) ([]User, []Skipped, error)
+}
+
+// Skipped is a user object a lenient search could not parse. GUID is set
+// when HasGUID: the objectGUID was readable even though other attributes
+// were not.
+type Skipped struct {
+	DN      string
+	GUID    GUID
+	HasGUID bool
 }
