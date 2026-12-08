@@ -122,6 +122,63 @@ func (d *deadRepl) NTHash(context.Context, ad.GUID, *[16]byte) (Result, error) {
 }
 func (d *deadRepl) Close() error { d.closed.Store(true); return nil }
 
+// stalledErr is what go-msrpc returns when the DC does not answer within its
+// per-packet network timeout: its own context.DeadlineExceeded, wrapped with
+// %w, while the caller's context is still live. The transport is closed.
+func stalledErr() error {
+	return fmt.Errorf("drsr: GetNCChanges: %w",
+		fmt.Errorf("dcerpc: invoke: /drsuapi/v4/IDL_DRSGetNCChanges: %w", fmt.Errorf("response: %w", context.DeadlineExceeded)))
+}
+
+type stalledRepl struct{ closed atomic.Bool }
+
+func (s *stalledRepl) NTHash(context.Context, ad.GUID, *[16]byte) (Result, error) {
+	return Result{}, stalledErr()
+}
+func (s *stalledRepl) Close() error { s.closed.Store(true); return nil }
+
+// A DC reply that stalls past go-msrpc's network timeout kills that
+// connection. The pool must treat it like any broken connection: close it,
+// open a new one and retry, instead of feeding the dead one every account
+// left in the run (seen in production: one stall failed 3213 accounts).
+func TestPoolReopensStalledConnection(t *testing.T) {
+	var total atomic.Int32
+	stalled := &stalledRepl{}
+	reopened := 0
+	p := NewPoolWithReopen([]Replicator{stalled}, func(context.Context) (Replicator, error) {
+		reopened++
+		return &countRepl{total: &total}, nil
+	})
+	var out [16]byte
+	res, err := p.NTHash(context.Background(), ad.GUID{7}, &out)
+	if err != nil || !res.HasPwd || out[0] != 7 {
+		t.Fatalf("retry on the new connection: %+v %v", res, err)
+	}
+	if !stalled.closed.Load() || reopened != 1 {
+		t.Fatalf("closed=%v reopened=%d", stalled.closed.Load(), reopened)
+	}
+}
+
+// When the caller's own deadline has passed, a deadline error is the
+// caller's, not the connection's: nothing is reopened or retried.
+func TestPoolDoesNotReopenOnCallerDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	reopened := 0
+	p := NewPoolWithReopen([]Replicator{&stalledRepl{}}, func(context.Context) (Replicator, error) {
+		reopened++
+		return nil, errors.New("unexpected")
+	})
+	var out [16]byte
+	if _, err := p.NTHash(ctx, ad.GUID{1}, &out); err == nil {
+		t.Fatal("want an error")
+	}
+	if reopened != 0 {
+		t.Fatalf("reopened %d times on the caller's deadline", reopened)
+	}
+}
+
 // A member whose connection breaks is closed and replaced, and the call is
 // retried once on the new connection; a dead connection is not fed more work.
 func TestPoolReopensBrokenConnection(t *testing.T) {
@@ -199,6 +256,9 @@ func TestIsTransportError(t *testing.T) {
 		if !IsTransportError(fmt.Errorf("drsr: GetNCChanges: %w", err)) {
 			t.Errorf("%v not a transport error", err)
 		}
+	}
+	if !IsTransportError(stalledErr()) {
+		t.Errorf("go-msrpc network timeout not a transport error: %v", stalledErr())
 	}
 	for _, err := range []error{errors.New("ERROR_DS_DRA_ACCESS_DENIED"), context.Canceled} {
 		if IsTransportError(err) {

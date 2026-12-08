@@ -145,9 +145,17 @@ func (p *Pool) Close() error {
 // IsTransportError reports whether err means the connection itself failed
 // (closed, reset, timed out, cut short) rather than the DC answering with
 // an error, such as access denied. A cancelled context is not one.
+//
+// context.DeadlineExceeded is one: go-msrpc reports a DC that does not
+// answer within its network timeout as its own DeadlineExceeded and closes
+// the connection. Callers must check their own context first (Pool does),
+// so a deadline that is the caller's never reaches this function.
 func IsTransportError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 	var ne net.Error
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
