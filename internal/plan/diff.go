@@ -833,8 +833,9 @@ func (df *differ) countExpiry(role string, p config.PSO, cur *ad.PSOInfo) {
 		if cur != nil {
 			oldAge = cur.Settings.MaxAge
 		}
+		oldCutoff := df.now().Add(-oldAge)
 		expired := func(u ad.User) bool {
-			return oldAge > 0 && !u.PwdNeverExpires && u.PwdLastSet > 0 && !fileTime(u.PwdLastSet).After(df.now().Add(-oldAge))
+			return oldAge > 0 && !u.PwdNeverExpires && u.PwdLastSet > 0 && !fileTime(u.PwdLastSet).After(oldCutoff)
 		}
 		n, already := 0, 0
 		for _, u := range users {

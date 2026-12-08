@@ -117,6 +117,7 @@ func TestRotateExpiryWarningSeparatesAlreadyExpired(t *testing.T) {
 	}{
 		{"some newly", []int{30, 17, 3}, "1 passwords of current members of PSO-Rotate will expire at once", "1 more had already expired under the current maximum age (20d)"},
 		{"none newly", []int{30, 40, 3}, "", ""},
+		{"none already", []int{17, 3}, "1 passwords of current members of PSO-Rotate will expire at once", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -135,6 +136,12 @@ func TestRotateExpiryWarningSeparatesAlreadyExpired(t *testing.T) {
 			if tc.want == "" {
 				if hasWarning(p.ExpiryWarnings, "PSO-Rotate") {
 					t.Fatalf("no password newly expires, but: %q", p.ExpiryWarnings)
+				}
+				return
+			}
+			if tc.already == "" {
+				if !hasWarning(p.ExpiryWarnings, tc.want) || hasWarning(p.ExpiryWarnings, "already expired") {
+					t.Fatalf("want %q without an already-expired count in %q", tc.want, p.ExpiryWarnings)
 				}
 				return
 			}

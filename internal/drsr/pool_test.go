@@ -159,6 +159,40 @@ func TestPoolReopensStalledConnection(t *testing.T) {
 	}
 }
 
+// flakyRepl stalls on one account and answers every other one.
+type flakyRepl struct{ bad ad.GUID }
+
+func (f *flakyRepl) NTHash(_ context.Context, g ad.GUID, out *[16]byte) (Result, error) {
+	if g == f.bad {
+		return Result{}, stalledErr()
+	}
+	out[0] = g[0]
+	return Result{HasPwd: true}, nil
+}
+func (f *flakyRepl) Close() error { return nil }
+
+// The reopen budget is for consecutive breaks: a connection that answers
+// again earns it back. Otherwise a few accounts that always stall would
+// drain every slot over a long run and fail every account after them.
+func TestPoolReopenBudgetResetsAfterSuccess(t *testing.T) {
+	bad := ad.GUID{9}
+	p := NewPoolWithReopen([]Replicator{&flakyRepl{bad: bad}}, func(context.Context) (Replicator, error) {
+		return &flakyRepl{bad: bad}, nil
+	})
+	var out [16]byte
+	for i := 0; i < 10; i++ {
+		if _, err := p.NTHash(context.Background(), bad, &out); err == nil {
+			t.Fatal("the stalling account answered")
+		}
+		if _, err := p.NTHash(context.Background(), ad.GUID{1}, &out); err != nil {
+			t.Fatalf("round %d: healthy account failed: %v", i, err)
+		}
+	}
+	if p.Live() != 1 {
+		t.Fatalf("%d live members, want 1", p.Live())
+	}
+}
+
 // When the caller's own deadline has passed, a deadline error is the
 // caller's, not the connection's: nothing is reopened or retried.
 func TestPoolDoesNotReopenOnCallerDeadline(t *testing.T) {

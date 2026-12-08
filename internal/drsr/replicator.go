@@ -135,7 +135,7 @@ func Open(ctx context.Context, server, realm, principal string, aes256 [32]byte)
 	defer ocancel()
 
 	conn, err := dcerpc.Dial(sctx, "ncacn_ip_tcp:"+server,
-		epm.EndpointMapper(sctx, net.JoinHostPort(server, "135"), dcerpc.WithInsecure()),
+		epm.EndpointMapper(sctx, net.JoinHostPort(server, "135"), dcerpc.WithInsecure(), dcerpc.WithTimeout(networkTimeout)),
 		dcerpc.WithTimeout(networkTimeout))
 	if err != nil {
 		return fail(fmt.Errorf("drsr: dial %s: %w", server, err))
