@@ -901,9 +901,32 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 		for i := range all {
 			if strings.EqualFold(all[i].Name, p.Group) {
 				pick = &all[i]
-				df.adopt(KindPSO, pick.Name, pick.DN, pick.GUID, true)
 				break
 			}
+		}
+		if pick == nil && groupDN != "" {
+			// A PSO already applied to the group (a v1 install names its
+			// PSOs freely) is the role's PSO: adopt it rather than create a
+			// second one beside it. More than one is for the operator.
+			var applied []*ad.PSOInfo
+			for i := range all {
+				if containsFold(all[i].AppliesTo, groupDN) {
+					applied = append(applied, &all[i])
+				}
+			}
+			if len(applied) > 1 {
+				names := make([]string, len(applied))
+				for i, a := range applied {
+					names[i] = a.Name
+				}
+				return ad.GUID{}, fmt.Errorf("plan: %d PSOs apply to the %s group %s (%s): remove all but one, or register the one to keep", len(applied), role, p.Group, strings.Join(names, ", "))
+			}
+			if len(applied) == 1 {
+				pick = applied[0]
+			}
+		}
+		if pick != nil {
+			df.adopt(KindPSO, pick.Name, pick.DN, pick.GUID, true)
 		}
 	}
 	if pick == nil {
