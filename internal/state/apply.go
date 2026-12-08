@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
@@ -13,7 +14,10 @@ import (
 // source, the databases it created). Only SYSTEM and Administrators can
 // open it, and it is the trust anchor for plan and uninstall. Neither
 // service reads it.
-type ApplyDB struct{ db *sql.DB }
+type ApplyDB struct {
+	db     *sql.DB
+	schema int // read by OpenApplyExisting only
+}
 
 var applyMigrations = []string{`
 CREATE TABLE registry (
@@ -57,7 +61,64 @@ func OpenApply(path string) (*ApplyDB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ApplyDB{db}, nil
+	return &ApplyDB{db: db}, nil
+}
+
+// historySchema is the first apply.db schema with config_versions and
+// admin_actions.
+const historySchema = 2
+
+// ErrNoHistoryTables means apply.db is at a schema from before history
+// (made by an older build): it has a registry and nothing else.
+var ErrNoHistoryTables = errors.New("apply.db has no history tables yet")
+
+// OpenApplyExisting opens an existing apply.db read-write without creating
+// or migrating it, for history reads and admin_actions writes: those must
+// leave the schema as an older build can still open it (a rollback puts
+// such a build and its apply.db back). HasHistory says whether the history
+// tables can be used. Its first read rolls back a hot journal.
+func OpenApplyExisting(path string) (*ApplyDB, error) {
+	db, err := sql.Open("sqlite", dsn(path, "rw"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=DELETE`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("state: open %s: %w", path, err)
+	}
+	cur, err := schemaOf(db)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("state: open %s: %w", path, err)
+	}
+	return &ApplyDB{db: db, schema: cur}, nil
+}
+
+// HasHistory is nil when the history tables exist and this build knows the
+// schema; ErrNoHistoryTables for an older schema, ErrSchemaNewer for a
+// newer one.
+func (a *ApplyDB) HasHistory() error {
+	if err := notNewer(a.schema, applyMigrations); err != nil {
+		return err
+	}
+	if a.schema < historySchema {
+		return fmt.Errorf("%w (schema %d)", ErrNoHistoryTables, a.schema)
+	}
+	return nil
+}
+
+// CreateApplyAtSchema creates apply.db migrated only up to schema, as an
+// older build left it. Tests use it to stand in for such a file.
+func CreateApplyAtSchema(path string, schema int) error {
+	if schema < 1 || schema > len(applyMigrations) {
+		return fmt.Errorf("state: no apply.db schema %d", schema)
+	}
+	db, err := openMode(path, false, applyMigrations[:schema], "DELETE")
+	if err != nil {
+		return err
+	}
+	return db.Close()
 }
 
 // OpenApplyReadOnly opens an existing apply.db without creating or migrating it.
@@ -66,7 +127,7 @@ func OpenApplyReadOnly(path string) (*ApplyDB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ApplyDB{db}, nil
+	return &ApplyDB{db: db}, nil
 }
 
 func (a *ApplyDB) Close() error { return a.db.Close() }

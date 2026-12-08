@@ -184,7 +184,10 @@ func sayConfigDiffers(w io.Writer, reg *plan.ApplyRegistry, p *plan.Plan, raw []
 
 // recordAdminAction copies an admin-action event's fields into apply.db's
 // admin_actions when the registry for the command's --root can be built and
-// is trusted. The event is the record of truth: any failure here is silent.
+// is trusted. It never creates or migrates apply.db: an apply.db an older
+// build left (no history tables) gets no row, so a rollback's own note
+// cannot make the restored file unreadable to the build it restored. The
+// event is the record of truth: any failure here is silent.
 // A successful apply is not copied: its config version is its record.
 func (e *env) recordAdminAction(f map[string]string) {
 	if f["action"] == "apply" && f["outcome"] == "" {

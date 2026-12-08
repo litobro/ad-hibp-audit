@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/litobro/ad-hibp-audit/internal/plan"
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 // Plan runs `adhibp plan`.
@@ -27,6 +28,16 @@ func runPlan(args []string, e *env) int {
 	ctx := context.Background()
 	cfg, raw, hash, err := c.loadConfig()
 	if err != nil {
+		return e.finish("plan", err)
+	}
+	// A database a newer build migrated is refused here, not read past: an
+	// older build's plan failing is how upgrade --rollback learns this
+	// build cannot run on the current state. (apply.db is checked when the
+	// registry is read.)
+	if err := state.CheckStateSchema(c.paths().StateDB()); err != nil {
+		return e.finish("plan", err)
+	}
+	if err := state.CheckAuditSchema(c.paths().AuditDB()); err != nil {
 		return e.finish("plan", err)
 	}
 	adm, err := e.connect(ctx, cfg)

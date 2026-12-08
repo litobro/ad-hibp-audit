@@ -1285,3 +1285,61 @@ func TestUpgradeRollbackUnknownInstalledUndoAcceptsAnyVersion(t *testing.T) {
 		t.Fatalf("1900 = %+v", a)
 	}
 }
+
+// The first upgrade on a real install: the installed build predates
+// version stamping (it prints a bare "dev") and its apply.db is at schema 1
+// (registry only). The new build fails to start, so upgrade rolls back on
+// its own; nothing on the way back may migrate apply.db, or the old build
+// would refuse it.
+func TestUpgradeFromBareDevRollbackKeepsApplySchema(t *testing.T) {
+	u := newUpgrade(t, "dev", "v1.3.0")
+	run := u.e.runExe
+	u.e.runExe = func(ctx context.Context, path string, args ...string) (string, string, error) {
+		if len(args) == 1 && args[0] == "version" && u.read(path) == "exe:dev" {
+			return "dev\n", "", nil // builds before stamping print only this
+		}
+		return run(ctx, path, args...)
+	}
+	u.trustRegistry()
+	// On Windows the registry and the snapshotted apply.db are one file;
+	// here they are two, so both start at schema 1 and both are checked.
+	live, reg := u.paths().ApplyDB(), plan.ApplyDBPath(u.root)
+	for _, p := range []string{live, reg} {
+		os.Remove(p)
+		if err := state.CreateApplyAtSchema(p, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The new build migrates the live apply.db before it fails.
+	first := true
+	u.svc.onStart = func() {
+		if first {
+			first = false
+			if db, err := state.OpenApply(live); err == nil {
+				db.Close()
+			}
+		}
+	}
+	u.svc.startErrs = []error{errors.New("service did not start")}
+	if code := u.run("--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if got := u.read(u.installed); got != "exe:dev" {
+		t.Fatalf("installed = %q\n%s", got, u.dump())
+	}
+	for _, p := range []string{live, reg} {
+		if v := schemaOf(t, p); v != 1 {
+			t.Fatalf("%s is at schema %d after the rollback, want 1\n%s", p, v, u.dump())
+		}
+	}
+	e := u.event(events.EvUpgradeRolledBack)
+	if e == nil || e.Fields["from"] != "v1.3.0" || e.Fields["to"] != "dev" || e.Fields["detail"] != "start_failed" {
+		t.Fatalf("1931 = %+v\n%s", e, u.dump())
+	}
+	if a := u.event(events.EvAdminAction); a == nil || a.Fields["outcome"] != "failed" {
+		t.Fatalf("1900 = %+v", a)
+	}
+	if !strings.Contains(u.err.String(), "rolled back: dev answers") {
+		t.Fatalf("old build not confirmed\n%s", u.dump())
+	}
+}
