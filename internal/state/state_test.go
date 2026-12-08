@@ -556,3 +556,27 @@ func TestAllExceptionsIncludesExpiredAndSAM(t *testing.T) {
 		t.Fatalf("created %v", got[0].Created)
 	}
 }
+
+func TestFlagsChangedSince(t *testing.T) {
+	a, p := newAudit(t)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for i, at := range []time.Time{t0.Add(-time.Hour), t0.Add(-time.Minute), t0.Add(time.Hour)} {
+		if err := a.Flag(Flag{GUID: g(byte(i + 1)), SAM: "u", FlaggedAt: at, Status: StatusFlagged}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.CloseFlag(g(2), "changed"); err != nil { // closed now: after t0
+		t.Fatal(err)
+	}
+	ro, err := OpenAudit(p, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if n, err := ro.FlagsChangedSince(t0); err != nil || n != 2 {
+		t.Fatalf("since t0: %d %v, want 2", n, err)
+	}
+	if n, err := ro.FlagsChangedSince(time.Now().Add(time.Hour)); err != nil || n != 0 {
+		t.Fatalf("since the future: %d %v", n, err)
+	}
+}

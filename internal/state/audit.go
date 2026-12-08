@@ -182,6 +182,13 @@ func (a *AuditDB) CloseFlag(g ad.GUID, reason string) error {
 	return affected(res, err)
 }
 
+// FlagsChangedSince counts ledger rows flagged or closed after t.
+func (a *AuditDB) FlagsChangedSince(t time.Time) (int, error) {
+	var n int
+	err := a.db.QueryRow(`SELECT COUNT(*) FROM flags WHERE flagged_at > ? OR closed_at > ?`, ts(t), ts(t)).Scan(&n)
+	return n, err
+}
+
 func affected(res sql.Result, err error) error {
 	if err != nil {
 		return err
