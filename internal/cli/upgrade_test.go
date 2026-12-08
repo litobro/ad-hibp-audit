@@ -212,6 +212,9 @@ func TestUpgradeSuccess(t *testing.T) {
 	if got := u.read(u.installed + ".prev"); got != "exe:v1.2.0" {
 		t.Fatalf(".prev = %q", got)
 	}
+	if _, err := os.Stat(u.installed + ".new"); !os.IsNotExist(err) {
+		t.Fatalf(".new left: %v", err)
+	}
 	snap := u.snapDir()
 	for name, want := range map[string]string{"apply.db": "apply-old", "state.db": "state-old", "state.db-wal": "state-wal-old", "audit.db": "audit-old", "adhibp.yaml": "config-old"} {
 		if got := u.read(filepath.Join(snap, name)); got != want {
@@ -341,7 +344,7 @@ func (u *upHarness) assertRolledBack(code int) {
 	if e == nil || e.Fields["from"] != "v1.2.0" || e.Fields["to"] != "v1.3.0" || e.Fields["detail"] == "" || len(e.Fields["sha256"]) != 64 {
 		u.t.Fatalf("1931 = %+v\n%s", e, u.dump())
 	}
-	if strings.Contains(e.Fields["detail"], "restore failed") {
+	if strings.Contains(e.Fields["detail"], "restore_failed") {
 		u.t.Fatalf("detail %q", e.Fields["detail"])
 	}
 	a := u.event(events.EvAdminAction)
@@ -374,8 +377,18 @@ func TestUpgradeStartFailureRollsBack(t *testing.T) {
 	u.migrateOnStart()
 	u.svc.startErrs = []error{errors.New("service did not start")}
 	u.assertRolledBack(u.run("--yes"))
-	if d := u.event(events.EvUpgradeRolledBack).Fields["detail"]; !strings.Contains(d, "service did not start") {
+	// Events carry the cause code; the error text is on stderr only.
+	if d := u.event(events.EvUpgradeRolledBack).Fields["detail"]; d != "start_failed" {
 		t.Fatalf("detail %q", d)
+	}
+	if d := u.event(events.EvAdminAction).Fields["detail"]; d != "start_failed" {
+		t.Fatalf("1900 detail %q", d)
+	}
+	if !strings.Contains(u.err.String(), "service did not start") {
+		t.Fatalf("stderr lacks the cause\n%s", u.dump())
+	}
+	if _, err := os.Stat(u.installed + ".new"); !os.IsNotExist(err) {
+		t.Fatalf(".new left after rollback: %v", err)
 	}
 }
 
@@ -384,6 +397,9 @@ func TestUpgradeWrongVersionRollsBack(t *testing.T) {
 	u.migrateOnStart()
 	u.pipeVersion = "v1.2.0" // the new exe starts but answers with the old version
 	u.assertRolledBack(u.run("--yes"))
+	if d := u.event(events.EvUpgradeRolledBack).Fields["detail"]; d != "wrong_version" {
+		t.Fatalf("detail %q", d)
+	}
 	waits := 0
 	for _, d := range u.sleeps {
 		if d == 2*time.Second {
@@ -400,6 +416,9 @@ func TestUpgradeSilentNewBuildRollsBack(t *testing.T) {
 	u.migrateOnStart()
 	u.silentNew = true // the new build never answers the pipe
 	u.assertRolledBack(u.run("--yes"))
+	if d := u.event(events.EvUpgradeRolledBack).Fields["detail"]; d != "no_answer" {
+		t.Fatalf("detail %q", d)
+	}
 }
 
 func TestUpgradeWaitsForAudit(t *testing.T) {
@@ -471,28 +490,120 @@ func TestUpgradeWaitInterruptedChangesNothing(t *testing.T) {
 
 func TestUpgradeSwapUsesRename(t *testing.T) {
 	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	staged := u.installed + ".new"
 	var ops []string
 	u.e.renameFile = func(old, new string) error {
-		ops = append(ops, "rename "+old+" "+new)
+		if old == u.installed || new == u.installed {
+			ops = append(ops, "rename "+old+" "+new)
+		}
 		return os.Rename(old, new)
 	}
 	u.e.copyFile = func(src, dst string) error {
 		if dst == u.installed {
-			// The running image must have been moved aside, never
-			// opened for writing.
-			if _, err := os.Stat(u.installed); !os.IsNotExist(err) {
-				t.Fatalf("installed path written while it still exists (err %v)", err)
+			t.Fatalf("the installed path was opened for writing")
+		}
+		if dst == staged {
+			// Staged before any service stops.
+			if u.svc.index("stop adhibp-sync") >= 0 {
+				t.Fatalf("staged after the services stopped: %v", u.svc.calls)
 			}
-			ops = append(ops, "copy-new")
+			ops = append(ops, "stage")
 		}
 		return copyFileSync(src, dst)
 	}
 	if code := u.run("--yes"); code != 0 {
 		t.Fatalf("exit %d\n%s", code, u.dump())
 	}
-	want := []string{"rename " + u.installed + " " + u.installed + ".prev", "copy-new"}
-	if len(ops) < 2 || ops[0] != want[0] || ops[1] != want[1] {
-		t.Fatalf("ops %v, want %v first", ops, want)
+	want := []string{"stage", "rename " + u.installed + " " + u.installed + ".prev", "rename " + staged + " " + u.installed}
+	if strings.Join(ops, "|") != strings.Join(want, "|") {
+		t.Fatalf("ops %v, want %v", ops, want)
+	}
+}
+
+func TestUpgradeStagedCopyMustMatchHash(t *testing.T) {
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	u.e.copyFile = func(src, dst string) error {
+		if dst == u.installed+".new" {
+			return os.WriteFile(dst, []byte("exe:tampered"), 0o600)
+		}
+		return copyFileSync(src, dst)
+	}
+	if code := u.run("--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.read(u.installed) != "exe:v1.2.0" || u.svc.index("stop adhibp-sync") >= 0 {
+		t.Fatalf("changed something\n%s", u.dump())
+	}
+	if _, err := os.Stat(u.installed + ".new"); !os.IsNotExist(err) {
+		t.Fatalf(".new left: %v", err)
+	}
+	if a := u.event(events.EvAdminAction); a == nil || a.Fields["detail"] != "hash_mismatch" || u.event(events.EvUpgradeRolledBack) != nil {
+		t.Fatalf("events %+v", u.events)
+	}
+}
+
+func TestUpgradeStaleStagedFileReplaced(t *testing.T) {
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	u.write(u.installed+".new", "exe:stale")
+	if code := u.run("--yes"); code != 0 || u.read(u.installed) != "exe:v1.3.0" {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+}
+
+// failRename makes renames from src fail n times before they work.
+func (u *upHarness) failRename(src string, n int) {
+	u.e.renameFile = func(old, new string) error {
+		if old == src && n > 0 {
+			n--
+			return errors.New("the process cannot access the file")
+		}
+		return os.Rename(old, new)
+	}
+}
+
+func (u *upHarness) renamePauses() int {
+	n := 0
+	for _, d := range u.sleeps {
+		if d == renamePause {
+			n++
+		}
+	}
+	return n
+}
+
+func TestUpgradeRenamesRetry(t *testing.T) {
+	// The rollback's rename of .prev back fails twice (the stopped
+	// service's image still mapped), then works.
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	u.migrateOnStart()
+	u.svc.startErrs = []error{errors.New("service did not start")}
+	u.failRename(u.installed+".prev", 2)
+	u.assertRolledBack(u.run("--yes"))
+	if n := u.renamePauses(); n != 2 {
+		t.Fatalf("%d rename pauses, want 2\n%s", n, u.dump())
+	}
+
+	// The forward swap's first rename fails twice, then works.
+	f := newUpgrade(t, "v1.2.0", "v1.3.0")
+	f.failRename(f.installed, 2)
+	if code := f.run("--yes"); code != 0 || f.read(f.installed) != "exe:v1.3.0" || f.read(f.installed+".prev") != "exe:v1.2.0" {
+		t.Fatalf("exit %d\n%s", code, f.dump())
+	}
+	if n := f.renamePauses(); n != 2 {
+		t.Fatalf("%d rename pauses, want 2", n)
+	}
+
+	// A rename that never works gives up after 20 tries (10 s).
+	g := newUpgrade(t, "v1.2.0", "v1.3.0")
+	g.failRename(g.installed, 1000)
+	if code := g.run("--yes"); code != 1 || g.read(g.installed) != "exe:v1.2.0" {
+		t.Fatalf("exit %d\n%s", code, g.dump())
+	}
+	if n := g.renamePauses(); n != renameTries-1 {
+		t.Fatalf("%d rename pauses, want %d", n, renameTries-1)
+	}
+	if a := g.event(events.EvAdminAction); a == nil || a.Fields["detail"] != "swap_failed" || g.event(events.EvUpgradeRolledBack) != nil {
+		t.Fatalf("events %+v", g.events)
 	}
 }
 
@@ -515,7 +626,7 @@ func TestUpgradeSnapshotFailureChangesNothing(t *testing.T) {
 	if u.event(events.EvUpgradeRolledBack) != nil || u.event(events.EvUpgraded) != nil {
 		t.Fatalf("events %v", u.ids())
 	}
-	if a := u.event(events.EvAdminAction); a == nil || a.Fields["outcome"] != "failed" || a.Fields["action"] != "upgrade" {
+	if a := u.event(events.EvAdminAction); a == nil || a.Fields["outcome"] != "failed" || a.Fields["action"] != "upgrade" || a.Fields["detail"] != "snapshot_failed" {
 		t.Fatalf("1900 = %+v", a)
 	}
 	// sync was running and is started again; the audit was not running.
@@ -524,6 +635,9 @@ func TestUpgradeSnapshotFailureChangesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(u.snapDir()); !os.IsNotExist(err) {
 		t.Fatalf("incomplete snapshot left as %s: %v", u.snapDir(), err)
+	}
+	if _, err := os.Stat(u.installed + ".new"); !os.IsNotExist(err) {
+		t.Fatalf("staged .new left after an abort: %v", err)
 	}
 }
 
@@ -557,7 +671,7 @@ func TestUpgradeRestoreFailureKeepsPrev(t *testing.T) {
 		t.Fatalf(".prev lost\n%s", u.dump())
 	}
 	e := u.event(events.EvUpgradeRolledBack)
-	if e == nil || !strings.Contains(e.Fields["detail"], "restore failed") {
+	if e == nil || e.Fields["detail"] != "start_failed,restore_failed" {
 		t.Fatalf("1931 = %+v", e)
 	}
 	msg := u.err.String()

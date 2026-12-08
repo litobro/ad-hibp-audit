@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
@@ -68,6 +69,16 @@ func (winSvcManager) Stop(ctx context.Context, name string) error {
 	if st.State == svc.Stopped {
 		return nil
 	}
+	// Open the service process before stopping it: the SCM reports
+	// Stopped before the process has exited and its image is unmapped,
+	// and upgrade renames that image next.
+	var proc windows.Handle
+	if st.ProcessId != 0 {
+		if h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, st.ProcessId); err == nil {
+			proc = h
+			defer windows.CloseHandle(proc)
+		}
+	}
 	if st.State != svc.StopPending {
 		if _, err := s.Control(svc.Stop); err != nil {
 			return fmt.Errorf("stop %s: %w", name, err)
@@ -76,7 +87,7 @@ func (winSvcManager) Stop(ctx context.Context, name string) error {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		if st, err = s.Query(); err == nil && st.State == svc.Stopped {
-			return nil
+			return waitExit(proc, name, 30*time.Second)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -86,6 +97,22 @@ func (winSvcManager) Stop(ctx context.Context, name string) error {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// waitExit waits up to d for the service process to exit.
+// A zero handle (the process could not be opened) is not waited for.
+func waitExit(proc windows.Handle, name string, d time.Duration) error {
+	if proc == 0 {
+		return nil
+	}
+	ev, err := windows.WaitForSingleObject(proc, uint32(d/time.Millisecond))
+	if err != nil {
+		return fmt.Errorf("wait for the %s process to exit: %w", name, err)
+	}
+	if ev != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("%s reported stopped but its process did not exit within %s", name, d.Round(time.Second))
+	}
+	return nil
 }
 
 func (winSvcManager) Start(ctx context.Context, name string) error { return startService(ctx, name) }

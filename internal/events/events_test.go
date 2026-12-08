@@ -216,3 +216,22 @@ func TestShaFieldsAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditTrailFieldsSurviveNameHiding(t *testing.T) {
+	f := map[string]string{
+		"sha256":         strings.Repeat("ab", 32),
+		"config_sha256":  strings.Repeat("cd", 32),
+		"version":        "v2.0.0",
+		"config_version": "7",
+		"from_version":   "6",
+	}
+	e := mk(t, EvAdminAction, f)
+	for _, mode := range []string{"hashed", "none"} {
+		got := ApplyNames(e, mode, []byte("k"))
+		for k, v := range f {
+			if got.Fields[k] != v {
+				t.Errorf("%s: %s = %q, want %q", mode, k, got.Fields[k], v)
+			}
+		}
+	}
+}

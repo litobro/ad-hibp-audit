@@ -177,8 +177,12 @@ var safeFields = map[string]bool{
 	"action": true, "domain": true, "outcome": true, "errors": true,
 	// Numeric sync fields: counts and the rule index.
 	"non_user_members": true, "rule": true,
-	// detail carries short machine codes only (e.g. no_space, outside_window).
+	// detail carries short machine codes only (e.g. no_space, outside_window,
+	// start_failed,restore_failed); never error text or paths.
 	"detail": true,
 	// dump is the file name of a stop-hang stack dump (1310), no path.
 	"dump": true,
+	// The change-control audit trail: build versions, config version ids
+	// and SHA-256s of config and exe files. None names an account.
+	"sha256": true, "version": true, "config_version": true, "config_sha256": true, "from_version": true,
 }

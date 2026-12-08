@@ -57,6 +57,7 @@ type upgrade struct {
 	reason string
 
 	newExe, installed, prev string
+	staged                  string // <installed>.new: the verified copy swapped in
 	from, to, sha           string
 	snapDir                 string
 	waitShown               bool
@@ -109,8 +110,15 @@ func runUpgradeCtx(ctx context.Context, args []string, e *env) int {
 		}
 	}
 
-	// Step 3: stop the services. Nothing has changed until the exe moves.
 	work := context.WithoutCancel(ctx)
+	// Stage the new exe in the install folder (it inherits the folder's
+	// ACL) and verify it, so the swap is two renames and the install path
+	// is never without an exe.
+	if err := u.stage(); err != nil {
+		return u.abort(work, nil, err)
+	}
+
+	// Step 3: stop the services. Nothing has changed until the exe moves.
 	var stopped []string
 	for _, name := range serviceNames() {
 		if name == service.AuditServiceName && !now {
@@ -123,30 +131,29 @@ func runUpgradeCtx(ctx context.Context, args []string, e *env) int {
 		}
 		st, err := e.svc.State(name)
 		if err != nil {
-			return u.abort(work, stopped, fmt.Errorf("query %s: %w", name, err))
+			return u.abort(work, stopped, failed("stop_failed", fmt.Errorf("query %s: %w", name, err)))
 		}
 		if st != "stopped" {
 			stopped = append(stopped, name) // started again if upgrade gives up
 		}
 		// Stop is sent even to a stopped service: it is a no-op then.
 		if err := e.svc.Stop(work, name); err != nil {
-			return u.abort(work, stopped, fmt.Errorf("stop %s: %w", name, err))
+			return u.abort(work, stopped, failed("stop_failed", fmt.Errorf("stop %s: %w", name, err)))
 		}
 	}
 	paths := u.c.paths()
 	u.snapDir = filepath.Join(paths.AdminDir(), "upgrade-"+u.from)
 	files := snapshotFiles(paths, u.c.configPath())
 	if err := takeSnapshot(e.copyFile, u.snapDir, files); err != nil {
-		return u.abort(work, stopped, fmt.Errorf("snapshot to %s: %w", u.snapDir, err))
+		return u.abort(work, stopped, failed("snapshot_failed", fmt.Errorf("snapshot to %s: %w", u.snapDir, err)))
 	}
-	moved, err := e.swapExe(u.installed, u.prev, u.newExe)
-	if err == nil {
-		// The file installed must be the file whose hash was shown.
-		if got, herr := fileSHA256(u.installed); herr != nil {
-			err = fmt.Errorf("hash the installed copy: %w", herr)
-		} else if got != u.sha {
-			err = fmt.Errorf("%s changed after its hash was shown (installed copy has sha256 %s)", u.newExe, got)
-		}
+	moved, err := e.swapExe(u.installed, u.prev, u.staged)
+	if err != nil {
+		err = failed("swap_failed", err)
+	} else if got, herr := fileSHA256(u.installed); herr != nil || got != u.sha {
+		// A rename does not change bytes; this guards the staged file
+		// being replaced between staging and the swap.
+		err = failed("hash_mismatch", fmt.Errorf("the installed copy does not have the sha256 shown (%v)", herr))
 	}
 	if err != nil {
 		if !moved {
@@ -157,10 +164,14 @@ func runUpgradeCtx(ctx context.Context, args []string, e *env) int {
 
 	// Step 4: start the new build and wait for it to answer.
 	if err := e.svc.Start(work, service.SyncServiceName); err != nil {
-		return u.rollBack(work, files, fmt.Errorf("start %s: %w", service.SyncServiceName, err))
+		return u.rollBack(work, files, failed("start_failed", fmt.Errorf("start %s: %w", service.SyncServiceName, err)))
 	}
-	if err := e.awaitVersion(u.to); err != nil {
-		return u.rollBack(work, files, fmt.Errorf("%s did not report %s within %s: %w", service.SyncServiceName, u.to, pipeWait, err))
+	if seen, err := e.awaitVersion(u.to); err != nil {
+		code := "no_answer"
+		if seen != "" {
+			code = "wrong_version"
+		}
+		return u.rollBack(work, files, failed(code, fmt.Errorf("%s did not report %s within %s: %w", service.SyncServiceName, u.to, pipeWait, err)))
 	}
 
 	// Step 6: record it, then show what the new build would change.
@@ -324,9 +335,14 @@ func (u *upgrade) startAgain(ctx context.Context, names []string) {
 // changed, so the stopped services start again. No 1931: nothing was rolled
 // back.
 func (u *upgrade) abort(ctx context.Context, stopped []string, cause error) int {
+	if u.staged != "" {
+		if err := os.Remove(u.staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(u.e.errOut, "could not remove %s: %v\n", u.staged, err)
+		}
+	}
 	u.startAgain(ctx, stopped)
 	fmt.Fprintf(u.e.errOut, "nothing changed: %s is still %s\n", u.installed, u.from)
-	u.e.adminAction("upgrade", u.reason, "outcome", "failed", "from", u.from, "to", u.to, "sha256", u.sha, "detail", cause.Error())
+	u.e.adminAction("upgrade", u.reason, "outcome", "failed", "from", u.from, "to", u.to, "sha256", u.sha, "detail", causeCode(cause))
 	return u.e.finish("upgrade", cause)
 }
 
@@ -351,16 +367,23 @@ func (u *upgrade) rollBack(ctx context.Context, files []snapFile, cause error) i
 		} else {
 			exeBack = true
 		}
-		if failed, err := restoreSnapshot(e.copyFile, u.snapDir, files); err != nil {
+		if notRestored, err := e.restoreSnapshot(u.snapDir, files); err != nil {
 			problems = append(problems, err.Error())
-			for _, f := range failed {
+			for _, f := range notRestored {
 				fmt.Fprintf(e.errOut, "not restored: %s (snapshot copy in %s)\n", f, u.snapDir)
 			}
 		}
 	}
-	detail := cause.Error()
+	if exeBack {
+		// The second swap rename may not have happened.
+		if err := os.Remove(u.staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(e.errOut, "could not remove %s: %v\n", u.staged, err)
+		}
+	}
+	// Events carry short codes only; the full text (with paths) is on stderr.
+	detail := causeCode(cause)
 	if len(problems) > 0 {
-		detail += "; restore failed: " + strings.Join(problems, "; ")
+		detail += ",restore_failed"
 		fmt.Fprintf(e.errOut, "ROLLBACK INCOMPLETE: %s\n", strings.Join(problems, "; "))
 		if !exeBack {
 			fmt.Fprintf(e.errOut, "the old exe (%s) is %s; it belongs at %s\n", u.from, u.prev, u.installed)
@@ -370,12 +393,12 @@ func (u *upgrade) rollBack(ctx context.Context, files []snapFile, cause error) i
 		return u.rolledBack(detail)
 	}
 	if err := e.svc.Start(ctx, service.SyncServiceName); err != nil {
-		detail += fmt.Sprintf("; the old version did not start: %v", err)
+		detail += ",old_start_failed"
 		fmt.Fprintf(e.errOut, "old exe and snapshot restored, but %s did not start: %v\n", service.SyncServiceName, err)
 		return u.rolledBack(detail)
 	}
-	if err := e.awaitVersion(u.from); err != nil {
-		detail += fmt.Sprintf("; the old version did not answer: %v", err)
+	if _, err := e.awaitVersion(u.from); err != nil {
+		detail += ",old_no_answer"
 		fmt.Fprintf(e.errOut, "old exe and snapshot restored, but %s did not report %s: %v\n", service.SyncServiceName, u.from, err)
 		return u.rolledBack(detail)
 	}
@@ -392,21 +415,23 @@ func (u *upgrade) rolledBack(detail string) int {
 }
 
 // awaitVersion polls the status pipe until it reports want: up to 60 s, 2 s
-// apart. It returns the last thing the pipe said otherwise.
-func (e *env) awaitVersion(want string) error {
+// apart. Otherwise it returns the last thing the pipe said, and seen is the
+// last other version it reported ("" if it never answered).
+func (e *env) awaitVersion(want string) (seen string, err error) {
 	start := time.Now()
 	var last error
 	for i := 0; ; i++ {
 		v, err := e.pipeVersion()
 		if err == nil && v == want {
-			return nil
+			return v, nil
 		}
 		last = err
 		if err == nil {
+			seen = v
 			last = fmt.Errorf("it reports %s", v)
 		}
 		if i >= int(pipeWait/pipePoll) || time.Since(start) >= pipeWait {
-			return last
+			return seen, last
 		}
 		e.sleep(pipePoll)
 	}
@@ -524,7 +549,7 @@ func takeSnapshot(copyFile func(src, dst string) error, dir string, files []snap
 // does not have (a -wal the new build created) is deleted, so SQLite never
 // replays a newer WAL into an older database. It carries on past failures
 // and returns the live paths it could not restore.
-func restoreSnapshot(copyFile func(src, dst string) error, dir string, files []snapFile) (failed []string, err error) {
+func (e *env) restoreSnapshot(dir string, files []snapFile) (failed []string, err error) {
 	var errs []error
 	for _, f := range files {
 		src := filepath.Join(dir, f.name)
@@ -536,7 +561,7 @@ func restoreSnapshot(copyFile func(src, dst string) error, dir string, files []s
 		} else if serr != nil {
 			ferr = serr
 		} else {
-			ferr = replaceFile(copyFile, src, f.live)
+			ferr = e.replaceFile(src, f.live)
 		}
 		if ferr != nil {
 			failed = append(failed, f.live)
@@ -546,17 +571,17 @@ func restoreSnapshot(copyFile func(src, dst string) error, dir string, files []s
 	return failed, errors.Join(errs...)
 }
 
-// replaceFile copies src next to dst and renames it over dst, so dst is
-// either the old file or the whole new one.
-func replaceFile(copyFile func(src, dst string) error, src, dst string) error {
+// replaceFile copies src next to dst and renames it over dst (retrying), so
+// dst is either the old file or the whole new one.
+func (e *env) replaceFile(src, dst string) error {
 	tmp := dst + ".restore"
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := copyFile(src, tmp); err != nil {
+	if err := e.copyFile(src, tmp); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := e.renameRetry(tmp, dst); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -564,18 +589,20 @@ func replaceFile(copyFile func(src, dst string) error, src, dst string) error {
 }
 
 // swapExe moves the installed exe to prev (replacing an older prev) and
-// copies src to the installed path. It renames rather than overwrites, so
-// it works while the installed file is the running image. moved reports
-// whether the installed exe was moved: from then on restoreExe undoes it.
-func (e *env) swapExe(installed, prev, src string) (moved bool, err error) {
+// renames staged (a verified copy in the same folder) to the installed path.
+// Both steps are renames, so the swap works while the installed file is the
+// running image and the install path is empty only between two renames.
+// moved reports whether the installed exe was moved: from then on
+// restoreExe undoes it.
+func (e *env) swapExe(installed, prev, staged string) (moved bool, err error) {
 	if err := os.Remove(prev); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, fmt.Errorf("remove the old %s: %w", prev, err)
 	}
-	if err := e.renameFile(installed, prev); err != nil {
+	if err := e.renameRetry(installed, prev); err != nil {
 		return false, fmt.Errorf("move %s to %s: %w", installed, prev, err)
 	}
-	if err := e.copyFile(src, installed); err != nil {
-		return true, fmt.Errorf("copy %s to %s: %w", src, installed, err)
+	if err := e.renameRetry(staged, installed); err != nil {
+		return true, fmt.Errorf("move %s to %s: %w", staged, installed, err)
 	}
 	return true, nil
 }
@@ -584,8 +611,67 @@ func (e *env) swapExe(installed, prev, src string) (moved bool, err error) {
 // replaced, never deleted first), so the installed path always holds an exe.
 // prev is never deleted: if the rename fails both files are where they were.
 func (e *env) restoreExe(installed, prev string) error {
-	if err := e.renameFile(prev, installed); err != nil {
+	if err := e.renameRetry(prev, installed); err != nil {
 		return fmt.Errorf("move %s back to %s: %w", prev, installed, err)
 	}
 	return nil
+}
+
+const (
+	renameTries = 20                     // a rename is tried this many times
+	renamePause = 500 * time.Millisecond // apart: up to 10 s in all
+)
+
+// renameRetry renames old to new, retrying for up to 10 s: a just-stopped
+// service's image or database can stay open for a moment after the SCM
+// reports it stopped.
+func (e *env) renameRetry(old, new string) error {
+	for i := 1; ; i++ {
+		err := e.renameFile(old, new)
+		if err == nil || i >= renameTries {
+			return err
+		}
+		e.sleep(renamePause)
+	}
+}
+
+// stage copies the new exe to <installed>.new, replacing a stale one, and
+// checks it has the hash shown at the prompt.
+func (u *upgrade) stage() error {
+	u.staged = u.installed + ".new"
+	if err := os.Remove(u.staged); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return failed("copy_failed", fmt.Errorf("remove a stale %s: %w", u.staged, err))
+	}
+	if err := u.e.copyFile(u.newExe, u.staged); err != nil {
+		return failed("copy_failed", fmt.Errorf("copy %s to %s: %w", u.newExe, u.staged, err))
+	}
+	got, err := fileSHA256(u.staged)
+	if err != nil {
+		return failed("copy_failed", fmt.Errorf("hash %s: %w", u.staged, err))
+	}
+	if got != u.sha {
+		return failed("hash_mismatch", fmt.Errorf("%s changed after its hash was shown (the copy has sha256 %s)", u.newExe, got))
+	}
+	return nil
+}
+
+// upgradeError is a failure with the short code that events carry as
+// detail. Its text, which may hold paths, goes to stderr only.
+type upgradeError struct {
+	code string
+	err  error
+}
+
+func (u upgradeError) Error() string { return u.err.Error() }
+func (u upgradeError) Unwrap() error { return u.err }
+
+func failed(code string, err error) error { return upgradeError{code, err} }
+
+// causeCode is err's event code.
+func causeCode(err error) string {
+	var ue upgradeError
+	if errors.As(err, &ue) {
+		return ue.code
+	}
+	return "failed"
 }
