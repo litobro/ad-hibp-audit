@@ -167,8 +167,8 @@ func TestPlanFromScratchGolden(t *testing.T) {
 			}
 		}
 	}
-	if repl != 2 {
-		t.Errorf("want 2 replication ACEs, got %d", repl)
+	if repl != 3 { // Get-Changes, Get-Changes-All, Unexpire-Password
+		t.Errorf("want 3 domain-head ACEs, got %d", repl)
 	}
 	pwd := find(p, "ace", "grant", staffOU)
 	if pwd == nil || !pwd.Op.ACE.InheritUsers || pwd.Op.ACE.ObjectType != ad.AttrPwdLastSet || pwd.Op.ACE.Trustee != "gmsa-hibp-aud$" {
@@ -228,7 +228,9 @@ func TestApplyFromScratchThenPlanIsEmpty(t *testing.T) {
 		t.Fatalf("sync retrievers %v", syn.Retrievers)
 	}
 	head, _ := e.ad.ReadSD(ctx, domainDN)
-	for _, r := range []ad.GUID{ad.RightReplGetChanges, ad.RightReplGetChangesAll} {
+	// Unexpire-Password lets the audit write pwdLastSet = -1 (start the grace
+	// period); without it AD refuses that write with INSUFF_ACCESS_RIGHTS.
+	for _, r := range []ad.GUID{ad.RightReplGetChanges, ad.RightReplGetChangesAll, ad.RightUnexpirePassword} {
 		if !head.HasACE(ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent, ObjectType: r, SID: aud.SID}) {
 			t.Errorf("domain head lacks %s for audit", r)
 		}

@@ -985,6 +985,11 @@ func (df *differ) aces() error {
 			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChanges},
 		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "DS-Replication-Get-Changes-All",
 			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChangesAll},
+		// Needed to write pwdLastSet = -1 (start the grace period). It only
+		// takes effect where the audit can also write pwdLastSet, which is
+		// the delegated scope OUs below.
+		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "Unexpire-Password",
+			Mask: ad.RightDSControlAccess, ObjectType: ad.RightUnexpirePassword},
 	}
 	for _, g := range df.m.Shadow {
 		specs = append(specs, ACESpec{TargetDN: df.groupDN[strings.ToLower(g)], TargetName: "group " + g, Trustee: sync.SAM,

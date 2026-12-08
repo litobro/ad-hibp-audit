@@ -1,4 +1,4 @@
-Changes (37; [DA] needs Domain Admin):
+Changes (38; [DA] needs Domain Admin):
   1. create gmsa gmsa-hibp-sync$ [DA]
        in CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com; dNSHostName gmsa-hibp-sync.corp.contoso.com; AES only; may retrieve its password: PWAUDIT01$
   2. create gmsa gmsa-hibp-aud$ [DA]
@@ -57,21 +57,23 @@ Changes (37; [DA] needs Domain Admin):
        DS-Replication-Get-Changes to gmsa-hibp-aud$ (OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
  29. grant ace domain head [DA]
        DS-Replication-Get-Changes-All to gmsa-hibp-aud$ (OA;;CR;1131f6ad-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
- 30. grant ace group PSO-Baseline
+ 30. grant ace domain head [DA]
+       Unexpire-Password to gmsa-hibp-aud$ (OA;;CR;ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501;;<gmsa-hibp-aud$>)
+ 31. grant ace group PSO-Baseline
        write member to gmsa-hibp-sync$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-sync$>)
- 31. grant ace group PSO-Rotate
+ 32. grant ace group PSO-Rotate
        write member to gmsa-hibp-aud$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-aud$>)
- 32. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+ 33. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
        write pwdLastSet on descendant users to gmsa-hibp-aud$ (OA;CIIO;WP;bf967a0a-0de6-11d0-a285-00aa003049e2;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
- 33. create eventlog Application/adhibp
+ 34. create eventlog Application/adhibp
        register the Event Log source
- 34. grant logon-right gmsa-hibp-sync$
+ 35. grant logon-right gmsa-hibp-sync$
        Log on as a service (SeServiceLogonRight), local policy
- 35. grant logon-right gmsa-hibp-aud$
+ 36. grant logon-right gmsa-hibp-aud$
        Log on as a service (SeServiceLogonRight), local policy
- 36. create service adhibp-sync
+ 37. create service adhibp-sync
        start auto-delayed; account CORP\gmsa-hibp-sync$; command "C:\Program Files\adhibp\adhibp.exe" service sync --status-group S-1-5-21-1000-2000-3000-1102; recovery restart 1m, restart 5m, restart 15m (reset 1d)
- 37. create service adhibp-audit
+ 38. create service adhibp-audit
        start demand; account CORP\gmsa-hibp-aud$; command "C:\Program Files\adhibp\adhibp.exe" service audit; recovery restart 1m, restart 5m, restart 15m (reset 1d); sddl D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;<gmsa-hibp-sync$>)
 
 Warnings (1):

@@ -133,9 +133,13 @@ type PSOInfo struct {
 var (
 	RightReplGetChanges    = MustGUID("1131f6aa-9c07-11d1-f79f-00c04fc2dcd2") // DS-Replication-Get-Changes
 	RightReplGetChangesAll = MustGUID("1131f6ad-9c07-11d1-f79f-00c04fc2dcd2") // DS-Replication-Get-Changes-All
-	AttrMember             = MustGUID("bf9679c0-0de6-11d0-a285-00aa003049e2")
-	AttrPwdLastSet         = MustGUID("bf967a0a-0de6-11d0-a285-00aa003049e2")
-	ClassUser              = MustGUID("bf967aba-0de6-11d0-a285-00aa003049e2")
+	// RightUnexpirePassword (Unexpire-Password, applies to the domain object)
+	// is required to write pwdLastSet = -1: AD sets pwdLastSet to the current
+	// time only for a caller holding it, and otherwise refuses the write.
+	RightUnexpirePassword = MustGUID("ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501")
+	AttrMember            = MustGUID("bf9679c0-0de6-11d0-a285-00aa003049e2")
+	AttrPwdLastSet        = MustGUID("bf967a0a-0de6-11d0-a285-00aa003049e2")
+	ClassUser             = MustGUID("bf967aba-0de6-11d0-a285-00aa003049e2")
 )
 
 // Values written to new objects.

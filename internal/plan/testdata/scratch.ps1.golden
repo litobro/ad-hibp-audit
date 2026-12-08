@@ -292,30 +292,33 @@ Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1o
 # --- 29. grant ace domain head [DA]
 Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
-# --- 30. grant ace group PSO-Baseline
+# --- 30. grant ace domain head [DA]
+Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType 'ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501' -InheritUsers $false
+
+# --- 31. grant ace group PSO-Baseline
 Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
-# --- 31. grant ace group PSO-Rotate
+# --- 32. grant ace group PSO-Rotate
 Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
-# --- 32. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+# --- 33. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
 Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
 
-# --- 33. create eventlog Application/adhibp
+# --- 34. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {
     New-EventLog -LogName Application -Source 'adhibp'
 }
 
-# --- 34. grant logon-right gmsa-hibp-sync$
+# --- 35. grant logon-right gmsa-hibp-sync$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLXN5bmMk')), 'SeServiceLogonRight')
 
-# --- 35. grant logon-right gmsa-hibp-aud$
+# --- 36. grant logon-right gmsa-hibp-aud$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLWF1ZCQ=')), 'SeServiceLogonRight')
 
-# --- 36. create service adhibp-sync
+# --- 37. create service adhibp-sync
 Set-AdhibpService -Name 'adhibp-sync' -DisplayName (D 'YWRoaWJwIHN5bmM=') -Description (D 'YWRoaWJwOiBzaGFkb3cgZ3JvdXAgc3luYywgaGFzaCBzdG9yZSB1cGRhdGVzLCBvdXRwdXRzIGFuZCBzdGF0dXM=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2Ugc3luYyAtLXN0YXR1cy1ncm91cCBTLTEtNS0yMS0xMDAwLTIwMDAtMzAwMC0xMTAy') -Account (D 'Q09SUFxnbXNhLWhpYnAtc3luYyQ=') -Start 'auto-delayed' -Sddl (D '') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
-# --- 37. create service adhibp-audit
+# --- 38. create service adhibp-audit
 Set-AdhibpService -Name 'adhibp-audit' -DisplayName (D 'YWRoaWJwIGF1ZGl0') -Description (D 'YWRoaWJwOiBicmVhY2hlZC1wYXNzd29yZCBhdWRpdCAoc3RhcnRlZCBieSBhZGhpYnAtc3luYyk=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2UgYXVkaXQ=') -Account (D 'Q09SUFxnbXNhLWhpYnAtYXVkJA==') -Start 'demand' -Sddl (D 'RDooQTs7Q0NMQ1NXUlBXUERUTE9DUlJDOzs7U1kpKEE7O0NDRENMQ1NXUlBXUERUTE9DUlNEUkNXRFdPOzs7QkEpKEE7O0NDTENTV0xPUkM7OztJVSkoQTs7Q0NMQ1NXTE9SQzs7O1NVKShBOztMQ1JQOzs7e3N5bmN9KQ==') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
 Write-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'
