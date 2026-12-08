@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/litobro/ad-hibp-audit/internal/state"
 	"time"
 )
 
@@ -60,11 +62,11 @@ func TestHistoryAllMergesModeChanges(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 5 {
+	if len(lines) != 4 {
 		t.Fatalf("output:\n%s", out)
 	}
 	if !strings.Contains(lines[1], "second") || !strings.HasPrefix(lines[2], "-") ||
-		!strings.Contains(lines[2], "enforce") || !strings.Contains(lines[2], "enforced: go live") || !strings.Contains(lines[3], "enforce_on") || !strings.Contains(lines[4], "first") {
+		!strings.Contains(lines[2], "enforce") || !strings.Contains(lines[2], "enforced: go live") || !strings.Contains(lines[3], "first") {
 		t.Fatalf("order:\n%s", out)
 	}
 	// without --all the mode row is absent
@@ -140,5 +142,16 @@ func TestDiffUnknownVersion(t *testing.T) {
 	h.reset()
 	if code := runDiff(h.args("1", "99"), h.e); code != 1 || !strings.Contains(h.err.String(), "no config version 99") {
 		t.Fatalf("exit %d err %q", code, h.err.String())
+	}
+}
+
+func TestHistoryAllKeepsAdminActionsWithoutLedger(t *testing.T) {
+	h := installed(t)
+	if err := h.historyReg().AddAdminAction(state.AdminAction{At: h.now, Caller: `CORP\tester`, Action: "enforce_on", Reason: "go live"}); err != nil {
+		t.Fatal(err)
+	}
+	code, out := h.cmdOut(runHistory, "--all")
+	if code != 0 || !strings.Contains(out, "enforce_on") || !strings.Contains(h.err.String(), "omitted") {
+		t.Fatalf("exit %d out %q err %q", code, out, h.err.String())
 	}
 }

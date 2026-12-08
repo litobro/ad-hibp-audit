@@ -29,6 +29,10 @@ func Diff(args []string, out, errOut io.Writer) int { return runDiff(args, defau
 // Show runs `adhibp show`.
 func Show(args []string, out, errOut io.Writer) int { return runShow(args, defaultEnv(out, errOut)) }
 
+// ledgerRecorded are admin actions that audit.db also records (mode_history
+// and exceptions).
+var ledgerRecorded = map[string]bool{"enforce_on": true, "enforce_off": true, "enforce_auto": true, "exception_add": true}
+
 type histRow struct {
 	id, caller, kind, reason, build string
 	at                              time.Time
@@ -89,12 +93,17 @@ func runHistory(args []string, e *env) int {
 		if err != nil && !errors.Is(err, plan.ErrHistoryUnavailable) {
 			return e.finish("history", hintRegistry(err))
 		}
-		for _, x := range xs {
-			rows = append(rows, histRow{"-", x.Caller, x.Action, x.Reason, x.ExeVersion, x.At})
+		more, lerr := c.ledgerRows()
+		if lerr != nil {
+			fmt.Fprintf(e.errOut, "history: enforcement mode changes and exceptions omitted: %v\n", lerr)
 		}
-		more, err := c.ledgerRows()
-		if err != nil {
-			fmt.Fprintf(e.errOut, "history: enforcement mode changes and exceptions omitted: %v\n", err)
+		for _, x := range xs {
+			// The ledger rows are the richer copy of these actions; keep the
+			// admin_actions rows only when the ledger could not be read.
+			if lerr == nil && ledgerRecorded[x.Action] {
+				continue
+			}
+			rows = append(rows, histRow{"-", x.Caller, x.Action, x.Reason, x.ExeVersion, x.At})
 		}
 		rows = append(rows, more...)
 	}
