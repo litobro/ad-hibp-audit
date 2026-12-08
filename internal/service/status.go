@@ -113,6 +113,11 @@ type UserStatus struct {
 	// passed, an admin unflag, ...).
 	Cleared     bool   `json:"cleared,omitempty"`
 	CloseReason string `json:"close_reason,omitempty"`
+	// MustChange reports pwdLastSet = 0: the password is expired and must
+	// be changed at next sign-in. The audit leaves an account so when the
+	// second write of a flag's clock restart fails (unexpire_failed) or on
+	// a privileged forced expiry; an unflag does not undo it.
+	MustChange bool `json:"must_change,omitempty"`
 }
 
 // WriteMessage writes v as one JSON line.

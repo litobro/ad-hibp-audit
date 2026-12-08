@@ -157,12 +157,15 @@ func (e *env) statusUser(c *common, sam string) int {
 			if u.PasswordChanged {
 				fmt.Fprint(e.out, "; password changed since the flag, awaiting re-check")
 			}
-			fmt.Fprintln(e.out)
 		case u.Cleared:
-			fmt.Fprintf(e.out, "%s: not flagged (cleared: %s)\n", u.User, u.CloseReason)
+			fmt.Fprintf(e.out, "%s: not flagged (cleared: %s)", u.User, u.CloseReason)
 		default:
-			fmt.Fprintf(e.out, "%s: not flagged\n", u.User)
+			fmt.Fprintf(e.out, "%s: not flagged", u.User)
 		}
+		if u.MustChange {
+			fmt.Fprint(e.out, "; password expired: must change at next sign-in")
+		}
+		fmt.Fprintln(e.out)
 		return 0
 	}
 	fmt.Fprintf(e.errOut, "status pipe unavailable (%v); using the last audit snapshot\n", err)

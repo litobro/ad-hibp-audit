@@ -366,6 +366,23 @@ func TestUserStatus(t *testing.T) {
 	}
 }
 
+// M-11: a password left at pwdLastSet = 0 (unexpire_failed, a forced
+// expiry, or an administrator's "must change") is shown, flagged or not.
+func TestUserStatusMustChange(t *testing.T) {
+	u := ad.User{SAM: "jdoe", PwdLastSet: 0}
+	if us := userStatus(u, nil); !us.MustChange {
+		t.Fatalf("not flagged: %+v", us)
+	}
+	open := &state.Flag{SAM: "jdoe", FlaggedAt: at(1, 30), ExpiresAt: at(1, 30), Status: state.StatusFlagged}
+	if us := userStatus(u, open); !us.MustChange || !us.Flagged || us.PasswordChanged {
+		t.Fatalf("flagged: %+v", us)
+	}
+	u.PwdLastSet = 133000000000000000
+	if us := userStatus(u, open); us.MustChange {
+		t.Fatalf("normal password: %+v", us)
+	}
+}
+
 func TestSecretSetEmitsAdminAction(t *testing.T) {
 	e := newSyncEnv(t)
 	store := &memSecrets{}

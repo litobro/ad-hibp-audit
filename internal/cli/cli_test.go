@@ -484,6 +484,58 @@ func TestUnflagEmits1101(t *testing.T) {
 	}
 }
 
+// M-11: unflag says when the password stays expired (pwdLastSet = 0, for
+// example after unexpire_failed): removing the flag does not restore it.
+func TestUnflagShowsPasswordLeftExpired(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		pls  int64
+		note bool
+	}{{"at zero", 0, true}, {"normal", 132000000000000000, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.writeConfig(nil)
+			h.adm.AddGroupNamed("PSO-Rotate", testDomainDN)
+			u := ad.User{GUID: ad.GUID{0xC0, 1}, SAM: "alice", DN: "CN=alice," + staffOU, Enabled: true, PwdLastSet: c.pls}
+			h.adm.AddUser(u)
+			h.adm.AddMember("CN=PSO-Rotate,"+testDomainDN, u.GUID)
+			db := h.newLedger()
+			if err := db.Flag(state.Flag{GUID: u.GUID, SAM: "alice", FlaggedAt: h.now, OrigPwdLastSet: 132000000000000000,
+				ExpiresAt: h.now, Status: state.StatusFlagged}); err != nil {
+				t.Fatal(err)
+			}
+			db.Close()
+			if code := runUnflag(h.args("alice", "-m", "false positive"), h.e); code != 0 {
+				t.Fatalf("exit %d: %s", code, h.err.String())
+			}
+			got := strings.Contains(h.out.String(), "must change it at next sign-in")
+			if got != c.note {
+				t.Fatalf("note=%v, want %v:\n%s", got, c.note, h.out.String())
+			}
+		})
+	}
+}
+
+// M-11: status <user> shows a password left expired (pwdLastSet = 0).
+func TestStatusUserShowsMustChange(t *testing.T) {
+	h := newHarness(t)
+	h.pipe = &service.Handler{
+		User: func(_ context.Context, sam string) (service.UserStatus, error) {
+			return service.UserStatus{User: sam, Flagged: true, Status: "flagged", FlaggedAt: h.now, Deadline: h.now, MustChange: true}, nil
+		},
+	}
+	if code := runStatus(h.args("alice"), h.e); code != 0 || !strings.Contains(h.out.String(), "password expired: must change at next sign-in") {
+		t.Fatalf("exit %d\n%s%s", code, h.out.String(), h.err.String())
+	}
+	h.pipe.User = func(_ context.Context, sam string) (service.UserStatus, error) {
+		return service.UserStatus{User: sam, MustChange: true}, nil
+	}
+	h.reset()
+	if code := runStatus(h.args("bob"), h.e); code != 0 || !strings.Contains(h.out.String(), "bob: not flagged; password expired: must change at next sign-in") {
+		t.Fatalf("exit %d\n%s%s", code, h.out.String(), h.err.String())
+	}
+}
+
 func initArgs(h *harness, extra ...string) []string {
 	return h.args(append([]string{"--domain", "corp.contoso.com", "--timezone", "America/Vancouver",
 		"--include-ou", staffOU, "--host", "PWAUDIT01$", "-m", "initial setup"}, extra...)...)

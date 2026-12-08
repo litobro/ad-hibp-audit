@@ -73,5 +73,10 @@ func runUnflag(args []string, e *env) int {
 	})
 	e.adminAction("unflag", reason, "user", u.SAM)
 	fmt.Fprintf(e.out, "%s unflagged\n", u.SAM)
+	if u.PwdLastSet == 0 {
+		// Left by unexpire_failed or a forced expiry: unflag does not and
+		// cannot restore the old pwdLastSet.
+		fmt.Fprintf(e.out, "note: %s's password is still expired (pwdLastSet = 0): the user must change it at next sign-in; unflag does not undo that\n", u.SAM)
+	}
 	return 0
 }

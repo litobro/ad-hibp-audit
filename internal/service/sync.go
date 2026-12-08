@@ -564,7 +564,7 @@ func (s *SyncService) UserInfo(ctx context.Context, sam string) (UserStatus, err
 }
 
 func userStatus(u ad.User, f *state.Flag) UserStatus {
-	us := UserStatus{User: u.SAM}
+	us := UserStatus{User: u.SAM, MustChange: u.PwdLastSet == 0}
 	if f == nil {
 		return us
 	}
