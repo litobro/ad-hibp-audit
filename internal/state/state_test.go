@@ -519,3 +519,40 @@ func TestAdminActionsOrder(t *testing.T) {
 		t.Fatalf("order: %+v %v", l, err)
 	}
 }
+
+func TestModeHistoryReader(t *testing.T) {
+	a, _ := newAudit(t)
+	if got, err := a.ModeHistory(); err != nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+	a.SetMode(ModeEnforced, "CORP\\a", "go live")
+	a.SetMode(ModeReportOnly, "CORP\\b", "back off")
+	got, err := a.ModeHistory()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got[0].Mode != ModeEnforced || got[0].By != "CORP\\a" || got[0].Reason != "go live" || got[1].Mode != ModeReportOnly {
+		t.Fatalf("order/fields: %+v", got)
+	}
+	if got[0].At.IsZero() || got[1].At.Before(got[0].At) {
+		t.Fatalf("times: %+v", got)
+	}
+}
+
+func TestAllExceptionsIncludesExpiredAndSAM(t *testing.T) {
+	a, _ := newAudit(t)
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	a.AddException(Exception{GUID: g(1), Owner: "o1", Reason: "old", Created: now.Add(-48 * time.Hour), Expires: now.Add(-time.Hour)})
+	a.AddException(Exception{GUID: g(2), Owner: "o2", Reason: "live", Created: now, Expires: now.Add(time.Hour)})
+	a.Flag(Flag{GUID: g(2), SAM: "jdoe", FlaggedAt: now, ExpiresAt: now.Add(time.Hour), Status: StatusFlagged})
+	got, err := a.AllExceptions()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got[0].Reason != "old" || got[0].SAM != "" || got[1].Owner != "o2" || got[1].SAM != "jdoe" {
+		t.Fatalf("%+v", got)
+	}
+	if !got[0].Created.Equal(now.Add(-48 * time.Hour)) {
+		t.Fatalf("created %v", got[0].Created)
+	}
+}
