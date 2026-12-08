@@ -881,10 +881,10 @@ func TestPlanAdoptsUnregisteredPSOAppliedToGroup(t *testing.T) {
 	f := e.ad
 	f.AddGroupNamed("PSO-Rotate", usersCN)
 	_, rot := e.cfg.Domain().ResolvedPolicies()
-	f.AddPSO("EarlyExpire", psoSettings(rot), "CN=PSO-Rotate,"+usersCN)
+	f.AddPSO("Legacy-Rotate", psoSettings(rot), "CN=PSO-Rotate,"+usersCN)
 	p := e.build(t)
-	if c := find(p, "pso", "adopt", "EarlyExpire"); c == nil {
-		t.Fatalf("EarlyExpire not adopted: %+v", p.Changes)
+	if c := find(p, "pso", "adopt", "Legacy-Rotate"); c == nil {
+		t.Fatalf("Legacy-Rotate not adopted: %+v", p.Changes)
 	}
 	if c := find(p, "pso", "create", "PSO-Rotate"); c != nil {
 		t.Fatalf("a second rotate PSO would be created: %+v", c)
