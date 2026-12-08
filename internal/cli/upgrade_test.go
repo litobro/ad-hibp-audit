@@ -713,6 +713,9 @@ func TestParseVersionOutput(t *testing.T) {
 		"adhibp dev (unknown, unknown)\n":   "dev",
 		"v1.0.0\n":                          "v1.0.0", // v1 builds print the bare version
 		"dev\n":                             "dev",
+		// What make windows stamps after a vX.Y.Z tag, clean or not.
+		"adhibp v2.1.0-3-gabc1234 (abc1234, 2026-12-01)\n":       "v2.1.0-3-gabc1234",
+		"adhibp v2.1.0-3-gabc1234-dirty (abc1234, 2026-12-01)\n": "v2.1.0-3-gabc1234-dirty",
 	} {
 		got, err := parseVersionOutput(in)
 		if err != nil || got != want {
