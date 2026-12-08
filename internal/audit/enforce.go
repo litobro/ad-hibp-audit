@@ -328,12 +328,14 @@ func (r *runner) enforceFlag(a *account) error {
 				r.ldapErr = true
 				r.sum.Errors++
 			}
+			r.logf("audit: %s: %s: %v", guidHex(g), code, err)
 			return r.enforceFailed(a, orig, code)
 		}
 		u, err := r.d.Dir.ReadUser(r.ctx, g)
 		if err != nil || u.PwdLastSet <= 0 {
 			r.ldapErr = true
 			r.sum.Errors++
+			r.logf("audit: %s: readback_failed: %v", guidHex(g), err)
 			return r.enforceFailed(a, orig, "readback_failed")
 		}
 		flaggedAt = fileTimeToTime(u.PwdLastSet)
@@ -343,6 +345,7 @@ func (r *runner) enforceFlag(a *account) error {
 	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
 		r.ldapErr = true
 		r.sum.Errors++
+		r.logf("audit: %s: group_add_failed: %v", guidHex(g), err)
 		return r.enforceFailed(a, orig, "group_add_failed")
 	}
 	f := state.Flag{GUID: g, SAM: a.user.SAM, FlaggedAt: flaggedAt, OrigPwdLastSet: orig,
@@ -384,16 +387,19 @@ func (r *runner) enforceNoGrace(a *account) error {
 		case err == nil:
 			forced = true
 		case errors.Is(err, ad.ErrAccessDenied):
+			r.logf("audit: %s: expire_denied: %v", guidHex(g), err)
 			// Fall back to the group add below.
 		default:
 			r.ldapErr = true
 			r.sum.Errors++
+			r.logf("audit: %s: expire_failed: %v", guidHex(g), err)
 			return r.enforceFailed(a, orig, "expire_failed")
 		}
 	}
 	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
 		r.ldapErr = true
 		r.sum.Errors++
+		r.logf("audit: %s: group_add_failed: %v", guidHex(g), err)
 		return r.enforceFailed(a, orig, "group_add_failed")
 	}
 	now := r.now()
