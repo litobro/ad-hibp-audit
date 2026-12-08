@@ -643,13 +643,25 @@ func (e *env) restoreSnapshot(dir string, files []snapFile) (failed []string, er
 }
 
 // replaceFile copies src next to dst and renames it over dst (retrying), so
-// dst is either the old file or the whole new one.
+// dst is either the old file or the whole new one. The copy is created in
+// dst's folder and would take that folder's inherited ACL; when dst exists,
+// its DACL is put on the copy before the rename, so a file with
+// its own protected DACL (adhibp.yaml) keeps it.
 func (e *env) replaceFile(src, dst string) error {
 	tmp := dst + ".restore"
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if err := e.copyFile(src, tmp); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		if err := e.keepSecurity(dst, tmp); err != nil {
+			os.Remove(tmp)
+			return fmt.Errorf("keep the security of %s: %w", dst, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		os.Remove(tmp)
 		return err
 	}
 	if err := e.renameRetry(tmp, dst); err != nil {

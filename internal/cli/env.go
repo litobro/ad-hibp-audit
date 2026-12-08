@@ -75,33 +75,37 @@ type env struct {
 	renameFile func(old, new string) error
 	// copyFile copies a file to a path that must not exist (copyFileSync).
 	copyFile func(src, dst string) error
+	// keepSecurity copies the DACL of one file (including whether it is
+	// protected from inheritance) onto another (upgrade restores).
+	keepSecurity func(from, to string) error
 }
 
 // defaultEnv wires the production implementations.
 func defaultEnv(out, errOut io.Writer) *env {
 	e := &env{
 		out: out, errOut: errOut, in: os.Stdin,
-		now:         time.Now,
-		caller:      currentCaller,
-		pickDC:      ad.PickDC,
-		replDC:      ad.ReplicationDC,
-		openAdmin:   ad.OpenAdmin,
-		newHost:     plan.NewHost,
-		checkLDAPS:  checkLDAPS,
-		joined:      domainJoined,
-		readSecret:  readSecretNoEcho,
-		dialPipe:    dialStatusPipe,
-		startAudit:  startAuditService,
-		isTTY:       stdinIsTTY,
-		wizard:      runWizard,
-		modWizard:   runModWizard,
-		startSync:   startSyncService,
-		restartSync: restartSyncService,
-		sleep:       time.Sleep,
-		svc:         newSvcManager(),
-		runExe:      runExecutable,
-		renameFile:  os.Rename,
-		copyFile:    copyFileSync,
+		now:          time.Now,
+		caller:       currentCaller,
+		pickDC:       ad.PickDC,
+		replDC:       ad.ReplicationDC,
+		openAdmin:    ad.OpenAdmin,
+		newHost:      plan.NewHost,
+		checkLDAPS:   checkLDAPS,
+		joined:       domainJoined,
+		readSecret:   readSecretNoEcho,
+		dialPipe:     dialStatusPipe,
+		startAudit:   startAuditService,
+		isTTY:        stdinIsTTY,
+		wizard:       runWizard,
+		modWizard:    runModWizard,
+		startSync:    startSyncService,
+		restartSync:  restartSyncService,
+		sleep:        time.Sleep,
+		svc:          newSvcManager(),
+		runExe:       runExecutable,
+		renameFile:   os.Rename,
+		copyFile:     copyFileSync,
+		keepSecurity: copySecurity,
 	}
 	e.emit = e.deliverEvent
 	return e
