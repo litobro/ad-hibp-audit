@@ -71,9 +71,9 @@
   - `gmsa.DeriveKeys(pw []byte, sam, realm string) (Keys, error)`, where `type Keys struct{ NT [16]byte; AES256 [32]byte; AES128 [16]byte }`.
   - `(*Keys).Zero()`.
 
-- [ ] **Step 1:** Port the tests from the spike (`~/projects/adhibp-spike/gmsa_test.go`). `TestParseAndNT`: a synthetic blob around `"Password1"`; the NT hash must equal `64f12cddaa88057e06a81b54e73b949b`. Add `TestParseRejects` (table: length < 16, version != 1, offsets out of range, odd length → error) and `TestSaltFormat`: `salt("gmsa-test$","corp.contoso.com") == "CORP.CONTOSO.COMhostgmsa-test.corp.contoso.com"`. Add `TestKeysZero`: after `Zero()` all bytes are 0.
+- [ ] **Step 1:** Port the tests from the replication spike's `gmsa_test.go` (kept outside this repo). `TestParseAndNT`: a synthetic blob around `"Password1"`; the NT hash must equal `64f12cddaa88057e06a81b54e73b949b`. Add `TestParseRejects` (table: length < 16, version != 1, offsets out of range, odd length → error) and `TestSaltFormat`: `salt("gmsa-test$","corp.contoso.com") == "CORP.CONTOSO.COMhostgmsa-test.corp.contoso.com"`. Add `TestKeysZero`: after `Zero()` all bytes are 0.
 - [ ] **Step 2:** Run `go test ./internal/gmsa/`. Expected: FAIL.
-- [ ] **Step 3:** Implement by porting `~/projects/adhibp-spike/gmsa.go`. Expose the unexported `salt(sam, realm string) string`. Use gokrb5.fork `crypto.GetEtype(18|17).StringToKey(secret, salt, "00001000")`.
+- [ ] **Step 3:** Implement by porting the replication spike's `gmsa.go` (kept outside this repo). Expose the unexported `salt(sam, realm string) string`. Use gokrb5.fork `crypto.GetEtype(18|17).StringToKey(secret, salt, "00001000")`.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
 - [ ] **Step 5:** Commit with message `feat(gmsa): managed password blob parsing and key derivation`.
 
@@ -379,7 +379,7 @@ var ErrNotFound, ErrAccessDenied error
 
 - [ ] **Step 1:** Write `TestFakeNTHashWritesIntoBuffer`, `TestFakeNoPassword`, and the integration test `TestReplicateTestAccount`. The integration test reads `ADHIBP_IT_*` env vars, replicates a disabled test account, compares the result with `NT(ADHIBP_IT_KNOWN_PASSWORD)` and prints nothing else.
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement by porting `~/projects/adhibp-spike/main.go`:
+- [ ] **Step 3:** Implement by porting the replication spike's `main.go` (kept outside this repo):
   - Kerberos credential `NewFromEncryptionKeyBytes(principal, 18, key)`;
   - krb5 config built in memory, with the realm, the `kdc = server` and AES-only enctypes;
   - `DisablePAFXFAST: true` and `DCEStyle: true`;

@@ -11,12 +11,12 @@ Why it exists:
 - v1 works, but every AD object, right and scheduled task is built by hand.
 - Scope is one task action per OU, so a wrong OU path silently leaves whole populations out.
 - Sync only ever adds members.
-- Failures are silent. A stale hash file went unnoticed for over two years.
+- Failures are silent: a stale hash file can go unnoticed for a long time.
 - Putting an account in the short-expiry group expires an old password immediately, with no warning.
 
 Success has two parts:
 
-1. The author's organization retires its v1 scheduled tasks and runs `adhibp`.
+1. An organization running v1 can retire its v1 scheduled tasks and run `adhibp`.
 2. The author can safely recommend it to other organizations. A competent AD admin who isn't the author can install it, understand what it will do before it does it, and trust it not to do damage when something goes wrong.
 
 This document covers **project 1 (core)**, which is enough for both. The later projects are listed in section 12.
@@ -56,15 +56,15 @@ This document covers **project 1 (core)**, which is enough for both. The later p
 ## 3. Constraints and verified facts
 
 - **Language and form.** Go, one static binary, Windows Server 2016 or later, domain-joined host. GPLv3. The Go module lives at the repo root. The v1 scripts stay in `powershell/` until core ships; tag `v1` before the first v2 commit lands on `main`.
-- **Expiry is computed.** AD sets expiry as `pwdLastSet` + the effective PSO max age. This was verified on a live domain on 2026-12-04: adding an account to a 15-day PSO group expired every password older than 15 days immediately.
+- **Expiry is computed.** AD sets expiry as `pwdLastSet` + the effective PSO max age, so adding an account to a 15-day PSO group expires every password older than 15 days immediately.
 - **`pwdLastSet` can only be written as `0` (must change) or `-1` (now).** A past value can't be restored. A lone `-1` on a password that is not expired is ignored, so restarting the password clock takes `0` and then `-1`, and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user.
-- **Hashes can be replicated in pure Go.** A spike on 2026-12-04 proved it, with a throwaway in `~/projects/adhibp-spike`, outside this repo. The steps were:
+- **Hashes can be replicated in pure Go.** The steps are:
   - read the gMSA's `msDS-ManagedPassword` blob (MS-ADTS 2.2.19);
   - derive its AES256 key: string-to-key over the UTF-16→UTF-8 password, salt `UPPER(realm) + "host" + lower(sam without $) + "." + lower(realm)`, 4096 iterations;
   - Kerberos via `github.com/oiweiwei/go-msrpc` with **`DisablePAFXFAST: true`** (without it, the gokrb5 fork rejects Windows KDC AS-REPs);
   - `DRSBind` → `CrackNames` → `GetNCChanges` with `EXOP_REPL_OBJ` for one object → `drsuapi.DecryptHash`.
 
-  An HIBP match on the result proved the decryption was correct.
+  An HIBP match on the hash of a known breached test password confirms the decryption.
 - **The HIBP range API** (`/range/{5hex}?mode=ntlm`) needs no key and has no documented rate limit or ETag support, so plan for a full pull. That is 1,048,576 ranges. The full set is roughly 1.75 billion hashes (~28 GB at 16 bytes each); that number is unconfirmed.
 - **A new KDS root key** takes about 10 hours to become usable.
 - **PSO semantics.** PSO tie-break is precedence, then lowest objectGUID. A PSO linked directly to a user beats every group PSO. PSOs don't merge.
@@ -94,7 +94,7 @@ The first build task verifies that a gMSA listed in its own `PrincipalsAllowedTo
 
 | | Approach | Verdict |
 |---|---|---|
-| **A** | **Go MS-DRSR (go-msrpc)** | **Chosen.** Spike passed. |
+| **A** | **Go MS-DRSR (go-msrpc)** | **Chosen.** Proven to work (section 3). |
 | B | Shell out to DSInternals `Get-ADReplAccount` | Fallback only (decision 9), if Go fails at scale. |
 
 ### 4.4 Grace period
@@ -154,7 +154,7 @@ Each database has one owning identity, and no service opens the other's database
 
 **Trust boundary.** The audit service treats everything the sync identity can write as untrusted input: the config, `state.db` and the hash store. It validates before acting:
 
-- **The store** must parse as sorted entries, its count must be at least 90% of the previous store's count, and its manifest must be consistent. Because the sync identity writes `hashes\previous`, the audit also keeps the last store it accepted (version, count, prefix width) in `audit.db` (`store_baseline`), and the store must hold at least 90% of that count and must not be an older version. A version whose timestamp is later than now plus the 5-minute future skew is refused (1300 `future`) before it is recorded. With no row yet (the first run), only the checks against `hashes\previous` apply. The row is updated only after a store passes every check. If any check fails, the audit aborts with event 1300 and enforces nothing new, but existing flags stay. The full SHA-256 of `ntlm.bin` (32 GB in production, about 3 minutes) and `index.bin` is computed once per store version: after it passes, the audit records in `audit.db` (`store_verified`, next to `store_baseline`) the version, both sums and each file's identity (size, last write time, and the volume serial number and file index on Windows). A later run of the same version whose manifest sums and file identities all match skips the full hash; any difference verifies in full again. Every other check (counts and the shrink and rollback baselines, prefix width, version directory, sizes, a monotonic index, sampled bucket order, future versions, age) runs every time. Each lookup also checks, with no I/O beyond its own bucket, that the bucket lies within the file, that each entry it reads carries the probe's prefix and lies between the entries already seen below and above it; a failure is an error for that account (`store_lookup_failed`, partial run), never "not breached". Nothing the sync side writes can mark a store verified. Known limit, accepted: the sync identity can modify files in `hashes\` (it publishes them), so it could rewrite entries of a verified version in place and restore the size and last write time, keeping the recorded identity; the next run would then skip the full hash. This gives it nothing it lacks already, since it can publish a new version with its own sums; it only avoids a new version name. Making published versions immutable to the sync identity, or adding the NTFS USN to the identity, would close it.
+- **The store** must parse as sorted entries, its count must be at least 90% of the previous store's count, and its manifest must be consistent. Because the sync identity writes `hashes\previous`, the audit also keeps the last store it accepted (version, count, prefix width) in `audit.db` (`store_baseline`), and the store must hold at least 90% of that count and must not be an older version. A version whose timestamp is later than now plus the 5-minute future skew is refused (1300 `future`) before it is recorded. With no row yet (the first run), only the checks against `hashes\previous` apply. The row is updated only after a store passes every check. If any check fails, the audit aborts with event 1300 and enforces nothing new, but existing flags stay. The full SHA-256 of `ntlm.bin` (about 32 GB for the full set; hashing it takes minutes) and `index.bin` is computed once per store version: after it passes, the audit records in `audit.db` (`store_verified`, next to `store_baseline`) the version, both sums and each file's identity (size, last write time, and the volume serial number and file index on Windows). A later run of the same version whose manifest sums and file identities all match skips the full hash; any difference verifies in full again. Every other check (counts and the shrink and rollback baselines, prefix width, version directory, sizes, a monotonic index, sampled bucket order, future versions, age) runs every time. Each lookup also checks, with no I/O beyond its own bucket, that the bucket lies within the file, that each entry it reads carries the probe's prefix and lies between the entries already seen below and above it; a failure is an error for that account (`store_lookup_failed`, partial run), never "not breached". Nothing the sync side writes can mark a store verified. Known limit, accepted: the sync identity can modify files in `hashes\` (it publishes them), so it could rewrite entries of a verified version in place and restore the size and last write time, keeping the recorded identity; the next run would then skip the full hash. This gives it nothing it lacks already, since it can publish a new version with its own sums; it only avoids a new version name. Making published versions immutable to the sync identity, or adding the NTFS USN to the identity, would close it.
 - **The config** must pass schema validation.
 - **The scope** never comes from `state.db`: the audit finds its groups by name with its own LDAP search, and in report-only computes the would-be scope from the shadow rules with its own reads (section 6.3).
 - **Start arguments** to `adhibp-audit` are ignored. The audit decides what to do from its own ledger and the schedule.
@@ -244,7 +244,7 @@ Further rules *[designer]*:
 ### 6.7 DC selection
 
 - **LDAP** (every read and write, and the reads writes depend on: scope, `pwdLastSet`, group membership, the sync's writes): `dc.prefer`, default the PDC emulator discovered at start, then the ordered `dc.fallbacks`. The operator pins writes there on purpose, so replication lag cannot confuse them. Sync and audit use the same LDAP DC within a run.
-- **Replication** (the audit's DRSR only): `dc.replicate`, default `nearest`. `nearest` asks the DC locator (`DsGetDcName` with `DS_DIRECTORY_SERVICE_REQUIRED | DS_WRITABLE_REQUIRED | DS_TRY_NEXTCLOSEST_SITE`) for a writable DC in the host's own site, and uses it only if the reply carries `DS_WRITABLE_FLAG` (never an RODC, which holds only some passwords); `pdc` is the PDC emulator; anything else is a DC host name. If it cannot be resolved, or its first DRSR connection fails, the audit replicates from the LDAP DC and logs why. From a test host the PDC took about 300 ms per connect against 2 ms for a DC in the same site: one call per account makes that the difference between about 2 and 35–50 minutes for 7–10k accounts.
+- **Replication** (the audit's DRSR only): `dc.replicate`, default `nearest`. `nearest` asks the DC locator (`DsGetDcName` with `DS_DIRECTORY_SERVICE_REQUIRED | DS_WRITABLE_REQUIRED | DS_TRY_NEXTCLOSEST_SITE`) for a writable DC in the host's own site, and uses it only if the reply carries `DS_WRITABLE_FLAG` (never an RODC, which holds only some passwords); `pdc` is the PDC emulator; anything else is a DC host name. If it cannot be resolved, or its first DRSR connection fails, the audit replicates from the LDAP DC and logs why. A DC in another site can take hundreds of milliseconds per connect against a few for a DC in the same site, and with one call per account that difference can stretch a run of a few minutes to most of an hour for ten thousand accounts.
 - A non-PDC replica can be slightly stale; section 6.3 step 4 makes sure a stale hash never decides an account (`replication_lag`). A password changed moments ago is caught on the next run.
 - `adhibp status` and `adhibp doctor replication-dc` print the DC replication would use.
 
@@ -369,13 +369,13 @@ Email: a daily digest (counts, report-only lists, coverage gaps, store age, age 
   - sync safety rails;
   - config validation;
   - plan diffs.
-- **Integration tests in production, in place of a lab.** There is no lab domain. Integration checks run in the author's production domain, on the audit host, against **disabled test accounts** and a **dedicated test gMSA**, with enforcement in `report-only`. Nothing touches real users' group membership or `pwdLastSet` until cutover. Each check that replicates is announced to the SOC first, because it raises a DCSync alert. *[author]* The checks are:
+- **Integration tests without a lab.** Integration checks can run in a production domain, on the audit host, against **disabled test accounts** and a **dedicated test gMSA**, with enforcement in `report-only`. Nothing touches real users' group membership or `pwdLastSet` until cutover. Announce each check that replicates to whoever monitors the domain first, because it raises a DCSync alert. The checks are:
   - `init` → `plan` → `apply` from scratch;
   - `import-v1` against a v1 install;
   - a full audit compared with DSInternals `Test-PasswordQuality` over the same accounts and store, which must match exactly;
   - grace period: the Windows prompt appears, and expiry equals flag time + `grace_days`;
   - the gMSA self-read check (section 4.2).
-- **Before the author's production cutover:** run v1 and v2 side by side in report-only mode for at least 7 nights, and compare the flagged sets.
+- **Before a production cutover:** run v1 and v2 side by side in report-only mode for at least 7 nights, and compare the flagged sets.
 
 ## 11. Left to the builder
 
