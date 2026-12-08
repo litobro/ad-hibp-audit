@@ -389,21 +389,34 @@ func (u *upgrade) rollBack(ctx context.Context, files []snapFile, cause error) i
 		}
 		fmt.Fprintf(e.errOut, "the state snapshot taken before the upgrade is in %s (copy its files over the live ones)\n", u.snapDir)
 		fmt.Fprintf(e.errOut, "no service was started; put the old exe and the snapshot back, then start %s\n", service.SyncServiceName)
-		return u.rolledBack(detail)
+		return u.rolledBack(detail, exeBack)
 	}
 	if err := u.startVerify(ctx, u.from); err != nil {
 		detail += ",old_" + causeCode(err)
 		fmt.Fprintf(e.errOut, "old exe and snapshot restored, but: %v\n", err)
-		return u.rolledBack(detail)
+		return u.rolledBack(detail, true)
 	}
 	fmt.Fprintf(e.errOut, "rolled back: %s answers on the status pipe\n", u.from)
-	return u.rolledBack(detail)
+	return u.rolledBack(detail, true)
 }
 
-// rolledBack records an automatic rollback and returns exit code 1.
-func (u *upgrade) rolledBack(detail string) int {
+// rolledBack records an automatic rollback and returns exit code 1. In
+// 1931, as in a manual rollback's, from is the build installed before the
+// event (the new one), to the build installed after it and sha256 that
+// build's hash; when the old exe could not be put back, to is whatever the
+// installed path holds (the new build), or absent when it holds nothing.
+// 1900 records the upgrade that failed: from, to and sha256 of the new exe.
+func (u *upgrade) rolledBack(detail string, exeBack bool) int {
 	e := u.e
-	e.send(events.EvUpgradeRolledBack, map[string]string{"from": u.from, "to": u.to, "sha256": u.sha, "reason": u.reason, "detail": detail})
+	f := map[string]string{"from": u.to, "reason": u.reason, "detail": detail}
+	if sha, err := fileSHA256(u.installed); err == nil {
+		f["sha256"] = sha
+		f["to"] = u.to
+		if exeBack {
+			f["to"] = u.from
+		}
+	}
+	e.send(events.EvUpgradeRolledBack, f)
 	e.adminAction("upgrade", u.reason, "outcome", "failed", "from", u.from, "to", u.to, "sha256", u.sha, "detail", detail)
 	return 1
 }
@@ -438,7 +451,7 @@ func (u *upgrade) stopServices(ctx, work context.Context, now bool) (stopped []s
 }
 
 // startVerify starts adhibp-sync and waits for the status pipe to report
-// want. Its errors carry the codes start_failed, no_answer (the pipe never
+// want ("" accepts any version). Its errors carry the codes start_failed, no_answer (the pipe never
 // answered) and wrong_version.
 func (u *upgrade) startVerify(ctx context.Context, want string) error {
 	e := u.e
@@ -455,15 +468,15 @@ func (u *upgrade) startVerify(ctx context.Context, want string) error {
 	return nil
 }
 
-// awaitVersion polls the status pipe until it reports want: up to 60 s, 2 s
-// apart. Otherwise it returns the last thing the pipe said, and seen is the
+// awaitVersion polls the status pipe until it reports want (any version
+// when want is ""): up to 60 s, 2 s apart. Otherwise it returns the last thing the pipe said, and seen is the
 // last other version it reported ("" if it never answered).
 func (e *env) awaitVersion(want string) (seen string, err error) {
 	start := time.Now()
 	var last error
 	for i := 0; ; i++ {
 		v, err := e.pipeVersion()
-		if err == nil && v == want {
+		if err == nil && (want == "" || v == want) {
 			return v, nil
 		}
 		last = err
@@ -727,6 +740,10 @@ func causeCode(err error) string {
 	return "failed"
 }
 
+// unknownVersion stands for an installed build whose version could not be
+// read: it is rolled back anyway, and an undo accepts any version from it.
+const unknownVersion = "unknown"
+
 // manualRollback runs `upgrade --rollback`: it swaps adhibp.exe.prev back
 // in, once the previous build's plan accepts the current state, or with
 // restore set together with the state snapshot the upgrade to the
@@ -764,7 +781,7 @@ func (u *upgrade) manualRollback(ctx context.Context, now, restore, yes bool) in
 	if u.from, err = exeVersion(ctx, e, u.installed); err != nil {
 		// A broken installed build is a reason to roll back, not to refuse.
 		fmt.Fprintf(e.errOut, "warning: the installed build: %v\n", err)
-		u.from = "unknown"
+		u.from = unknownVersion
 	}
 	if u.sha, err = fileSHA256(u.prev); err != nil {
 		return e.finish("upgrade", err)
@@ -830,7 +847,7 @@ func (u *upgrade) manualRollback(ctx context.Context, now, restore, yes bool) in
 
 	if empty, err := e.exchangeExe(u.installed, u.prev); err != nil {
 		if empty {
-			return u.exeLost(failed("swap_failed", err), rb)
+			return u.exeLost(failed("swap_failed", err), "swap_failed,exe_missing", u.from, u.to, restore, keepDir)
 		}
 		return u.undoRollback(work, failed("swap_failed", err), false, restore, files, keepDir)
 	}
@@ -952,7 +969,7 @@ func (u *upgrade) listLoss(dir string, at time.Time) {
 	out := u.e.out
 	p := u.c.paths()
 	fmt.Fprintf(out, "--restore-snapshot puts back the state saved in %s at %s; this is lost:\n", dir, at.UTC().Format(time.RFC3339))
-	switch ids, err := versionsSince(p.ApplyDB(), at); {
+	switch ids, err := u.versionsSince(at); {
 	case err != nil:
 		fmt.Fprintf(out, "  config versions: could not read apply.db (%v)\n", err)
 	case len(ids) == 0:
@@ -968,17 +985,16 @@ func (u *upgrade) listLoss(dir string, at time.Time) {
 }
 
 // versionsSince lists the ids of config versions applied after at, oldest
-// first, opening apply.db read-only.
-func versionsSince(path string, at time.Time) ([]string, error) {
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
+// first, through the apply registry (its trust checks included).
+func (u *upgrade) versionsSince(at time.Time) ([]string, error) {
+	if u.e.newHost == nil {
+		return nil, errors.New("no host to check apply.db on")
 	}
-	db, err := state.OpenApplyReadOnly(path)
+	reg, err := u.e.historyRegistry(u.c)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	vs, err := db.Versions(0)
+	vs, err := reg.Versions(0)
 	if err != nil {
 		return nil, err
 	}
@@ -1032,7 +1048,9 @@ func (u *upgrade) undoRollback(ctx context.Context, cause error, swapped, restor
 		if len(problems) == 0 {
 			if empty, err := e.exchangeExe(u.installed, u.prev); err != nil {
 				if empty {
-					return u.exeLost(cause, rb)
+					// The undo exchange moved the build rolled back to (to)
+					// to .rb and could not move from back in from .prev.
+					return u.exeLost(cause, causeCode(cause)+",undo_failed,exe_missing", u.to, u.from, restored, keepDir)
 				}
 				problems = append(problems, err.Error())
 			}
@@ -1056,7 +1074,11 @@ func (u *upgrade) undoRollback(ctx context.Context, cause error, swapped, restor
 		fmt.Fprintf(e.errOut, "no service was started; put them back, then start %s\n", service.SyncServiceName)
 		return u.rollbackFailed(detail)
 	}
-	if err := u.startVerify(ctx, u.from); err != nil {
+	want := u.from
+	if want == unknownVersion {
+		want = "" // nothing to compare with: any answer will do
+	}
+	if err := u.startVerify(ctx, want); err != nil {
 		detail += ",undo_" + causeCode(err)
 		fmt.Fprintf(e.errOut, "%s is back in place, but: %v\n", u.from, err)
 		return u.rollbackFailed(detail)
@@ -1065,13 +1087,19 @@ func (u *upgrade) undoRollback(ctx context.Context, cause error, swapped, restor
 	return u.rollbackFailed(detail)
 }
 
-// exeLost reports an exchange that left the installed path empty: both
-// builds are on disk under other names. Nothing is started.
-func (u *upgrade) exeLost(cause error, rb string) int {
+// exeLost reports an exchange that left the installed path empty: atRB is
+// the build at <installed>.rb and atPrev the one at .prev. If stateKept is
+// set, the restored snapshot is still live and the state from before the
+// rollback is in keepDir. Nothing is started.
+func (u *upgrade) exeLost(cause error, detail, atRB, atPrev string, stateKept bool, keepDir string) int {
 	e := u.e
 	fmt.Fprintf(e.errOut, "rollback failed: %v\nROLLBACK INCOMPLETE: %s has no exe\n", cause, u.installed)
-	fmt.Fprintf(e.errOut, "%s is %s and %s is %s; rename one of them to %s, then start %s\n", u.from, rb, u.to, u.prev, u.installed, service.SyncServiceName)
-	return u.rollbackFailed(causeCode(cause) + ",exe_missing")
+	fmt.Fprintf(e.errOut, "%s is %s and %s is %s; rename one of them to %s\n", atRB, exchangeTemp(u.installed), atPrev, u.prev, u.installed)
+	if stateKept {
+		fmt.Fprintf(e.errOut, "the state was not put back: the live files are the snapshot of %s; the state from before this rollback is in %s\n", u.to, keepDir)
+	}
+	fmt.Fprintf(e.errOut, "no service was started; start %s once an exe is in place\n", service.SyncServiceName)
+	return u.rollbackFailed(detail)
 }
 
 // rollbackGiveUp ends a rollback that failed before anything changed: the

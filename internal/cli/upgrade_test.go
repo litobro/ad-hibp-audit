@@ -13,6 +13,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
@@ -345,8 +346,11 @@ func (u *upHarness) assertRolledBack(code int) {
 	if got := u.read(p.StateDB() + "-wal"); got != "state-wal-old" {
 		u.t.Fatalf("state.db-wal = %q", got)
 	}
+	// 1931: from the build installed before (new), to the one after (old),
+	// with the hash of the one now installed.
+	oldSHA, _ := fileSHA256(u.installed)
 	e := u.event(events.EvUpgradeRolledBack)
-	if e == nil || e.Fields["from"] != "v1.2.0" || e.Fields["to"] != "v1.3.0" || e.Fields["detail"] == "" || len(e.Fields["sha256"]) != 64 {
+	if e == nil || e.Fields["from"] != "v1.3.0" || e.Fields["to"] != "v1.2.0" || e.Fields["detail"] == "" || e.Fields["sha256"] != oldSHA {
 		u.t.Fatalf("1931 = %+v\n%s", e, u.dump())
 	}
 	if strings.Contains(e.Fields["detail"], "restore_failed") {
@@ -675,8 +679,10 @@ func TestUpgradeRestoreFailureKeepsPrev(t *testing.T) {
 	if u.read(u.installed+".prev") != "exe:v1.2.0" {
 		t.Fatalf(".prev lost\n%s", u.dump())
 	}
+	// The old exe is not back: 1931's to is the new build still installed.
+	newSHA, _ := fileSHA256(u.newExe)
 	e := u.event(events.EvUpgradeRolledBack)
-	if e == nil || e.Fields["detail"] != "start_failed,restore_failed" {
+	if e == nil || e.Fields["detail"] != "start_failed,restore_failed" || e.Fields["from"] != "v1.3.0" || e.Fields["to"] != "v1.3.0" || e.Fields["sha256"] != newSHA {
 		t.Fatalf("1931 = %+v", e)
 	}
 	msg := u.err.String()
@@ -893,24 +899,31 @@ func TestUpgradeRollbackAsksForConfirmation(t *testing.T) {
 	}
 }
 
-// snapshotWithLoss makes a real apply.db and audit.db, snapshots them as
-// upgrade from v1.2.0 would have, then records config version 2 and two
-// ledger changes after the snapshot time.
-func (u *upHarness) snapshotWithLoss() (snapApply []byte) {
+// trustRegistry gives the upgrade harness the fake host with a trusted
+// admin folder, so apply history is read through the apply registry. On
+// this platform the registry file (root + `\admin\apply.db`) is not
+// Paths.ApplyDB(), which the snapshot holds; on Windows they are one file.
+func (u *upHarness) trustRegistry() {
+	u.host.Paths[u.root+`\admin`] = plan.FakePath{Dir: true, SDDL: "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"}
+	u.e.newHost = func(string) (plan.Host, error) { return u.host, nil }
+}
+
+// snapshotWithLoss snapshots the state as the upgrade from v1.2.0 would
+// have, with config version 1 recorded before the snapshot time and
+// version 2 and two ledger changes after it, then changes the live files.
+func (u *upHarness) snapshotWithLoss() {
 	u.t.Helper()
+	u.trustRegistry()
 	p := u.paths()
-	os.Remove(p.ApplyDB())
 	os.Remove(p.AuditDB())
 	snapTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	before, after := snapTime.Add(-time.Hour), snapTime.Add(time.Hour)
-	db, err := state.OpenApply(p.ApplyDB())
-	if err != nil {
-		u.t.Fatal(err)
+	reg := u.historyReg()
+	for i, at := range []time.Time{before, after} {
+		if _, err := reg.AddVersion(state.ConfigVersion{AppliedAt: at, Caller: "x", Reason: "r", Kind: "apply", Config: []byte{byte('a' + i)}}); err != nil {
+			u.t.Fatal(err)
+		}
 	}
-	if _, err := db.AddVersion(state.ConfigVersion{AppliedAt: before, Caller: "x", Reason: "r", Kind: "apply", Config: []byte("a")}); err != nil {
-		u.t.Fatal(err)
-	}
-	db.Close()
 	ledger, err := state.OpenAudit(p.AuditDB(), false)
 	if err != nil {
 		u.t.Fatal(err)
@@ -926,15 +939,6 @@ func (u *upHarness) snapshotWithLoss() (snapApply []byte) {
 	if err := os.Chtimes(snap, snapTime, snapTime); err != nil {
 		u.t.Fatal(err)
 	}
-	snapApply, _ = os.ReadFile(filepath.Join(snap, "apply.db"))
-
-	if db, err = state.OpenApply(p.ApplyDB()); err != nil {
-		u.t.Fatal(err)
-	}
-	if _, err := db.AddVersion(state.ConfigVersion{AppliedAt: after, Caller: "x", Reason: "r", Kind: "apply", Config: []byte("b")}); err != nil {
-		u.t.Fatal(err)
-	}
-	db.Close()
 	if ledger, err = state.OpenAudit(p.AuditDB(), false); err != nil {
 		u.t.Fatal(err)
 	}
@@ -945,19 +949,18 @@ func (u *upHarness) snapshotWithLoss() (snapApply []byte) {
 		u.t.Fatal(err)
 	}
 	ledger.Close()
+	u.write(p.ApplyDB(), "apply-new")
 	u.write(p.Config(), "config-new")
-	return snapApply
 }
 
 func TestUpgradeRollbackRestoreSnapshotListsLoss(t *testing.T) {
 	u := newRollback(t)
 	u.oldV = "v1.2.0" // snapDir() names the snapshot of the upgrade from v1.2.0
 	u.now = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	snapApply := u.snapshotWithLoss()
+	u.snapshotWithLoss()
 	// The previous build would refuse the state: --restore-snapshot does
 	// not ask it.
 	u.planErr = errors.New("exit status 1")
-	liveApply, _ := os.ReadFile(u.paths().ApplyDB())
 	if code := u.rollback("--restore-snapshot", "--yes"); code != 0 {
 		t.Fatalf("exit %d\n%s", code, u.dump())
 	}
@@ -974,7 +977,7 @@ func TestUpgradeRollbackRestoreSnapshotListsLoss(t *testing.T) {
 		t.Fatalf("loss lists more than version 2\n%s", u.dump())
 	}
 	p := u.paths()
-	if got, _ := os.ReadFile(p.ApplyDB()); string(got) != string(snapApply) {
+	if u.read(p.ApplyDB()) != "apply-old" {
 		t.Fatalf("apply.db is not the snapshot\n%s", u.dump())
 	}
 	if u.read(p.Config()) != "config-old" {
@@ -986,7 +989,7 @@ func TestUpgradeRollbackRestoreSnapshotListsLoss(t *testing.T) {
 	}
 	// The state being discarded is kept.
 	kept := filepath.Join(p.AdminDir(), "rollback-v1.3.0")
-	if got, _ := os.ReadFile(filepath.Join(kept, "apply.db")); string(got) != string(liveApply) {
+	if got, _ := os.ReadFile(filepath.Join(kept, "apply.db")); string(got) != "apply-new" {
 		t.Fatalf("current state not kept in %s\n%s", kept, u.dump())
 	}
 	if !strings.Contains(out, kept) {
@@ -1001,18 +1004,22 @@ func TestUpgradeRollbackRestoreSnapshotListsLoss(t *testing.T) {
 	if a := u.event(events.EvAdminAction); a == nil || a.Fields["action"] != "upgrade_rollback" || a.Fields["outcome"] != "" {
 		t.Fatalf("1900 = %+v", a)
 	}
+	// The rollback is recorded in apply history through the registry.
+	acts, err := u.historyReg().AdminActions()
+	if err != nil || len(acts) == 0 || acts[len(acts)-1].Action != "upgrade_rollback" {
+		t.Fatalf("admin actions %+v %v", acts, err)
+	}
 }
 
 func TestUpgradeRollbackRestoreSnapshotAsks(t *testing.T) {
 	u := newRollback(t)
 	u.oldV = "v1.2.0"
 	u.snapshotWithLoss()
-	before, _ := os.ReadFile(u.paths().ApplyDB())
 	u.e.in = strings.NewReader("\n")
 	if code := u.rollback("--restore-snapshot"); code != 1 || !strings.Contains(u.out.String(), "restore? [y/N]") {
 		t.Fatalf("exit %d\n%s", code, u.dump())
 	}
-	if got, _ := os.ReadFile(u.paths().ApplyDB()); string(got) != string(before) || u.read(u.installed) != "exe:v1.3.0" || len(u.events) != 0 || u.svc.index("stop adhibp-sync") >= 0 {
+	if u.read(u.paths().ApplyDB()) != "apply-new" || u.read(u.installed) != "exe:v1.3.0" || len(u.events) != 0 || u.svc.index("stop adhibp-sync") >= 0 {
 		t.Fatalf("declined restore changed something\n%s", u.dump())
 	}
 }
@@ -1129,7 +1136,6 @@ func TestUpgradeRollbackRestoreFailurePutsStateBack(t *testing.T) {
 	u := newRollback(t)
 	u.oldV = "v1.2.0"
 	u.snapshotWithLoss()
-	live, _ := os.ReadFile(u.paths().ApplyDB())
 	u.e.copyFile = func(src, dst string) error {
 		if filepath.Dir(src) == u.snapDir() && filepath.Base(src) == "audit.db" {
 			return errors.New("disk full")
@@ -1140,7 +1146,7 @@ func TestUpgradeRollbackRestoreFailurePutsStateBack(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit %d\n%s", code, u.dump())
 	}
-	if got, _ := os.ReadFile(u.paths().ApplyDB()); string(got) != string(live) {
+	if u.read(u.paths().ApplyDB()) != "apply-new" {
 		t.Fatalf("apply.db not put back\n%s", u.dump())
 	}
 	if u.read(u.paths().Config()) != "config-new" {
@@ -1167,6 +1173,115 @@ func TestUpgradeRollbackStopFailureChangesNothing(t *testing.T) {
 		t.Fatalf("changed\n%s", u.dump())
 	}
 	if a := u.event(events.EvAdminAction); a == nil || a.Fields["outcome"] != "failed" || a.Fields["detail"] != "stop_failed" {
+		t.Fatalf("1900 = %+v", a)
+	}
+}
+
+func TestUpgradeRollbackUntrustedRegistryIsANote(t *testing.T) {
+	u := newRollback(t)
+	u.oldV = "v1.2.0"
+	u.snapshotWithLoss()
+	u.host.Paths[u.root+`\admin`] = plan.FakePath{Dir: true, SDDL: "O:BAD:(A;;FA;;;WD)"}
+	if code := u.rollback("--restore-snapshot", "--yes"); code != 0 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if !strings.Contains(u.out.String(), "could not read apply.db") || strings.Contains(u.out.String(), "versions applied after the snapshot (") {
+		t.Fatalf("no note\n%s", u.dump())
+	}
+}
+
+// failRenamesTo makes every rename to dst fail once fail() reports true.
+func (u *upHarness) failRenamesTo(dst string, fail func() bool) {
+	u.e.renameFile = func(old, new string) error {
+		if new == dst && fail() {
+			return errors.New("the process cannot access the file")
+		}
+		return os.Rename(old, new)
+	}
+}
+
+func TestUpgradeRollbackSwapLosesExe(t *testing.T) {
+	// The rename of .prev in fails and so does putting .rb back.
+	u := newRollback(t)
+	u.oldV = "v1.2.0"
+	u.snapshotWithLoss()
+	u.failRenamesTo(u.installed, func() bool { return true })
+	if code := u.rollback("--restore-snapshot", "--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if _, err := os.Stat(u.installed); !os.IsNotExist(err) {
+		t.Fatalf("installed exists: %v", err)
+	}
+	if u.read(u.installed+".rb") != "exe:v1.3.0" || u.read(u.prevPath()) != "exe:v1.2.0" {
+		t.Fatalf("builds moved\n%s", u.dump())
+	}
+	msg := u.err.String()
+	for _, want := range []string{"v1.3.0 is " + u.installed + ".rb", "v1.2.0 is " + u.prevPath(), "the state was not put back", filepath.Join(u.paths().AdminDir(), "rollback-v1.3.0")} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("stderr lacks %q\n%s", want, u.dump())
+		}
+	}
+	if a := u.event(events.EvAdminAction); a == nil || a.Fields["outcome"] != "failed" || a.Fields["detail"] != "swap_failed,exe_missing" {
+		t.Fatalf("1900 = %+v", a)
+	}
+	if u.svc.index("start adhibp-sync") >= 0 {
+		t.Fatalf("started with no exe: %v", u.svc.calls)
+	}
+}
+
+func TestUpgradeRollbackUndoLosesExe(t *testing.T) {
+	// v1.2.0 does not start; undoing, the rename of .prev (now v1.3.0) in
+	// fails and so does putting .rb (v1.2.0) back.
+	u := newRollback(t)
+	u.oldV = "v1.2.0"
+	u.snapshotWithLoss()
+	started := false
+	u.svc.onStart = func() { started = true }
+	u.svc.startErrs = []error{errors.New("service did not start")}
+	u.failRenamesTo(u.installed, func() bool { return started })
+	if code := u.rollback("--restore-snapshot", "--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if _, err := os.Stat(u.installed); !os.IsNotExist(err) {
+		t.Fatalf("installed exists: %v", err)
+	}
+	if u.read(u.installed+".rb") != "exe:v1.2.0" || u.read(u.prevPath()) != "exe:v1.3.0" {
+		t.Fatalf("builds moved\n%s", u.dump())
+	}
+	msg := u.err.String()
+	for _, want := range []string{"v1.2.0 is " + u.installed + ".rb", "v1.3.0 is " + u.prevPath(), "the state was not put back", filepath.Join(u.paths().AdminDir(), "rollback-v1.3.0")} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("stderr lacks %q\n%s", want, u.dump())
+		}
+	}
+	// The live state is still the snapshot: it was not put back.
+	if u.read(u.paths().ApplyDB()) != "apply-old" {
+		t.Fatalf("apply.db = %q", u.read(u.paths().ApplyDB()))
+	}
+	if a := u.event(events.EvAdminAction); a == nil || a.Fields["outcome"] != "failed" || a.Fields["detail"] != "start_failed,undo_failed,exe_missing" {
+		t.Fatalf("1900 = %+v", a)
+	}
+	if n := u.svc.count("start adhibp-sync"); n != 1 {
+		t.Fatalf("started %d times: %v", n, u.svc.calls)
+	}
+}
+
+func TestUpgradeRollbackUnknownInstalledUndoAcceptsAnyVersion(t *testing.T) {
+	// The installed build does not report a version; v1.2.0 fails to
+	// start, so the undo puts it back and needs only an answer from it.
+	u := newRollback(t)
+	u.write(u.installed, "exe:garbage")
+	u.svc.startErrs = []error{errors.New("service did not start")}
+	if code := u.rollback("--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.read(u.installed) != "exe:garbage" || u.read(u.prevPath()) != "exe:v1.2.0" {
+		t.Fatalf("not put back\n%s", u.dump())
+	}
+	if !strings.Contains(u.err.String(), "unknown answers on the status pipe") {
+		t.Fatalf("stderr\n%s", u.dump())
+	}
+	if a := u.event(events.EvAdminAction); a == nil || a.Fields["detail"] != "start_failed" {
 		t.Fatalf("1900 = %+v", a)
 	}
 }
