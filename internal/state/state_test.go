@@ -1,6 +1,8 @@
 package state
 
 import (
+	"bytes"
+	"errors"
 	"database/sql"
 	"path/filepath"
 	"strings"
@@ -422,5 +424,98 @@ func TestStoreVerified(t *testing.T) {
 	}
 	if got, _, _ := a.StoreVerified(); got != v {
 		t.Fatalf("not replaced: %+v", got)
+	}
+}
+
+func TestApplyMigration2(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "apply.db")
+	old, err := openMode(p, false, applyMigrations[:1], "DELETE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := register(old, "path", "x", g(7), false); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	a, err := OpenApply(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if objs, err := a.Registry(); err != nil || len(objs) != 1 || objs[0].Name != "x" {
+		t.Fatalf("registry after migration: %v %v", objs, err)
+	}
+	id, err := a.AddVersion(ConfigVersion{Kind: "apply", Config: []byte("a: 1\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := a.VersionByID(id)
+	if err != nil || string(v.Config) != "a: 1\n" {
+		t.Fatalf("read back: %+v %v", v, err)
+	}
+}
+
+func TestVersionRoundTrip(t *testing.T) {
+	a, err := OpenApply(filepath.Join(t.TempDir(), "apply.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, err := a.LatestVersion(); !errors.Is(err, ErrNoVersion) {
+		t.Fatalf("empty latest: %v", err)
+	}
+	if _, err := a.VersionByID(1); !errors.Is(err, ErrNoVersion) {
+		t.Fatalf("missing id: %v", err)
+	}
+	cfg := []byte("domains: []\n")
+	at := time.Unix(1700000000, 5).UTC()
+	id1, err := a.AddVersion(ConfigVersion{ID: 99, AppliedAt: at, Caller: `CORP\admin`, Reason: "r", Kind: "apply",
+		ExeVersion: "1.0.0", Config: cfg, SHA256: "ab", PlanSummary: "s", Baseline: true})
+	if err != nil || id1 != 1 {
+		t.Fatalf("first: %d %v", id1, err)
+	}
+	id2, err := a.AddVersion(ConfigVersion{Kind: "rollback", Config: []byte("b")})
+	if err != nil || id2 != 2 {
+		t.Fatalf("second: %d %v", id2, err)
+	}
+	if l, err := a.LatestVersion(); err != nil || l.ID != 2 || string(l.Config) != "b" {
+		t.Fatalf("latest: %+v %v", l, err)
+	}
+	v, err := a.VersionByID(1)
+	if err != nil || !bytes.Equal(v.Config, cfg) || !v.AppliedAt.Equal(at) || v.AppliedAt.Location() != time.UTC ||
+		v.Caller != `CORP\admin` || !v.Baseline || v.SHA256 != "ab" || v.PlanSummary != "s" || v.ExeVersion != "1.0.0" {
+		t.Fatalf("by id: %+v %v", v, err)
+	}
+	if l, err := a.Versions(1); err != nil || len(l) != 1 || l[0].ID != 2 || l[0].Config != nil {
+		t.Fatalf("limit 1: %+v %v", l, err)
+	}
+	if l, err := a.Versions(0); err != nil || len(l) != 2 || l[0].ID != 2 || l[1].ID != 1 {
+		t.Fatalf("all: %+v %v", l, err)
+	}
+	if _, err := a.AddVersion(ConfigVersion{Kind: "bogus", Config: cfg}); err == nil {
+		t.Fatal("kind outside VersionKinds accepted")
+	}
+	for _, k := range VersionKinds {
+		if _, err := a.AddVersion(ConfigVersion{Kind: k, Config: cfg}); err != nil {
+			t.Fatalf("kind %s: %v", k, err)
+		}
+	}
+}
+
+func TestAdminActionsOrder(t *testing.T) {
+	a, err := OpenApply(filepath.Join(t.TempDir(), "apply.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for i, act := range []string{"first", "second", "third"} {
+		if err := a.AddAdminAction(AdminAction{At: time.Unix(int64(100-i), 0), Caller: "c", Action: act, Reason: "r", Detail: "d", Via: "cli", ExeVersion: "v"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, err := a.AdminActions()
+	if err != nil || len(l) != 3 || l[0].Action != "first" || l[2].Action != "third" || l[0].Via != "cli" || l[0].ID != 1 {
+		t.Fatalf("order: %+v %v", l, err)
 	}
 }

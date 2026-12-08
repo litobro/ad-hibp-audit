@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
@@ -22,6 +23,29 @@ CREATE TABLE registry (
 	adopted INTEGER NOT NULL DEFAULT 0,
 	created INTEGER NOT NULL,
 	PRIMARY KEY (kind, name)
+);
+`, `
+CREATE TABLE config_versions (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	applied_at    INTEGER NOT NULL,
+	caller        TEXT NOT NULL,
+	reason        TEXT NOT NULL,
+	kind          TEXT NOT NULL CHECK (kind IN ('apply','rollback','drift_adopt','drift_revert','staged_pso')),
+	exe_version   TEXT NOT NULL,
+	config        BLOB NOT NULL,
+	config_sha256 TEXT NOT NULL,
+	plan_summary  TEXT NOT NULL,
+	baseline      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE admin_actions (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	at          INTEGER NOT NULL,
+	caller      TEXT NOT NULL,
+	action      TEXT NOT NULL,
+	reason      TEXT NOT NULL,
+	detail      TEXT NOT NULL,
+	via         TEXT NOT NULL,
+	exe_version TEXT NOT NULL
 );
 `}
 
@@ -79,6 +103,138 @@ func registry(db *sql.DB) ([]Object, error) {
 			return nil, err
 		}
 		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// ErrNoVersion means the requested config version does not exist.
+var ErrNoVersion = errors.New("state: no such config version")
+
+// VersionKinds are the values config_versions.kind accepts.
+var VersionKinds = []string{"apply", "rollback", "drift_adopt", "drift_revert", "staged_pso"}
+
+// ConfigVersion is one recorded configuration: the exact YAML bytes that
+// were applied, and who applied them and why.
+type ConfigVersion struct {
+	ID                               int64
+	AppliedAt                        time.Time
+	Caller, Reason, Kind, ExeVersion string
+	Config                           []byte
+	SHA256, PlanSummary              string
+	Baseline                         bool
+}
+
+// AdminAction is one administrative action outside a config change.
+type AdminAction struct {
+	ID                                              int64
+	At                                              time.Time
+	Caller, Action, Reason, Detail, Via, ExeVersion string
+}
+
+func nanos(t time.Time) int64 {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	return t.UnixNano()
+}
+
+// AddVersion records a version and returns its id (v.ID is ignored). A
+// zero AppliedAt means now.
+func (a *ApplyDB) AddVersion(v ConfigVersion) (int64, error) {
+	res, err := a.db.Exec(`INSERT INTO config_versions
+		(applied_at, caller, reason, kind, exe_version, config, config_sha256, plan_summary, baseline)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		nanos(v.AppliedAt), v.Caller, v.Reason, v.Kind, v.ExeVersion, v.Config, v.SHA256, v.PlanSummary, v.Baseline)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+const versionCols = `id, applied_at, caller, reason, kind, exe_version, config_sha256, plan_summary, baseline`
+
+type scanner interface{ Scan(...any) error }
+
+func scanVersion(s scanner, withConfig bool) (ConfigVersion, error) {
+	var v ConfigVersion
+	var ns int64
+	dst := []any{&v.ID, &ns, &v.Caller, &v.Reason, &v.Kind, &v.ExeVersion, &v.SHA256, &v.PlanSummary, &v.Baseline}
+	if withConfig {
+		dst = append(dst, &v.Config)
+	}
+	if err := s.Scan(dst...); err != nil {
+		return v, err
+	}
+	v.AppliedAt = time.Unix(0, ns).UTC()
+	return v, nil
+}
+
+// Versions lists versions newest first (limit <= 0 lists all). Config is
+// left nil.
+func (a *ApplyDB) Versions(limit int) ([]ConfigVersion, error) {
+	q := `SELECT ` + versionCols + ` FROM config_versions ORDER BY id DESC`
+	var args []any
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := a.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ConfigVersion
+	for rows.Next() {
+		v, err := scanVersion(rows, false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (a *ApplyDB) oneVersion(where string, args ...any) (ConfigVersion, error) {
+	v, err := scanVersion(a.db.QueryRow(`SELECT `+versionCols+`, config FROM config_versions `+where, args...), true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConfigVersion{}, ErrNoVersion
+	}
+	return v, err
+}
+
+// VersionByID returns one version with its Config, or ErrNoVersion.
+func (a *ApplyDB) VersionByID(id int64) (ConfigVersion, error) {
+	return a.oneVersion(`WHERE id = ?`, id)
+}
+
+// LatestVersion returns the newest version with its Config, or ErrNoVersion.
+func (a *ApplyDB) LatestVersion() (ConfigVersion, error) {
+	return a.oneVersion(`ORDER BY id DESC LIMIT 1`)
+}
+
+// AddAdminAction records an administrative action. A zero At means now.
+func (a *ApplyDB) AddAdminAction(x AdminAction) error {
+	_, err := a.db.Exec(`INSERT INTO admin_actions (at, caller, action, reason, detail, via, exe_version)
+		VALUES (?,?,?,?,?,?,?)`, nanos(x.At), x.Caller, x.Action, x.Reason, x.Detail, x.Via, x.ExeVersion)
+	return err
+}
+
+// AdminActions lists recorded actions, oldest first.
+func (a *ApplyDB) AdminActions() ([]AdminAction, error) {
+	rows, err := a.db.Query(`SELECT id, at, caller, action, reason, detail, via, exe_version FROM admin_actions ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AdminAction
+	for rows.Next() {
+		var x AdminAction
+		var ns int64
+		if err := rows.Scan(&x.ID, &ns, &x.Caller, &x.Action, &x.Reason, &x.Detail, &x.Via, &x.ExeVersion); err != nil {
+			return nil, err
+		}
+		x.At = time.Unix(0, ns).UTC()
+		out = append(out, x)
 	}
 	return out, rows.Err()
 }
