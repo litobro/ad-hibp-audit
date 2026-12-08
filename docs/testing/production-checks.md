@@ -1,0 +1,540 @@
+# Production checks
+
+Manual checks to run against a real domain before relying on a build. The
+examples use `corp.contoso.com`; substitute your own names.
+
+## Check 1: gMSA self-read
+
+Proves that a Windows service running as a gMSA can read its own
+`msDS-ManagedPassword` over LDAPS and derive keys from it. Everything later in
+the tool depends on this. If it fails, stop and report back; the design has a
+fallback that changes the later work.
+
+Requirements:
+
+- A domain-joined Windows Server 2016 or later host, and a Domain Admin (or
+  delegated) account for the setup steps.
+- LDAPS (TCP 636) reachable on the domain controller, with a certificate the
+  host trusts. AD only returns `msDS-ManagedPassword` over an encrypted
+  channel, and `adhibp` binds with Kerberos over LDAPS.
+- The KDS root key exists in the domain (`Get-KdsRootKey`).
+
+This check involves no replication, so no DCSync alert is expected.
+
+### Steps
+
+Run these in an elevated PowerShell on the host. `HOST01` is the host's
+computer account.
+
+1. Create the test gMSA. Allow the host computer account and the gMSA itself
+   to retrieve the password:
+
+   ```powershell
+   New-ADServiceAccount -Name gmsa-hibp-tst -DNSHostName gmsa-hibp-tst.corp.contoso.com `
+     -PrincipalsAllowedToRetrieveManagedPassword 'HOST01$'
+   Set-ADServiceAccount -Identity gmsa-hibp-tst `
+     -PrincipalsAllowedToRetrieveManagedPassword 'HOST01$','gmsa-hibp-tst$'
+   ```
+
+2. Install the gMSA on the host and confirm it:
+
+   ```powershell
+   Install-ADServiceAccount -Identity gmsa-hibp-tst
+   Test-ADServiceAccount -Identity gmsa-hibp-tst   # expect True
+   ```
+
+3. Grant the gMSA "Log on as a service" (Local Security Policy > Local
+   Policies > User Rights Assignment, or the equivalent GPO) on the host.
+
+4. Copy `adhibp.exe` to `C:\adhibp\` (a path without spaces, so the service command line needs no inner quotes) and create the output
+   folder (readable by the gMSA, writable by it):
+
+   ```powershell
+   New-Item -ItemType Directory C:\ProgramData\adhibp-doctor
+   icacls C:\ProgramData\adhibp-doctor /grant 'CORP\gmsa-hibp-tst$:(OI)(CI)M'
+   ```
+
+5. Create the throwaway service. The password is blank because Windows
+   retrieves the gMSA password itself. Note the space after `obj=` and
+   `binPath=`:
+
+   ```powershell
+   sc.exe create adhibp-doctor binPath= "C:\adhibp\adhibp.exe doctor gmsa-self --as-service --gmsa gmsa-hibp-tst --realm corp.contoso.com --out C:\ProgramData\adhibp-doctor\result.txt" obj= 'CORP\gmsa-hibp-tst$' type= own
+   ```
+
+6. Start it and read the result:
+
+   ```powershell
+   sc.exe start adhibp-doctor
+   Start-Sleep 5
+   Get-Content C:\ProgramData\adhibp-doctor\result.txt
+   ```
+
+   The service stops by itself after one run. `--server <dc>` can be added to
+   the binPath to name a specific DC; by default the PDC emulator is used.
+
+### Pass and fail
+
+- Pass: the file contains exactly `self-read: ok, AES256 32 bytes`.
+- Fail: the file contains `self-read: FAILED: <error>`. Typical causes:
+  - `access denied`: the identity is not in
+    `PrincipalsAllowedToRetrieveManagedPassword`, or LDAPS is not in use.
+  - connect or TLS errors: LDAPS 636 is blocked or the DC certificate is not
+    trusted.
+  - `sc.exe start` fails with 1069: "Log on as a service" is missing, or the
+    gMSA is not installed on the host.
+
+  If the self-read fails with access denied after the above are fixed, stop
+  and report back: do not continue to later work.
+
+The output never contains key material.
+
+### Cleanup
+
+```powershell
+sc.exe stop adhibp-doctor
+sc.exe delete adhibp-doctor
+Uninstall-ADServiceAccount -Identity gmsa-hibp-tst
+Remove-ADServiceAccount -Identity gmsa-hibp-tst -Confirm:$false
+Remove-Item -Recurse C:\ProgramData\adhibp-doctor
+```
+
+Also remove the "Log on as a service" grant for the gMSA.
+
+## Before checks 2 to 6
+
+**Run order: 1, 3, 2, 5, 4, 6, then the cutover.** Check 3 installs the test
+setup that checks 2 and 5 use; the teardown at the end of check 5 removes it;
+check 4 then reviews the v1 import against a clean host.
+
+Checks 2 to 6 replicate password hashes and change directory objects, so they
+need more care than check 1. For every one of them:
+
+- Tell your SOC or SIEM owners before the first replication. Replicating
+  hashes is what a DCSync attack looks like, and the audit identity will raise
+  the same alerts. Give them the host name, the audit gMSA name, the time window
+  and the check number.
+- In checks 2 to 5, use dedicated test accounts only, locked down and disabled
+  again afterwards. Checks 2 and 5 need enabled test users (the audit skips
+  disabled accounts); see each check for the lock-down.
+- In checks 2 to 5, run with enforcement `report-only` unless the check says
+  otherwise. Check 6 and the cutover run against the real scope (the adopted
+  v1 objects and real users); they stay report-only until cutover step 4.
+- Use test names that cannot be mistaken for production: `gmsa-hibp-tst*` for
+  gMSAs, `PSO-Test-*` for groups and PSOs, and a test OU such as
+  `OU=HIBP-Test,DC=corp,DC=contoso,DC=com`.
+- Record the date, the result and any alert IDs in your change record. The
+  repository does not keep results.
+- If a check fails, stop. Do not carry on to the next one.
+
+## Check 2: replication through the audit service, report-only
+
+Proves that the installed audit service can replicate accounts, decrypt
+`unicodePwd` and match it against the store, and that it re-authenticates on
+every run. It uses the real service and the real CLI. Nothing is derived or run
+by hand as the gMSA.
+
+Requirements:
+
+- Check 1 passed, and check 3's `init`, `plan` and `apply` are done, so the
+  services exist. Run this check after check 3, even though it is numbered
+  first. Check 3's smoke tests need not be finished.
+- The audit scope is limited to the test OU, and enforcement is `report-only`
+  (the default after `init`). Confirm with `adhibp status`.
+- A current hash store (`adhibp run hashes -m "production check 2"` and wait for
+  it to finish).
+- Two **enabled**, dedicated test users in the test OU. The audit skips
+  disabled accounts, so disabled users would prove nothing. Lock both down for
+  the duration:
+  - logon hours set to none (the KDC also refuses Kerberos outside logon hours);
+  - no group memberships other than the test baseline group you add by hand
+  (next point);
+  - "Account is sensitive and cannot be delegated" set.
+- Both test users are members of the audit scope group (for example
+  `PSO-Test-Baseline`), added **by hand**. In report-only mode the sync is a
+  dry run: it reports the adds it would make and writes nothing, so it never
+  puts them in the group. (The audit also checks the users the shadow rules
+  would put there, so test users in the test OU are audited either way.)
+- Test user A has a known-breached password of at least 15 characters that the
+  baseline PSO accepts. If the PSO rejects every breached password you try,
+  temporarily relax the **test** PSO, not a production one. Test user B has a
+  long random password.
+- The SOC has been told (see above).
+
+### Steps
+
+1. Run the first audit:
+
+   ```
+   adhibp run audit --outside-window -m "production check 2"
+   ```
+
+   Wait for `adhibp-audit` to stop (`adhibp status`, or the 1001 event).
+2. Look at the result:
+   - the report in `<root>\reports\` has a line for each test user, with
+     `"breached":true` for A and `"breached":false` for B;
+   - the Application log has a 1100 event for A with `mode=report-only`, and
+     none for B;
+   - `adhibp status <user A>` still reads "not flagged": report-only mode
+     writes no ledger entry, so there is no open flag in the snapshot.
+3. Check the directory. User A is **not** in the rotate group and its
+   `pwdLastSet` is unchanged: report-only mode changes nothing.
+4. Run a second audit the same way, without restarting any service:
+
+   ```
+   adhibp run audit --outside-window -m "production check 2, second run"
+   ```
+
+   It must also succeed. This shows that each run re-authenticates.
+5. Check the report lines for every in-scope account. None may show an
+   unexpected `no_password`. If a test user does, its `unicodePwd` was not
+   replicated; stop.
+
+6. Confirm the audit gMSA holds *Replicating Directory Changes All* on the
+   domain head. Without it a DC replicates accounts **without** their
+   password hashes, which the audit sees as "no password":
+
+   ```powershell
+   $sid = (Get-ADServiceAccount gmsa-hibp-tsta).SID
+   (Get-Acl "AD:\DC=corp,DC=contoso,DC=com").Access |
+     Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) -eq $sid -and
+                    $_.ObjectType -eq '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' }
+   ```
+
+   One Allow entry must come back (`1131f6ad-…` is
+   *DS-Replication-Get-Changes-All*; `1131f6aa-…`, *Get-Changes*, must be
+   there too). The scope OUs must also grant the audit gMSA *Reset Password* (`00299570-…`) inherited to user objects, next to the `pwdLastSet` write; without it every flag fails with 1107 `reset_denied`.
+7. Prove the replication-right alert, against these test accounts only and
+   still in report-only (or in a lab). With your change approval and a Domain
+   Admin, remove that one Allow entry for the test audit gMSA, wait for AD
+   replication, and run `adhibp run audit --outside-window -m "check 2,
+   secrets_missing"`. Expect event 1300 at severity 7 with either
+   `detail=secrets_missing` (the DC returned the objects without a password:
+   `no_password` on both test users) or `detail=replication_failed` (the DC
+   refused replication: `error=replication_failed` on both test users, and
+   the DRSR error, such as `ERROR_DS_DRA_ACCESS_DENIED`, with each objectGUID
+   in `logs\audit\service.log`), the alert email if email is configured (the
+   sync relays it at that raised severity), and the run marked partial and
+   not clean in the report summary. Then put the right back with `adhibp plan` and `adhibp apply
+   -m "check 2, restore replication right"` (plan lists the missing ACE) and
+   run step 1 again: no `no_password`, no replication error, no 1300.
+
+### Pass and fail
+
+- Pass: user A has a `breached:true` report line and a 1100 event with
+  `mode=report-only`, with no group change; user B is not reported as
+  breached; each `run audit --outside-window` produced one 1900 event with
+  `detail=outside_window`, and both runs ended with 1001 and no replication
+  error; no `no_password` for in-scope accounts; the replication right is
+  present, and removing it raised 1300 `secrets_missing` or
+  `replication_failed` at severity 7.
+- Fail: A not reported as breached (the hash did not match, or the password is
+  not in the store), a replication or authentication error, a `no_password` on
+  a test user, a group change, or a second run that fails. Stop and report
+  back: later checks depend on this.
+
+### Cleanup
+
+Remove both test users from the scope group. Disable both test users, or
+reset A to a random password and then disable it. Restore any PSO setting you relaxed. Remove the logon-hours restriction only if
+you will reuse the accounts.
+
+
+## Check 3: init, plan and apply with test names
+
+Proves that `init`, `plan` and `apply` create exactly what the plan says, that
+the host files get the right owners and ACLs, and that the CLI and the services
+trust each other.
+
+Requirements:
+
+- Check 1 passed.
+- A Domain Admin (or delegated) account for `apply`, and an elevated prompt on
+  the host.
+- A test OU with a few disabled test users, and `PSO-Test-*` group names.
+
+### Steps
+
+1. Write the config with test names. The flags replace the wizard, so this is
+   the unattended form:
+
+   ```
+   adhibp init -m "check 3" --domain corp.contoso.com --timezone America/Vancouver ^
+     --host 'HOST01$' --include-ou "OU=HIBP-Test,DC=corp,DC=contoso,DC=com" ^
+     --baseline-group PSO-Test-Baseline --rotate-group PSO-Test-Rotate ^
+     --sync-gmsa gmsa-hibp-tsts --audit-gmsa gmsa-hibp-tsta
+   ```
+
+2. `adhibp plan -out check3.plan`. Read the whole plan. Expect the AD objects,
+   ACEs, services, rights and folders in section 5.1 of the design, and
+   nothing outside the test names and the test OU. Anything that needs Domain
+   Admin is marked.
+3. `adhibp apply check3.plan -m "check 3"`. Then run `adhibp plan` again. It
+   must list no changes.
+4. Leave everything in place. Checks 2 and 5 need the services and test
+   objects. Do the teardown (`adhibp uninstall --plan`, then remove what it
+   lists, by hand, and delete the config and the state folder) at the end of
+   check 5, not now. Run `adhibp uninstall --plan` here only to read it.
+
+### Windows smoke tests on the real host
+
+Run these after step 3, with the services installed, from an elevated prompt as
+a local administrator:
+
+1. `adhibp status`, `adhibp secrets set smtp -m "check 3"` and
+   `adhibp run sync -m "check 3"` all succeed. Use your real SMTP password if
+   you have one. If you give a dummy, replace it with the real one (or with
+   a fresh `secrets set smtp`) before the services send mail, and delete
+   `state\sync\smtp.secret` at teardown. This proves that the pipe
+   client's check of the server's SID can open the process token of the gMSA
+   service process, and that the server's `identify` step works with the
+   client's SecurityIdentification-level open.
+2. From an unelevated prompt as the same administrator, `adhibp run sync -m
+   "check 3"` and `adhibp secrets set smtp -m "check 3"` are refused.
+3. `InitDatabase` creates `state\sync\state.db` and `state\audit\audit.db`
+   owned by BUILTIN\Administrators, and `admin\apply.db` likewise. Check the
+   owner with `Get-Acl`. The `admin\` folder has a protected DACL: SYSTEM and
+   Administrators only.
+4. First get a current hash store: `adhibp run hashes -m "check 3"`, then
+   wait for it to finish (`adhibp status` shows the store version and age). It
+   downloads all 1,048,576 ranges, so plan for hours rather than minutes,
+   depending on your link and the API. The store holds 16 bytes per hash, which
+   for roughly a billion NTLM hashes is on the order of 16 to 20 GB, and the
+   job needs 10% more free disk than its estimate (it checks, and skips with
+   event 1300 if short). Then
+   `adhibp run audit --outside-window -m "check 3"` produces one 1900 event
+   with `detail=outside_window` and a completed audit run (events 1000 and
+   1001). Run it in report-only mode.
+5. Script-based installs: run `adhibp apply --emit-ps1 out.ps1` and read the
+   script. It changes nothing until run. Even then, `adhibp apply` has to run
+   once before the services start, because the script cannot create the
+   admin-only registry and databases.
+
+### Pass and fail
+
+- Pass: every step above gives the stated result, and the second `plan` is
+  empty.
+- Fail: any object outside the test names, a plan that is not empty after
+  `apply`, a wrong owner or DACL, or an unelevated administrator who is not
+  refused. Stop and report back.
+
+## Check 4: import-v1 and plan, review only
+
+Proves that the v2 config can adopt the v1 objects, and that `plan` shows only
+the differences you expect. This check changes nothing in AD or on the host.
+Applying the imported config is a production change; it is done at cutover.
+
+Run this after check 5's teardown, so that `plan` compares against a clean
+host. If the test services and `admin\apply.db` are still there, the plan
+shows them and is not the plan you will apply.
+
+Requirements:
+
+- Checks 2, 3 and 5 passed and the test installation is torn down (check 5,
+  step 8). `adhibp plan` finds no services, no `admin\apply.db` and no
+  registered objects.
+- The v1 scheduled tasks exported to XML, one file per task, from the v1 host:
+
+  ```powershell
+  Get-ScheduledTask -TaskName 'ShadowUsers*','AuditPasswords*' | ForEach-Object {
+    Export-ScheduledTask -InputObject $_ | Set-Content ".\$($_.TaskName).xml"
+  }
+  ```
+
+### Steps
+
+1. `adhibp import-v1 --host 'HOST01$' --out v2-import.yaml -m "check 4" task1.xml task2.xml ...`
+2. Read the output. It lists the objects that `apply` will adopt, notes,
+   warnings and the v1 tasks to disable once v2 runs. `import-v1` adopts
+   nothing by itself and registers nothing; it only writes the config.
+2a. Check the output has `hashes.max_age: 7d` (`import-v1` writes it; the
+   audit refuses a store when it is unset and config validation fails
+   without it).
+3. `adhibp plan --config v2-import.yaml`. Review the differences. On a clean
+   host the plan lists the new items (the two services, the gMSA and
+   service-account rights, the state folders and registry) and the adoption of
+   the existing v1 groups, PSOs and gMSAs. The only change to an adopted
+   object should be the rotate PSO's maximum age changing to `grace_days`. Anything else needs an explanation before you go
+   on. Do **not** run `apply`.
+
+### Pass and fail
+
+- Pass: the adopt list matches the groups, PSOs and gMSAs v1 uses, and the
+  plan shows only expected differences.
+- Fail: an adopted object you did not expect, or a difference you cannot
+  explain. Stop and report back.
+
+## Check 5: grace period on an enabled test user
+
+Proves the whole flag path end to end: pwdLastSet reset, Windows prompt and
+the expiry date. This is the only check that uses an **enabled** account and
+the only one that runs with enforcement `enforced`.
+
+Requirements:
+
+- Checks 2 and 3 passed.
+- One enabled, dedicated test user in the test OU, with a password you know is
+  in HIBP (a well-known breached password). The user must not be privileged,
+  must not have an SPN and must not have *password never expires*, and its
+  password must not have expired yet: an already-expired password gets a
+  rotate-group add only, with no `-1` write.
+- The include list in the config is the test OU and nothing else. Check
+  `adhibp plan` and the sync coverage in `adhibp status` before you switch
+  enforcement on in step 2 (`adhibp enforce on`; editing `enforcement.mode` in
+  the config has no effect on an installed system).
+- The "prompt user to change password before expiration" Windows policy set
+  to at least `grace_days` on the test workstation (see the README).
+
+### Steps
+
+1. Run a hash update (`adhibp run hashes -m "check 5"`) if the store is not
+   current.
+2. `adhibp enforce on -m "check 5"`. The sync follows the audit ledger's
+   mode, so this also takes it out of dry-run. Then
+   `adhibp run sync -m "check 5"` and confirm the user is in the baseline
+   group. Only then `adhibp run audit --outside-window -m "check 5"`.
+   Enforcement is mode-wide, so do this only while the config's include list
+   and the baseline group hold nothing but test users.
+3. Confirm the account is flagged: `adhibp status <test user>` reports it
+   flagged with a deadline, and event 1100 is in the Application log.
+4. Check the directory:
+   - the user is in the rotate group;
+   - `pwdLastSet` is not 0 (the tool wrote 0 then -1, and Windows turned it into the
+     current time);
+   - `msDS-UserPasswordExpiryTimeComputed` equals the flag time plus
+     `grace_days`. Convert it with `[datetime]::FromFileTime(...)`.
+5. Sign in to a domain-joined workstation as the test user. The Windows prompt
+   must tell the user that the password will expire. Change the password to
+   one not in HIBP.
+6. Run `adhibp run audit --outside-window -m "check 5"` again. The account is
+   cleared, event 1101 is logged and the user leaves the rotate group.
+7. `adhibp enforce off -m "check 5 done"`. The sync is dry again from its next
+   run.
+8. Teardown for checks 2 to 5. Confirm the test user left the rotate group,
+   then disable or delete it. Run `adhibp uninstall --plan`, remove what it
+   lists by hand (in the order shown), and delete the config and state folder,
+   the other test users, the test OU and any dummy SMTP secret.
+
+### Pass and fail
+
+- Pass: steps 3 to 6 give the stated result, and the expiry time is within a
+  minute of flag time plus `grace_days`.
+- Fail: no prompt, a wrong expiry time, or the account expires immediately.
+  Stop and report back; this means the grace mechanism is not working on your
+  domain.
+
+## Check 6: a full audit beside v1
+
+Proves that the v2 audit flags exactly the same accounts as v1's
+DSInternals run on the same data.
+
+Requirements:
+
+- Checks 2 to 5 passed (check 4 after the teardown), and the imported
+  config has been applied (Cutover step 1, which needs your change approval)
+  against the real scope with enforcement **`report-only`**. The audit scope
+  is the adopted v1 group, which v1 keeps populated. Check 6 is the first
+  night of the side-by-side run in Cutover step 2.
+- A current hash store: the check 5 teardown removed the state folder and the
+  store with it, so run `adhibp run hashes -m "check 6"` after the apply in
+  Cutover step 1 and wait for it to finish (the audit refuses to run without a
+  valid store).
+- v1 still runs on its schedule. Neither tool may touch the other's groups:
+  while v2 is in report-only mode, its sync is a dry run and writes nothing,
+  and its audit only releases accounts flagged in its own ledger (none on a
+  new `audit.db`); rotate-group members with no ledger row are left alone.
+- The same HIBP hash file for both runs, or hash files from the same night.
+
+### Steps
+
+1. On the night of the run, let v1 run as normal. Let v2 run its nightly
+   audit, or start it with `adhibp run audit -m "check 6"` inside the window.
+2. Compare the sets. v2's list is in the JSON lines report under
+   `<root>\reports\`; v1's is its own output. Compare by sAMAccountName:
+
+   ```powershell
+   $v2 = Get-Content .\reports\<run>.jsonl | ConvertFrom-Json |
+         Where-Object { $_.type -eq 'account' -and $_.breached }
+   $v1 = Import-Csv .\v1-breached.csv
+   Compare-Object ($v1.SamAccountName | Sort-Object) ($v2.user | Sort-Object)
+   ```
+
+   Each report line has `type`, `user`, `breached` and the action taken; the
+   last line is the run summary. Adapt the v1 property name to the file you
+   have.
+3. Look at the reasons for any difference (the account changed its password
+   between the two runs, was disabled, left the scope). Fix the cause and run
+   the comparison again the next night.
+
+### Pass and fail
+
+- Pass: the two flagged sets match exactly.
+- Fail: any account in one set and not the other that a timing difference does
+  not explain. Stop and report back.
+
+## Cutover
+
+Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
+
+1. Apply the imported config. This is the first production change:
+   `adhibp apply --config v2-import.yaml -m "cutover"`, after you have read
+   `adhibp plan --config v2-import.yaml` again. It installs the services and
+   grants the rights in README section "Rights and objects `apply` creates",
+   and it changes the adopted v1 rotate PSO's maximum age to `grace_days`.
+   Applying changes the adopted rotate PSO's maximum age while v1 is still
+   running, so for the 7 side-by-side nights it also affects v1's rotate-group
+   users. **Lowering that maximum age expires at once every current member
+   whose `pwdLastSet` is older than `grace_days`**: they must change their
+   password at next logon from the moment apply runs. `plan` counts them ("N
+   passwords of current members of <rotate group> will expire at once ...");
+   read that number before you apply, and warn the help desk or clear stale
+   v1 members first. If `baseline.max_age` is greater than 0, `plan` also
+   counts the passwords that will expire when the sync first writes the
+   baseline group in step 4. While v2 is in report-only mode, neither tool
+   touches the other's groups. The v1 tasks are disabled in step 3, in the same change. Take the
+   usual change approval first. Then run `adhibp run hashes -m "cutover"`:
+   the check 5 teardown removed the hash store, and the first night's audit
+   needs a current one. The new `audit.db` is seeded with the config's
+   `enforcement.mode`, so keep it `report-only` in the imported config. The
+   plan must show `create path ...\state\audit\audit.db`: `plan` keeps an
+   existing `audit.db` that passes its trust checks even with no
+   `admin\apply.db`, so an `adopt` line for it means a test ledger from
+   checks 2 to 5 is still there. Delete the state folder (check 5, step 8)
+   and plan again.
+2. Run v1 and v2 side by side for **7 nights**. v2 stays in `report-only`.
+   Each night, compare the flagged sets as in check 6 and read the events and
+   the daily digest.
+3. After 7 clean nights, disable the v1 scheduled tasks that `import-v1` listed
+   ("disable these v1 scheduled tasks once v2 runs"). Disable them; do not
+   delete them yet.
+4. `adhibp enforce on -m "cutover"`. This also takes the sync out of dry-run:
+   from its next hourly run it writes baseline group membership (adds and
+   removes, within its safety limits). The first enforced audit follows the
+   configured backlog (`all`, or `waves` with `per_day`). The backlog is
+   one-shot: if you later turn enforcement off and on again, every flag that
+   accumulated meanwhile counts as new and the circuit breaker holds them
+   until you raise `max_new_per_run`.
+5. Watch the first enforced nights: events 1100 and 1200, the daily digest,
+   and the rotate group size. If anything looks wrong, `adhibp enforce off -m
+   "<why>"` returns to report-only. Open flags stay, but report-only still
+   releases flagged users: each complete nightly removes users who changed to
+   a clean password from the rotate group and closes their flags (event 1101
+   with `outcome=applied`). Nothing new is flagged or reset while it is off.
+   The first enforced night is also the first audit that writes after a long
+   scan: it opens a fresh LDAP connection after the scan, so a scan longer than
+   the DC's 15-minute idle timeout does not matter. If every write still fails
+   (event 1107 with `reset_failed` or `group_add_failed` for every account, or
+   1101 failures), turn enforcement off and report back.
+6. After a few stable weeks, delete the v1 tasks.
+
+Record the dates, results and alert IDs for every step in your change record.
+
+## Appendix: developer integration test (not for production hosts)
+
+`internal/drsr` has an integration test, `TestReplicateTestAccount`, built with
+`-tags integration`. It replicates one test account directly and compares the
+result with a known password. It needs the test gMSA's key and a known
+password in environment variables, so it is **not** part of the production
+checks and must not be run on a production host. Use it only in a lab domain
+with throwaway accounts. This document gives no way to obtain the key; the
+test skips itself if its variables are unset.

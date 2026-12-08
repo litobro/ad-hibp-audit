@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\Shadow Users</URI></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>CORP\svc-hibp$</UserId><LogonType>Password</LogonType></Principal></Principals>
+  <Actions Context="Author">
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Sales,OU=Staff,DC=corp,DC=contoso,DC=com' -group 'breach-watch' -filter 'enabled -eq $true'</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Finance,OU=Staff,DC=corp,DC=contoso,DC=com' -group 'breach-watch' -filter 'enabled -eq $true'</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Field Ops,OU=Staff,DC=corp,DC=contoso,DC=com' -group 'breach-watch' -filter 'enabled -eq $true'</Arguments></Exec>
+  </Actions>
+</Task>
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\Unshadow Disabled Users</URI></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>CORP\svc-hibp$</UserId><LogonType>Password</LogonType></Principal></Principals>
+  <Actions Context="Author">
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\UnshadowDisabledUsers.ps1 -group 'breach-watch'</Arguments></Exec>
+  </Actions>
+</Task>
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\Audit Passwords</URI></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>CORP\svc-hibp$</UserId><LogonType>Password</LogonType></Principal></Principals>
+  <Actions Context="Author">
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\Audit-Passwords.ps1 -group "breach-watch-rotate" -targetUserGroup 'CN=breach-watch,OU=Groups,OU=Staff,DC=corp,DC=contoso,DC=com' -server "dc01.corp.contoso.com" -download "y"</Arguments></Exec>
+  </Actions>
+</Task>

@@ -1,0 +1,386 @@
+package ad
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Fake is an in-memory Directory for tests. SearchUsers matches users by the
+// DN suffix baseDN and ignores the LDAP filter text other than enabledOnly.
+type Fake struct {
+	mu          sync.Mutex
+	users       map[GUID]*User
+	groups      map[string]*fakeGroup // key: lowercased DN
+	ous         map[string]GUID       // key: lowercased DN
+	failAfter   int                   // entries a search may stream before failing; -1 = never fail
+	denyPwd     map[GUID]bool
+	denyUnexp   map[GUID]bool
+	managedPw   map[string][]byte
+	pdc         string
+	nextGroupID byte
+	// Calls records state-changing operations, e.g. "add:<dn>:<n>".
+	Calls []string
+}
+
+type fakeGroup struct {
+	guid    GUID
+	dn      string
+	members []GUID
+	rid     uint32 // 0 = none
+	builtin bool
+}
+
+var _ Directory = (*Fake)(nil)
+
+func NewFake() *Fake {
+	return &Fake{
+		users: map[GUID]*User{}, groups: map[string]*fakeGroup{}, ous: map[string]GUID{},
+		failAfter: -1, denyPwd: map[GUID]bool{}, denyUnexp: map[GUID]bool{}, managedPw: map[string][]byte{},
+		pdc: "dc1.corp.contoso.com",
+	}
+}
+
+func (f *Fake) AddUser(u User) { f.mu.Lock(); defer f.mu.Unlock(); c := u; f.users[u.GUID] = &c }
+
+// AddGroup creates a group and returns its generated GUID (first byte 0xF0+n).
+func (f *Fake) AddGroup(dn string) GUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextGroupID++
+	var g GUID
+	g[0], g[1] = 0xF0, f.nextGroupID
+	gr := &fakeGroup{guid: g, dn: dn}
+	gr.rid, gr.builtin = wellKnownRID(dn)
+	f.groups[strings.ToLower(dn)] = gr
+	return g
+}
+
+// AddGroupRID adds a group with the given well-known RID wherever its DN is
+// (for a group moved out of its default container).
+func (f *Fake) AddGroupRID(dn string, builtin bool, rid uint32) GUID {
+	g := f.AddGroup(dn)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gr := f.groups[strings.ToLower(dn)]
+	gr.rid, gr.builtin = rid, builtin
+	return g
+}
+
+var _ SIDGroupFinder = (*Fake)(nil)
+
+func (f *Fake) GroupByRID(_ context.Context, builtin bool, rid uint32) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, gr := range f.groups {
+		if gr.rid == rid && gr.builtin == builtin {
+			return gr.dn, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+// wellKnownRID gives the default-DN groups their RID, so tests that only
+// know DNs keep working.
+func wellKnownRID(dn string) (uint32, bool) {
+	cn, rest, _ := strings.Cut(dn, ",")
+	rest = strings.ToLower(rest)
+	switch {
+	case strings.HasPrefix(rest, "cn=users,"):
+		return map[string]uint32{"cn=domain admins": 512, "cn=schema admins": 518, "cn=enterprise admins": 519}[strings.ToLower(cn)], false
+	case strings.HasPrefix(rest, "cn=builtin,"):
+		return map[string]uint32{"cn=administrators": 544, "cn=account operators": 548, "cn=server operators": 549, "cn=backup operators": 551}[strings.ToLower(cn)], true
+	}
+	return 0, false
+}
+
+// AddOU creates an organizational unit and returns its generated GUID
+// (first byte 0xE0+n). It resolves by DN and GUID; SearchUsers already
+// matches users by DN suffix.
+func (f *Fake) AddOU(dn string) GUID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var g GUID
+	g[0], g[1] = 0xE0, byte(len(f.ous)+1)
+	f.ous[strings.ToLower(dn)] = g
+	return g
+}
+
+// AddMember adds a user or group GUID to a group, without batching or checks.
+func (f *Fake) AddMember(groupDN string, member GUID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gr := f.groups[strings.ToLower(groupDN)]
+	gr.members = append(gr.members, member)
+}
+
+func (f *Fake) SetManagedPassword(sam string, blob []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.managedPw[strings.ToLower(sam)] = append([]byte(nil), blob...)
+}
+
+func (f *Fake) SetPDC(host string) { f.mu.Lock(); f.pdc = host; f.mu.Unlock() }
+
+// FailSearchAfter simulates a paging error after n entries: any search that
+// matches more than n entries fails with an error and returns no results.
+func (f *Fake) FailSearchAfter(n int) { f.mu.Lock(); f.failAfter = n; f.mu.Unlock() }
+
+// DenyPwdLastSet makes SetPwdLastSetNow and ExpirePasswordNow for g return
+// ErrAccessDenied.
+func (f *Fake) DenyPwdLastSet(g GUID) { f.mu.Lock(); f.denyPwd[g] = true; f.mu.Unlock() }
+
+// AllowPwdLastSet undoes DenyPwdLastSet.
+func (f *Fake) AllowPwdLastSet(g GUID) { f.mu.Lock(); delete(f.denyPwd, g); f.mu.Unlock() }
+
+// DenyUnexpire makes SetPwdLastSetNow write 0 and then fail the -1, as AD
+// does when the second write is refused.
+func (f *Fake) DenyUnexpire(g GUID) { f.mu.Lock(); f.denyUnexp[g] = true; f.mu.Unlock() }
+
+// checkSearch applies the injected paging failure to a result of n entries. Caller holds mu.
+func (f *Fake) checkSearch(n int) error {
+	if f.failAfter >= 0 && n > f.failAfter {
+		return errors.New("fake: injected paging error")
+	}
+	return nil
+}
+
+func (f *Fake) ResolveGUID(_ context.Context, g GUID) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if u, ok := f.users[g]; ok {
+		return u.DN, nil
+	}
+	for _, gr := range f.groups {
+		if gr.guid == g {
+			return gr.dn, nil
+		}
+	}
+	for dn, og := range f.ous {
+		if og == g {
+			return dn, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+// FindGroup matches sam against each group's leading CN (the fake has no
+// separate sAMAccountName), case-insensitively.
+func (f *Fake) FindGroup(_ context.Context, sam string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var found []string
+	for _, gr := range f.groups {
+		cn, _, _ := strings.Cut(gr.dn, ",")
+		if strings.EqualFold(cn, "CN="+sam) {
+			found = append(found, gr.dn)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", ErrNotFound
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("%w: %d groups named %q", ErrAmbiguous, len(found), sam)
+	}
+}
+
+func (f *Fake) GUIDOf(_ context.Context, dn string) (GUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, u := range f.users {
+		if strings.EqualFold(u.DN, dn) {
+			return u.GUID, nil
+		}
+	}
+	if gr, ok := f.groups[strings.ToLower(dn)]; ok {
+		return gr.guid, nil
+	}
+	if g, ok := f.ous[strings.ToLower(dn)]; ok {
+		return g, nil
+	}
+	return GUID{}, ErrNotFound
+}
+
+func (f *Fake) SearchUsers(_ context.Context, baseDN, _ string, enabledOnly bool) ([]User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []User
+	for _, u := range f.users {
+		if !strings.HasSuffix(strings.ToLower(u.DN), strings.ToLower(baseDN)) || (enabledOnly && !u.Enabled) {
+			continue
+		}
+		out = append(out, *u)
+	}
+	if err := f.checkSearch(len(out)); err != nil {
+		return nil, err
+	}
+	sortUsers(out)
+	return out, nil
+}
+
+func (f *Fake) InChainUsers(_ context.Context, groupDN string) ([]User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	root, ok := f.groups[strings.ToLower(groupDN)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	seenGroups := map[GUID]bool{root.guid: true}
+	var out []User
+	seenUsers := map[GUID]bool{}
+	queue := []*fakeGroup{root}
+	for len(queue) > 0 {
+		gr := queue[0]
+		queue = queue[1:]
+		for _, m := range gr.members {
+			if u, ok := f.users[m]; ok {
+				if !seenUsers[m] {
+					seenUsers[m] = true
+					out = append(out, *u)
+				}
+				continue
+			}
+			for _, sub := range f.groups {
+				if sub.guid == m && !seenGroups[m] {
+					seenGroups[m] = true
+					queue = append(queue, sub)
+				}
+			}
+		}
+	}
+	if err := f.checkSearch(len(out)); err != nil {
+		return nil, err
+	}
+	sortUsers(out)
+	return out, nil
+}
+
+func sortUsers(u []User) { sort.Slice(u, func(i, j int) bool { return u[i].SAM < u[j].SAM }) }
+
+func (f *Fake) DirectMembers(_ context.Context, groupDN string) ([]GUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gr, ok := f.groups[strings.ToLower(groupDN)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if err := f.checkSearch(len(gr.members)); err != nil {
+		return nil, err
+	}
+	return append([]GUID(nil), gr.members...), nil
+}
+
+func (f *Fake) AddMembers(_ context.Context, groupDN string, users []GUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gr, ok := f.groups[strings.ToLower(groupDN)]
+	if !ok {
+		return ErrNotFound
+	}
+	have := map[GUID]bool{}
+	for _, m := range gr.members {
+		have[m] = true
+	}
+	for _, u := range users {
+		if _, ok := f.users[u]; !ok {
+			return fmt.Errorf("add member %x: %w", u[:], ErrNotFound)
+		}
+		if !have[u] {
+			have[u] = true
+			gr.members = append(gr.members, u)
+		}
+	}
+	f.Calls = append(f.Calls, fmt.Sprintf("add:%s:%d", groupDN, len(users)))
+	return nil
+}
+
+func (f *Fake) RemoveMembers(_ context.Context, groupDN string, users []GUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gr, ok := f.groups[strings.ToLower(groupDN)]
+	if !ok {
+		return ErrNotFound
+	}
+	drop := map[GUID]bool{}
+	for _, u := range users {
+		drop[u] = true
+	}
+	kept := gr.members[:0]
+	for _, m := range gr.members {
+		if !drop[m] {
+			kept = append(kept, m)
+		}
+	}
+	gr.members = kept
+	f.Calls = append(f.Calls, fmt.Sprintf("remove:%s:%d", groupDN, len(users)))
+	return nil
+}
+
+func (f *Fake) SetPwdLastSetNow(_ context.Context, g GUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.denyPwd[g] {
+		return ErrAccessDenied
+	}
+	u, ok := f.users[g]
+	if !ok {
+		return ErrNotFound
+	}
+	if f.denyUnexp[g] {
+		u.PwdLastSet = 0
+		f.Calls = append(f.Calls, "pwdlastset0")
+		return ErrUnexpireFailed
+	}
+	u.PwdLastSet = time.Now().UnixNano()/100 + 116444736000000000
+	f.Calls = append(f.Calls, "pwdlastset")
+	return nil
+}
+
+func (f *Fake) ExpirePasswordNow(_ context.Context, g GUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.denyPwd[g] {
+		return ErrAccessDenied
+	}
+	u, ok := f.users[g]
+	if !ok {
+		return ErrNotFound
+	}
+	u.PwdLastSet = 0
+	f.Calls = append(f.Calls, "expirepwd")
+	return nil
+}
+
+func (f *Fake) ReadUser(_ context.Context, g GUID) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[g]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return *u, nil
+}
+
+func (f *Fake) ReadManagedPassword(_ context.Context, sam string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.managedPw[strings.ToLower(sam)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (f *Fake) PDC(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pdc, nil
+}
+
+func (f *Fake) Close() error { return nil }

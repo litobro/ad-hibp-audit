@@ -1,0 +1,244 @@
+package service
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+)
+
+// PipeName is the sync service's status pipe.
+const PipeName = `\\.\pipe\adhibp`
+
+// Pipe operations.
+const (
+	OpStatus    = "status"
+	OpUser      = "user"
+	OpSecretSet = "secret-set"
+	OpRunJob    = "run-job"
+)
+
+// SecretSMTP is the only secret name secret-set accepts.
+const SecretSMTP = "smtp"
+
+// MaxMessage bounds one request or response line.
+const MaxMessage = 64 << 10
+
+// ErrAccessDenied is returned for an operation the caller may not perform.
+var ErrAccessDenied = errors.New("access denied")
+
+// Request is one pipe request, sent as a single JSON line.
+type Request struct {
+	Op string `json:"op"`
+	// User is the sAMAccountName for OpUser.
+	User string `json:"user,omitempty"`
+	// Name and Secret are for OpSecretSet; Name must be "smtp".
+	Name   string `json:"name,omitempty"`
+	Secret string `json:"secret,omitempty"`
+	// Job is sync or hashes (run-job). AllowUnreadableCurrent lets a hashes
+	// update proceed although the current store cannot be read.
+	Job                    string `json:"job,omitempty"`
+	AllowUnreadableCurrent bool   `json:"allow_unreadable_current,omitempty"`
+	// Reason is recorded with state-changing operations (event 1900).
+	Reason string `json:"reason,omitempty"`
+}
+
+// Caller is the pipe client as identified by the server, never by the request.
+type Caller struct {
+	// Name is the client's account (DOMAIN\user), for event 1900.
+	Name string
+	// Admin is true for an elevated member of Administrators.
+	Admin bool
+}
+
+// Response is one pipe response, sent as a single JSON line.
+type Response struct {
+	OK     bool        `json:"ok"`
+	Error  string      `json:"error,omitempty"`
+	Status *Status     `json:"status,omitempty"`
+	User   *UserStatus `json:"user,omitempty"`
+}
+
+// JobStatus is the live state of one scheduled job.
+type JobStatus struct {
+	Name       string    `json:"name"`
+	Next       time.Time `json:"next,omitzero"`
+	LastStart  time.Time `json:"last_start,omitzero"`
+	LastEnd    time.Time `json:"last_end,omitzero"`
+	LastResult string    `json:"last_result,omitempty"`
+	Running    bool      `json:"running,omitempty"`
+}
+
+// StoreStatus describes the current hash store.
+type StoreStatus struct {
+	Version  string    `json:"version"`
+	Count    uint64    `json:"count"`
+	Finished time.Time `json:"finished"`
+	// AgeSeconds is the store age when the status was taken.
+	AgeSeconds int64 `json:"age_seconds"`
+}
+
+// Status is the answer to OpStatus. Pointer fields are nil when unknown;
+// Errors lists what could not be read.
+type Status struct {
+	Version      string       `json:"version"`
+	Now          time.Time    `json:"now"`
+	Jobs         []JobStatus  `json:"jobs"`
+	Store        *StoreStatus `json:"store,omitempty"`
+	CoverageGaps *int         `json:"coverage_gaps,omitempty"`
+	Flagged      *int         `json:"flagged,omitempty"`
+	Mode         string       `json:"mode,omitempty"`
+	CleanRuns    *int         `json:"clean_runs,omitempty"`
+	LastNightly  time.Time    `json:"last_nightly,omitzero"`
+	Errors       []string     `json:"errors,omitempty"`
+}
+
+// UserStatus is the answer to OpUser.
+type UserStatus struct {
+	User    string `json:"user"`
+	Flagged bool   `json:"flagged"`
+	// Status is the ledger status (flagged, enforce_failed, closed), or
+	// empty if the account has never been flagged.
+	Status    string    `json:"status,omitempty"`
+	FlaggedAt time.Time `json:"flagged_at,omitzero"`
+	Deadline  time.Time `json:"deadline,omitzero"`
+	Offences  int       `json:"offences,omitempty"`
+	// PasswordChanged reports a password set after the flag, not yet re-checked.
+	PasswordChanged bool `json:"password_changed,omitempty"`
+	// Cleared reports a closed flag; CloseReason says why (a later password
+	// passed, an admin unflag, ...).
+	Cleared     bool   `json:"cleared,omitempty"`
+	CloseReason string `json:"close_reason,omitempty"`
+	// MustChange reports pwdLastSet = 0: the password is expired and must
+	// be changed at next sign-in. The audit leaves an account so when the
+	// second write of a flag's clock restart fails (unexpire_failed) or on
+	// a privileged forced expiry; an unflag does not undo it.
+	MustChange bool `json:"must_change,omitempty"`
+}
+
+// WriteMessage writes v as one JSON line.
+func WriteMessage(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(b)+1 > MaxMessage {
+		return fmt.Errorf("message of %d bytes exceeds %d", len(b), MaxMessage)
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
+// ReadMessage reads one JSON line (at most MaxMessage bytes) into v. Unknown
+// fields are rejected.
+func ReadMessage(r io.Reader, v any) error {
+	br := bufio.NewReaderSize(io.LimitReader(r, MaxMessage), 4096)
+	var line []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		line = append(line, chunk...)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(line) >= MaxMessage {
+			return fmt.Errorf("message exceeds %d bytes", MaxMessage)
+		}
+		return fmt.Errorf("read message: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
+// Handler answers pipe requests. Its functions may be nil, in which case the
+// operation reports that it is unavailable.
+type Handler struct {
+	Status    func(ctx context.Context) Status
+	User      func(ctx context.Context, sam string) (UserStatus, error)
+	SetSecret func(caller Caller, name, value, reason string) error
+	// RunJob starts a job under the service's own identity and returns once it
+	// has started. The server, not the client, records the caller.
+	RunJob func(caller Caller, job string, allowUnreadableCurrent bool, reason string) error
+}
+
+// Handle serves one request. Only an admin caller may set secrets.
+func (h *Handler) Handle(ctx context.Context, req Request, caller Caller) Response {
+	fail := func(err error) Response { return Response{Error: err.Error()} }
+	switch req.Op {
+	case OpStatus:
+		if h.Status == nil {
+			return fail(errors.New("status unavailable"))
+		}
+		st := h.Status(ctx)
+		return Response{OK: true, Status: &st}
+	case OpUser:
+		if req.User == "" {
+			return fail(errors.New("user: missing account name"))
+		}
+		if h.User == nil {
+			return fail(errors.New("user lookup unavailable"))
+		}
+		us, err := h.User(ctx, req.User)
+		if err != nil {
+			return fail(err)
+		}
+		return Response{OK: true, User: &us}
+	case OpSecretSet:
+		if !caller.Admin {
+			return fail(ErrAccessDenied)
+		}
+		if req.Name != SecretSMTP {
+			return fail(fmt.Errorf("secret-set: unknown secret %q", req.Name))
+		}
+		if req.Secret == "" {
+			return fail(errors.New("secret-set: empty secret"))
+		}
+		if h.SetSecret == nil {
+			return fail(errors.New("secret store unavailable"))
+		}
+		if err := h.SetSecret(caller, req.Name, req.Secret, req.Reason); err != nil {
+			return fail(fmt.Errorf("secret-set: %w", err))
+		}
+		return Response{OK: true}
+	case OpRunJob:
+		if !caller.Admin {
+			return fail(ErrAccessDenied)
+		}
+		if req.Job != "sync" && req.Job != "hashes" {
+			return fail(fmt.Errorf("run-job: unknown job %q", req.Job))
+		}
+		if req.Reason == "" {
+			return fail(errors.New("run-job: a reason is required"))
+		}
+		if req.AllowUnreadableCurrent && req.Job != "hashes" {
+			return fail(errors.New("run-job: allow_unreadable_current applies to hashes only"))
+		}
+		if h.RunJob == nil {
+			return fail(errors.New("run-job unavailable"))
+		}
+		if err := h.RunJob(caller, req.Job, req.AllowUnreadableCurrent, req.Reason); err != nil {
+			return fail(err)
+		}
+		return Response{OK: true}
+	default:
+		return fail(fmt.Errorf("unknown op %q", req.Op))
+	}
+}
+
+// Serve reads one request from rw, answers it and returns. A malformed
+// request gets an error response.
+func (h *Handler) Serve(ctx context.Context, rw io.ReadWriter, caller Caller) error {
+	var req Request
+	if err := ReadMessage(rw, &req); err != nil {
+		_ = WriteMessage(rw, Response{Error: "bad request"})
+		return err
+	}
+	return WriteMessage(rw, h.Handle(ctx, req, caller))
+}

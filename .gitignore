@@ -1,0 +1,10 @@
+# Build output
+/adhibp
+/adhibp.exe
+/dist/
+
+# Local tooling
+.idea/
+.vscode/
+*.test
+*.out

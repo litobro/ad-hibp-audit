@@ -1,149 +1,603 @@
-# Active Directory HIBP Auditing
-
-Automate auditing of your Active Directory environment with Have I Been Pwned.
-
-## Overview
-
-Most people know that modern security recommendations don't typically recommend expiring passwords anymore.
-
-This is true whether you follow NIST, Microsoft, or any number of other reputable sources.
-
-Let's take a look at exactly what NIST says in SP 800-63B:
-
->Verifiers SHOULD NOT require memorized secrets to be changed arbitrarily (e.g., periodically). However, verifiers SHALL force a change if there is evidence of compromise of the authenticator.
-
-In the discussion and FAQ's, NIST gives further guidance, clarifying that users tend to choose weaker memorized secrets when they know that they will have to change them in the near future. They often use a transformation such as incrementing a number, giving a false sense of security while offering no meaningful protection against cracking.
-
-NIST instead recommends, enforcing password changes when the secret has been compromised, or if behaviour suggests fraudulent activity. 
-
-Let's take a look at how this works in practice in an Active Directory environment.
-
-## The landscape
-
-Most enterprise and medium sized businesses are running an Active Directory environment. Despite its shortcomings, it's a capable directory service, if not a little difficult to harden and secure.
-
-### Password filtering
-
-There is some free and open source password filter solutions such as [Lithnet Password Protection](https://github.com/lithnet/ad-password-protection) which offer the ability to install directly on a Domain Controller and block compromised passwords from being used. A lot of organizations, mine included, wouldn't be comfortable with the risk of installing an external third party library directly onto a domain controller, that has direct control over user and account credentials. 
-
-If you are Entra ID licensed and hybrid, you can deploy the [Microsft Entra Password Protection Service](https://learn.microsoft.com/en-us/entra/identity/authentication/concept-password-ban-bad-on-premises). I have deployed this myself, and it's straight forward and effective. It doesn't offer on-going breach monitoring, but it does prevent users from using obviously weak passwords, or those in our custom wordlist.
-
-### Breach detection
-
-There are a number of commercial offerings for breached password detection. I haven't actually tested any of them, so I won't comment on them. But there are many major vendors who offer a product.
-
-For domain/account checking for future breaches, I'm a big fan of [Have I Been Pwned](https://haveibeenpwned.com/). Troy Hunt generously offers the entirety of the pwned hash list available for download, for free.
-
-Now here's the thing, how do you compare the hashes against those in your environment? There is the excellent open source [DSInternals](https://github.com/MichaelGrafnetter/DSInternals) PowerShell tool, this is a manual process though, requiring you to run the commands every time you want to check your environment. 
-
-You can use something like impacket to try and do it from Linux as well, but you will likely set off a *lot* of EDR alerts. Ask me how I know. It's a fun call from the SOC.
-
-Well, let's try to see if we can implement a simple PowerShell based open-source solution that will solve the problem. 
-
-## The free solution
-
-The obvious answer? Roll a set of scripts you can run on a server that will securely do this work and expire user passwords if they're detected to be breached.
-
-Well, fortunately, I've done that, and I've thought about some of the potential security pitfalls you should think about as well. You'll likely want a professional to go over what's appropriate for your environment. 
-
-### Architecture
-
-Best practices are now to enforce password expiry using Fine Grained Password Policies (FGPP). These are applied against users and groups, and not OUs. That's fine, but a bit annoying, you'll see why in a moment.
-
-You can read the documentation on configuring [FGPP here.](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/get-started/adac/fine-grained-password-policies?tabs=adac)
-
-You should set things like minimum length, password history, and complexity requirements, according to your own organizational requirements. NIST does recommend, that if a sufficiently long password is required, such as 16 characters, complexity requirements may not be necessary as the entropy will be sufficiently secure.
-
-If your needs are simple, setting the applied group to `Domain Users` may be sufficient. But if you're running a more complicated directory, you may have multiple groups and OU's that change frequently. We'll solve that by doing something called "Shadow Groups". This is simply "shadowing" an OU by having a script populate its membership periodically based on the membership. 
-
-You'll want to create 2 different FGPP, one with an expiry time for passwords of something reasonably short (7-15 days), and one without an expiry time. You will want the expiry time to be *longer* than your password reminder time by at least one day. The precedence of the expiring one should be *higher* in the order than the non-expiring.
-
-We'll automate downloading the latest HIBP list of breached NTLM hashes, which as of this writing, is over 30GB of data. Large, but not so large that it is unreasonable on a decent connection to do this nightly or weekly.
-
-Finally, we'll have a script that checks all hashes in AD against the pwned password hash list, it will add any users with a breached password to a group that can be applied to the FGPP that has an expiry, and ensure all other user passwords are in the one without an expiry. 
-
-### The code
-
-I've created a [GitHub repository](https://github.com/litobro/ad-hibp-audit) that has all the relevant scripts and setup instructions, I'll go over some of them here. I don't recommend using this code without understanding clearly what each script does. As always, use at your own risk.
-
-There are 3 PowerShell scripts provided. 
-
-- AuditPasswords.ps1
-	- Downloads the latest HIBP hash list, checks users in a target group, adds users to a breached group of users
-- ShadowUsers.ps1
-	- Takes an OU and group, adds all *enabled* users in OU to group
-- UnshadowDisabledUsers.ps1
-	- Removes all disabled users from a group
-
-They're fairly straightforward, and my apologies, but they have a few hard coded things in them. They should be easy for any competent administrator to modify as necessary. 
-
-Run them using the task scheduler at a reasonable time, and they should do the magic for you. 
-
-##### Bonus
-
-I've included a couple bonus scripts in the powershell/gMSA folder. They're undocumented, uncommented, but simple helpers to do things like change the RunAs user or add a task to the TaskScheduler. I'm a *nix person normally, so I like to keep some helpers on hand for PowerShell and Windows purposes. (insert meme about btw I run arch)
-
-#### Dependencies
-
-##### PowerShell Modules
-
-- [ActiveDirectory](https://learn.microsoft.com/en-us/powershell/module/activedirectory/?view=windowsserver2022-ps)
-- [DSInternals](https://github.com/MichaelGrafnetter/DSInternals)
-
-##### Dotnet Tools
-
-- [PwnedPasswordsDownloader](https://github.com/HaveIBeenPwned/PwnedPasswordsDownloader)
-
-The script is configured to use the `PwnedPasswordsDownloader` tool to download the latest HIBP hash list. This is a .NET tool, and you'll need to install it using the `dotnet` CLI. It's hardcoded in the script to expect the file at `C:\scripts\haveibeenpwned-downloader.exe`, but you can modify this to your environment. 
-
-
-##### Permissions
-
-You'll need to run the scripts as a user that has the following permissions:
-
-- Read all users in the target OU
-- Read all users in the breached group
-- Add users to the breached group
-- Remove users from the breached group
-
-You can use a service account for this, or a domain admin, but I'd recommend using a service account.
-
-You'll also need a user that has `Replicating Directory Changes` and `Replicating Directory Changes All` permissions on the domain. This is a *serious* privilege, and you should understand what this means and how it applies to your org. You can use a service account for this, or a domain admin, but I'd recommend using a service account.
-
-### Security
-
-There's going to be a few important considerations. You are creating an account with access to replicate password hashes out of your Domain Controllers, this is a *serious* privilege and risk. You need to understand what this means and how it applies to your org. 
-
-These hashes will be stored in memory on a server, that means that if the server is compromised, an attacker may have access to your entire directory password hash list. Protect this server like it is a domain controller. Use your organizational best practices, or consult a security professional.
-
-I recommend using group [Managed Service Accounts](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/group-managed-service-accounts/group-managed-service-accounts/group-managed-service-accounts-overview)(gMSA) for this deployment. Jorge Bernhardt has [written an excellent guide](https://www.jorgebernhardt.com/how-to-create-a-group-managed-service-accounts-gmsa/) on how to deploy these. 
-
-The service account will need these permissions:
-- Replicating Directory Changes
-- Replicating Directory Changes All
-
-WARNING: Make sure you understand these permissions and their impacts. Configure the gMSA to only allow its credential from your monitoring server. 
-
-I'd recommend taking additional precautions with this server, ensure it is dedicated to this task, and use microsegmentation and host based firewall and detection. Consider configuring your perimeter firewalls to only allow access to/from the device at certain times, and automatically shutting the machine down when it is not in use.
-
-### Deployment
-
-Create a series of scheduled tasks to deploy these scripts. Like I've said, I recommend using service accounts as the executing user. Configuring the tasks to run as a service account is an excerise for the reader but not particularly difficult, you just need to use some powershell.
-
-#### Tasks
-
-##### ShadowUsers / UnshadowDisabledUsers
-
-I've scheduled my ShadowUsers.ps1 to run for each of my OUs to my related groups hourly. This is sufficient for my organization, but depending on your user count, requirements, and resources, you may want this to be higher or lower.
-
-#### AuditPasswords
-
-I run this nightly, I chose a time that would be fairly late, when few users are active. It doesn't really matter, but consider picking something like two or three AM as this does cause some network strain as well as impact your AD by replicating hashes out of it. 
-
-There are flags available for if you just want to generate a test output or skip the hash download. 
-
-## Help
-
-If you need help, I can't promise I can solve the problem for you, but open an issue on the Github repo and I'll see what I can do. Alternatively, try emailing me as that's the best other way to get a hold of me. My personal contact information is all available on my [website](https://thomasdang.ca/contact/). 
-
-The script will generate some logs regarding who has been added to the groups and removed automatically. You may want to create a cleanup script for these log files. 
+# adhibp: Active Directory password auditing with Have I Been Pwned
+
+`adhibp` finds Active Directory users whose password appears in the Have I
+Been Pwned (HIBP) breach corpus, and gives them a fixed grace period to change
+it. It is one Go binary that runs as two Windows services. It replaces the v1
+PowerShell scripts, which are kept in [`powershell/`](powershell/README.md).
+
+Licence: GPLv3.
+
+## What it does
+
+1. **Keeps users under a baseline password policy.** Every hour it adds the
+   enabled users in your chosen OUs to a baseline group (the group a
+   fine-grained password policy, or PSO, is applied to) and removes the ones
+   that left. Safety limits stop it from making large unexpected changes.
+2. **Downloads the full HIBP NTLM hash list** every night into a local,
+   sorted, indexed store, and refuses a store that is much smaller than the
+   last one.
+3. **Audits the baseline group every night.** It replicates each in-scope
+   user's NT hash from a domain controller, one account at a time, compares it
+   with the store, and discards it.
+4. **Gives breached users a grace period, not an instant lockout.** A flagged
+   user's `pwdLastSet` is set to "now" and the user is added to a second
+   ("rotate") group whose PSO has a maximum password age of `grace_days`. The
+   normal Windows prompt warns the user, and the password expires exactly
+   `grace_days` later. When the user changes it to a clean password, the
+   account is cleared and removed from the rotate group.
+5. **Tells you.** Events go to the Windows Application log, optionally to
+   syslog (CEF or JSON) and to a daily email digest, with immediate email for
+   severe events.
+
+It starts in **report-only** mode: it computes and reports everything and
+changes nothing, the hourly sync included, until you run `adhibp enforce on`
+(or `enforce auto`).
+
+**Where the mode lives.** The audit ledger (`audit.db`) holds the enforcement
+mode, and it is the only authority. `enforcement.mode` in the config is only a
+seed: `apply` writes it into a newly created `audit.db` and never again, and
+`plan` warns when the two disagree. Change the mode with
+`adhibp enforce on|off|auto -m "<reason>"`. The sync follows the ledger: in
+`report-only` (or when it cannot read the audit's snapshot) it runs dry and
+writes no group membership; in `auto` and `enforced` it writes.
+
+Why not expire passwords on a schedule? NIST SP 800-63B says verifiers
+*should not* require periodic changes but *shall* force a change when there is
+evidence of compromise. A password found in a breach list is that evidence.
+
+## Warning: the host is tier 0
+
+The audit service holds *Replicating Directory Changes* and *Replicating
+Directory Changes All* on the domain. That is the same right an attacker uses
+for DCSync, and it can replicate any password hash in the domain. Anyone who
+controls the host, or controls the audit service's gMSA, can do the same.
+
+- Treat the host as a domain controller. Dedicate it to this tool, keep the
+  local Administrators group to the people who must administer it, and apply
+  your tier-0 controls (host firewall, EDR, no browsing, restricted logon).
+- `adhibp init` warns when the host runs other services or has extra local
+  administrators. `adhibp plan` warns about related problems. Neither is a
+  complete check.
+- Tell your SOC before the first run. The audit will raise DCSync alerts, and
+  you should scope detections and EDR exclusions to the audit window
+  (`audit.window`) and the audit gMSA.
+- Restrict who can retrieve each gMSA's password: the host's computer account,
+  and for the audit gMSA the gMSA itself. `apply` sets this.
+
+## Rights and objects `apply` creates
+
+| Identity | Rights |
+|---|---|
+| **Sync gMSA** (default `gmsa-hibp-sync`) | Password retrievable by the host's computer account. Write `member` on the shadow (baseline) groups. Start and query status of the `adhibp-audit` service. Default read access elsewhere. |
+| **Audit gMSA** (default `gmsa-hibp-aud`) | Password retrievable by the host's computer account and by itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the rotate group. Write the `pwdLastSet` property and *Reset Password* on user objects in the audit scope's OUs (inherited ACEs): a flag restarts the password clock by writing `pwdLastSet = 0` then `-1` (a lone `-1` on a password that is not expired is ignored), and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user. The audit never sets a password. A `-1` that fails for any reason other than access denied is retried once. If the `-1` is refused, or fails twice, the password is left expired (must change at next sign-in), the account is still flagged, 1107 `unexpire_failed` is raised at severity 7 (before the group add, so a failed add cannot hide it) and the unexpire brake trips for the rest of the run (see below). |
+| **Services** | `adhibp-sync` and `adhibp-audit`. Both get "Log on as a service" granted locally. `plan` warns if a GPO defines that right, because the GPO overwrites local grants. |
+
+`apply` also creates the baseline and rotate groups and PSOs, the state
+folders and the admin-only registry. It records every object it created or
+adopted by objectGUID, and tags nothing in AD. Accounts protected by
+AdminSDHolder do not carry the inherited `pwdLastSet` right. Privileged
+accounts get no grace period: the audit forces their expiry by writing
+`pwdLastSet = 0` when it can write `pwdLastSet` on the protected account.
+Otherwise it adds the account to the rotate group only, so the password
+expires at `pwdLastSet` + `grace_days`, and alerts at severity 9 (see
+"Other rules"). Granting the audit gMSA *Write pwdLastSet* on the
+AdminSDHolder object makes the expiry immediate; that is an optional,
+deliberate administrator decision, and `apply` does not do it.
+
+gMSA names must be 15 characters or fewer.
+
+## Requirements
+
+- A domain-joined Windows Server 2016 or later host. The code also builds and
+  tests on Linux, but the services, pipe and `apply` need Windows.
+- LDAPS (TCP 636) on the domain controllers with a certificate the host trusts.
+  AD only returns a gMSA password over an encrypted channel.
+- A KDS root key in the domain, at least 10 hours old.
+- A Domain Admin (or equivalent delegated) account to run `apply`.
+- Outbound HTTPS to the HIBP range API for the hash download.
+
+Run [check 1](docs/testing/production-checks.md) (the gMSA self-read) before
+anything else, and the rest of the production checks before you enforce.
+
+## Quick start
+
+All commands run in an elevated prompt on the host. Every command that
+changes state needs `-m "<reason>"`; the reason is recorded in the audit event.
+
+```
+adhibp init -m "initial setup" --domain corp.contoso.com --timezone America/Vancouver ^
+  --host 'PWAUDIT01$' --include-ou "OU=Staff,DC=corp,DC=contoso,DC=com" ^
+  --exclude-ou "OU=Service Accounts,DC=corp,DC=contoso,DC=com"
+adhibp plan -out first.plan
+adhibp apply first.plan -m "initial setup"
+```
+
+1. **`init`** checks prerequisites (domain join, LDAPS, functional level, KDS
+   root key, Entra Connect, other services and local admins on the host), shows
+   the enabled-user count per include OU and the users no rule covers, and
+   writes the config in `report-only` mode. Run it with no arguments in a
+   terminal, or with `--wizard`, for the question-by-question form. Giving the
+   flags is the unattended form. `--no-checks` skips the directory checks.
+2. **`plan`** lists every change: AD objects, ACEs, services, rights and
+   folders. It changes nothing. Read it. Objects that need Domain Admin are
+   marked.
+3. **`apply`** carries out the plan. If the directory, host or config changed
+   since you saved the plan, it refuses (see "Operating notes").
+4. Start the services (`adhibp-sync` runs the hourly and nightly jobs; it starts
+   `adhibp-audit` itself). Watch `adhibp status` and the Application log.
+5. After the report-only period, `adhibp enforce on -m "<reason>"` (or
+   `enforce auto` to switch after `report_only_runs` clean runs). Editing
+   `enforcement.mode` in the config does not change the mode of an installed
+   system.
+
+A sample config produced by `init` is in
+[`docs/adhibp.example.yaml`](docs/adhibp.example.yaml). Group names in the
+config are sAMAccountNames, not DNs. OUs are stored by objectGUID once
+resolved, so renaming or moving one does not break anything.
+
+### Script-based installs
+
+`adhibp apply --emit-ps1 out.ps1` writes the plan as an idempotent PowerShell
+script and changes nothing. If you install that way, you must still run
+`adhibp apply` once before the services start, because the script cannot
+create the admin-only registry or the databases.
+
+### Coming from v1
+
+`adhibp import-v1 --host 'PWAUDIT01$' -m "<reason>" task1.xml task2.xml ...`
+reads v1 scheduled tasks exported with `Export-ScheduledTask`, writes an
+equivalent config that **adopts** the existing groups, PSOs and gMSAs, and lists
+the v1 tasks to disable once v2 runs. It adopts nothing by itself: it prints
+what `apply` will adopt, and `plan` and `apply` do the adopting. Use `--out` to
+write somewhere other than the default config path. `plan` then shows only the
+differences, such as the rotate PSO's maximum age becoming `grace_days`. See
+the cutover steps in [production checks](docs/testing/production-checks.md).
+
+## Commands
+
+Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
+`--config` (default `<root>\adhibp.yaml`) and, on commands that change state,
+`-m <reason>` (required).
+
+| Command | What it does |
+|---|---|
+| `init` | Writes the config and checks prerequisites. Flags: `--domain`, `--timezone`, `--include-ou` and `--exclude-ou` (repeatable), `--host`, `--baseline-group`, `--rotate-group`, `--sync-gmsa`, `--audit-gmsa`, `--grace-days`, `--window`, `--audit-time`, `--smtp`, `--mail-from`, `--mail-to`, `--syslog`, `--preset` (only `nist`), `--server`, `--no-checks`, `--force`, `--wizard`. |
+| `plan [-out file]` | Shows what `apply` would change. `--force-adopt` plans to adopt managed paths whose owner is not SYSTEM or Administrators. `--reset-ledger`: see "Ledger files and `--reset-ledger`" below. It also warns how many passwords would expire at once (see "Mass-expiry warnings" below). |
+| `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` and `--reset-ledger` as for `plan`; a plan made with either must be applied with the same flag. |
+| `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
+| `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since, and whether the password is expired (`pwdLastSet = 0`, must change at next sign-in). |
+| `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. In every mode the audit still releases flagged users who now have a clean password (removes them from the rotate group and closes the flag) on complete runs. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
+| `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception list` and `exception remove <user>` too. Expired exceptions lapse by themselves. |
+| `unflag <user>` | Removes the account from the rotate group and records it in the ledger. If the password is expired (`pwdLastSet = 0`, for example after `unexpire_failed`), it says so: unflag does not undo that, and the user must change the password at next sign-in. |
+| `run sync\|hashes\|audit` | Runs a job now. `hashes update` is the same as `run hashes`. |
+| `secrets set smtp` | Prompts for the SMTP password and sends it over the admin-only pipe to the sync service, which keeps it under DPAPI. |
+| `test email\|syslog` | Sends a sample to each configured output. |
+| `sync reregister-ou <DN>` | Confirms a deleted and recreated include or exclude OU (new objectGUID, same DN) is the intended one. |
+| `doctor gmsa-self ...`, `doctor ldaps ...`, `doctor replication-dc` | Diagnostics. `gmsa-self` is check 1. `replication-dc` prints the DC the audit would replicate from and the LDAP DC, and exits 1 when `dc.replicate` falls back. `status` prints the same line. |
+| `uninstall --plan` | Lists everything `apply` created, newest first. It removes nothing; remove those objects by hand. |
+| `version` | Prints the version. |
+| `service sync\|audit` | The service entry points. `apply` configures the services to run these; you do not run them by hand. |
+
+Notes on specific commands:
+
+- **Ledger files and `--reset-ledger`.** `audit.db`, `state.db`,
+  `relay.cursor` and `smtp.secret` are kept when `admin\apply.db` is lost,
+  distrusted or has no record of them, provided each passes the same direct
+  checks `apply.db` gets: owned by SYSTEM or Administrators (`relay.cursor`
+  and `smtp.secret` may also be owned by the sync gMSA, which writes them),
+  no ACL entries of its own (only what its folder passes down), no writer
+  other than the folder's gMSA, and not a reparse point; database side files
+  (`-wal`, `-shm`, `-journal`) must be owned by SYSTEM or Administrators.
+  `plan` then re-adopts them into `apply.db` and the ledger keeps its flags,
+  exceptions and mode. A file that fails the checks makes `plan` and `apply`
+  refuse, naming each file and what it holds. Fix it by hand (if a `-wal` or
+  `-shm` is the problem, start and then cleanly stop the service that owns the
+  database: a clean close checkpoints the `-wal` into the database and removes
+  both. A crashed service leaves them behind, and the `-wal` may hold
+  committed ledger rows, so never delete a `-wal` by hand) or run `plan
+  --reset-ledger` and `apply --reset-ledger -m "<reason>"`, which move those
+  files aside (renamed `*.preexisting-<time>`, not deleted), create new ones,
+  and emit 1900 with action `reset_ledger`. A plan that moves `audit.db` aside
+  starts with a `!!!` banner: this discards flags, exceptions, offences and
+  the enforcement mode, and the new `audit.db` takes the config's mode.
+- **Mass-expiry warnings.** AD expires a password at once when a policy with
+  a shorter maximum age starts to apply to it. With `baseline.max_age` greater
+  than 0, `plan` counts the in-scope users the shadow rules would add to the
+  baseline group whose `pwdLastSet` is older than that ("N passwords will
+  expire at once when the sync first writes the baseline group"); the sync
+  adds them all in its first run after `enforce auto` or `enforce on`. When
+  the rotate PSO (or the baseline PSO) is new or its maximum age is being
+  lowered, as when an adopted v1 rotate PSO drops to `grace_days`, it counts
+  the group's current members whose password is older than the new maximum
+  age. Users who already must change (`pwdLastSet` 0) and passwords that never
+  expire are not counted. These are warnings only; nothing is capped or
+  refused, and `apply` does not compare them with the plan file.
+
+- `run sync` and `run hashes` go through the sync service over its pipe; the
+  CLI starts the service if it is not running. `run audit` starts the audit
+  service directly, and respects `audit.window`. `run audit --outside-window
+  -m "<reason>"` writes a one-shot override that the audit service honours
+  once and that expires within an hour.
+- `run` and `secrets` need an elevated administrator. The status pipe is open
+  to Administrators plus the optional help-desk group named by `status_group`
+  in the domain config (a sAMAccountName). If the pipe is down, `status` falls
+  back to the last audit snapshot.
+- `status user` from that snapshot shows only **open** flags. An account that
+  was cleared reads "not flagged".
+- `test email` from the CLI works only with `auth: none`. With `plain` or
+  `login` the SMTP password is DPAPI-scoped to the sync service, which the CLI
+  cannot read.
+- The `-m` reason is sent as free text to your SIEM in the 1900 event. Do not
+  put user names in it.
+
+## Configuration
+
+The config lives at `C:\ProgramData\adhibp\adhibp.yaml`. See the
+[sample](docs/adhibp.example.yaml) for every key `init` writes. The ones you
+are likely to change:
+
+| Key | Meaning |
+|---|---|
+| `domains[].shadow[].include` / `exclude` | OUs (by DN) whose enabled users are kept in the baseline group, minus the excluded OUs. |
+| `domains[].shadow[].max_removed_per_run` | Sync safety limit (default 50, or 5% of the group if larger). |
+| `domains[].audit.scope` | Groups (sAMAccountNames) whose transitive members are audited. |
+| `domains[].audit.grace_days` | Days a flagged user has to change the password. |
+| `domains[].audit.window` | Required. When replication is allowed, `HH:MM-HH:MM` in `schedule.timezone`. |
+| `domains[].audit.replication_concurrency` | How many accounts the audit replicates at once, each on its own DRSR connection (default 4, 1 to 16). |
+| `domains[].dc.prefer` / `fallbacks` | The DC for every LDAP read and write (default the PDC emulator), then the fallbacks in order. |
+| `domains[].dc.replicate` | The DC the audit replicates hashes from: `nearest` (default; a writable DC in this host's AD site, found by the DC locator; never an RODC), `pdc`, or a DC host name. Falls back to `dc.prefer` (logged) when it cannot be used. LDAP never uses it. |
+| `domains[].enforcement.mode` | Seed for a new `audit.db` only: `report-only`, `auto` (switches to enforced after `report_only_runs` clean runs) or `enforced`. After `apply`, use `adhibp enforce`. |
+| `domains[].enforcement.backlog` | First enforced run: `all`, or `waves` with `per_day`. One-shot: see "Backlog" below. |
+| `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
+| `domains[].status_group` | Optional help-desk group allowed to read the status pipe. |
+| `schedule` | `timezone` (required, IANA), `sync` (`hourly`), `hashes` and `audit` (required, inside `audit.window`) times. |
+| `hashes` | `mode: full`, `max_age` (required, greater than 0; `init` and `import-v1` write `7d`), `concurrency` (default 32). A config without `hashes.max_age` fails validation. |
+| `outputs` | `eventlog`, `syslog` targets (format `cef` or `json`), `email`, `jsonl.dir`, `account_names`. |
+
+`outputs.account_names` accepts only `plain` in this version. The event layer
+can hash or drop names, but the config does not select those modes yet.
+
+### Choosing a policy
+
+`init --preset nist` (the only preset) sets a baseline PSO that follows NIST SP
+800-63B: 15 or more characters, no composition rules, no expiry, 24 passwords
+of history, lockout after 10 attempts. The rotate PSO copies every baseline
+setting except the maximum age, which becomes `grace_days`.
+
+## Grace period, Windows prompt and Entra
+
+**Set the Windows policy "Interactive logon: Prompt user to change password
+before expiration" to at least `grace_days`** (default 14) on the workstations
+your users sign in to. Windows' own default is 5 days, so with a 14-day grace
+period a user would only get a prompt for the last 5. The grace period is the
+Windows expiry mechanism; this policy decides how early the user sees it.
+
+**Entra ID hybrid caveat.** If you use Entra Connect, on-premises password
+expiry may not reach cloud sign-in. A user who mostly uses cloud applications
+may never see the Windows prompt, and cloud sign-in may not enforce the
+on-premises expiry. `init` warns when it finds an Entra Connect account. Decide
+how breached users will be told and made to change their password in the cloud
+(for example with a Conditional Access or Identity Protection policy) before
+you rely on the grace period for them.
+
+Other rules worth knowing:
+
+- Privileged accounts (`adminCount=1` or a member of Domain, Enterprise or
+  Schema Admins, Administrators, or the Account, Server or Backup Operators
+  groups; the groups are found by well-known SID, domain SID + 512, 519, 518
+  and S-1-5-32-544, 548, 549, 551, so a moved or renamed group is still found,
+  and a group that does not exist raises 1303 and makes the run partial) are flagged with **no grace**: the audit writes `pwdLastSet = 0`, so
+  the password has expired and must be changed at the next logon, then adds
+  the account to the rotate group. Event 1102 at severity 9, with `expires_at`
+  = the run time. If that write is **denied** (AdminSDHolder, see above), the
+  expiry is not forced: the account is still added to the rotate group, its
+  flag expires at `pwdLastSet` + `grace_days` (or now, if that has passed),
+  and event 1102 at severity 9 carries `outcome=group_only` and
+  `detail=expire_denied` with that true `expires_at`. Each enforced nightly
+  tries the write again while the password is unchanged, so granting the right
+  later takes effect without other action. A denied retry sends 1102 at
+  severity 9 again (`outcome=group_only`; outside `enforced` as a dry run with
+  the same fields), but keeps the first denial's `expires_at` and does not
+  count as a new flag. Any other write error, or a failed
+  group add, is recorded as an enforcement failure (event 1107 at severity 9,
+  reason `expire_failed` or `group_add_failed`) and retried the next run. A
+  later password change clears the flag as for any account.
+- An account whose password **has already expired** (from
+  `msDS-UserPasswordExpiryTimeComputed`, or when that value cannot be read) is
+  only added to the rotate group: the `-1` write would make the expired,
+  breached password valid again. Its flag expires at the flag time and event
+  1100 has reason `already_expired`. The same goes for `pwdLastSet = 0`
+  (reason `no_reset`).
+- Accounts whose password never expires, accounts with an SPN, and accounts
+  with a valid exception are reported (events 1103 to 1105) but not enforced.
+- If the `pwdLastSet = 0` write fails (denied, AdminSDHolder, blocked
+  inheritance), nothing changed and the account is **not** added to the
+  rotate group, so an old password never expires without warning. It is
+  recorded as an enforcement failure (event 1107 `reset_denied` or
+  `reset_failed`) and retried the next run.
+- If the `0` succeeds but the `-1` is refused, or fails twice, the
+  password is left expired: the account is flagged with an immediate expiry
+  and 1107 `unexpire_failed` is raised at severity 7. **The unexpire brake**
+  then trips: for the rest of that run no further `0`-then-`-1` write is
+  made, since each could expire another user's password with no warning.
+  The remaining would-be flags write nothing: they are recorded as
+  enforcement failures and retried the next run, and their decision event
+  (1100, or 1107 for a retry) is sent as not applied (`mode=report-only`)
+  with `outcome=deferred` and `detail=unexpire_brake`, as for flags the
+  circuit breaker holds; accounts already at `pwdLastSet = 0` or already expired are still
+  added to the rotate group. One 1200 `detail=unexpire_failed` (severity 8)
+  gives the number held (`held`), and the run is not clean.
+- A user who changes the password to another breached one stays in the rotate
+  group and the offence count goes up (event 1106). A privileged account gets
+  no grace this time either: its password is expired again at once as above
+  (event 1102 at severity 9 with the offence count), and the original
+  `pwdLastSet` is kept.
+- A flagged account that leaves scope stays flagged until a clean hash clears
+  it. Disabled or deleted accounts are closed.
+- A **partial** run (any account failed to replicate, or the window ran out)
+  can add flags but never clears them. Outside `enforced` it closes nothing
+  either: disabled and deleted accounts keep their flags until a complete run.
+- **Removals run in every mode.** In `report-only` and `auto`, a complete run
+  still releases flagged users: an open flag whose user now has a clean
+  password (or is disabled, deleted or excepted) is closed and the user is
+  removed from the rotate group; event 1101 has `outcome=applied`. Nothing
+  else is written outside `enforced`: new flags, resets and group adds stay
+  dry runs, and rotate-group members with no ledger row (for example v1's,
+  side by side) are left alone. So `enforce off` releases users as they change
+  their passwords instead of keeping them in the rotate group.
+- **Fresh connection for writes.** The audit opens a new LDAP connection to
+  the same DC after the scan and before its first write, because a long scan
+  can outlast the DC's idle timeout (15 minutes by default). Accounts found
+  outside the scope (flagged accounts that left it, rotate-group members) are
+  read before the scan starts, for the same reason.
+- **No password, no clear.** An account whose replication returns no
+  password hash is never cleared or closed as clean: a flagged or adopted
+  account stays as it is and is reported. If more than 1% of the replicated
+  accounts, or more than 10 (whichever is smaller), come back with no
+  password, the run is partial and not clean and event 1300
+  `detail=secrets_missing` fires at severity 7. That almost always means the
+  audit gMSA lost *Replicating Directory Changes All*.
+- **Replication failures are an alert.** A DC can refuse replication outright
+  (for example `ERROR_DS_DRA_ACCESS_DENIED` when *Replicating Directory
+  Changes All* is missing) rather than return objects with no password. With
+  the same threshold as `secrets_missing`, event 1300
+  `detail=replication_failed` fires at severity 7 with `counts=failed=N
+  attempted=M`; the run is partial and not clean. The first few distinct DRSR
+  errors are written to `logs\audit\service.log` with the account's
+  objectGUID. In the counts, `scanned` is every account the scan reached,
+  including those whose replication failed (also counted in `errors`) but
+  not those cut off by a stop.
+- **Replication lag never decides an account.** The audit replicates from
+  `dc.replicate` (the nearest DC by default) but reads and writes LDAP on
+  `dc.prefer`. If the replicated `pwdLastSet` differs from the one LDAP read
+  (or is missing while the two DCs differ), the hash may be stale: the account
+  is left as it is this run (report `outcome=deferred`,
+  `detail=replication_lag`) and checked again next run. A password changed
+  moments before the run is caught the next night. A deferred account is not
+  counted or reported as breached, keeps its place in the backlog queue, and
+  does not lower the stored breached count the circuit breaker compares
+  with. A few deferred accounts (a password changed at another site within
+  the replication interval) leave the run clean; if more than 1% of the
+  replicated accounts, or more than 10, were deferred, the run is not clean
+  (no `auto` credit) and 1300 `detail=replication_lag` fires at severity 7.
+- **A stop is not a replication failure.** Replications cut off by a service
+  stop are counted as not reached (the run is partial), not as failures, and
+  never raise `replication_failed`.
+- **Rotate-group members outside the scope** are audited too, so an adopted
+  member is adopted or cleared. A nested group or computer in the rotate group
+  is left alone.
+- **Report-only covers the would-be scope.** The sync is dry in report-only,
+  so on a fresh install the scope groups are empty; the audit then also checks
+  the users the shadow rules would put there, with its own LDAP reads.
+
+**Backlog.** The backlog is one-shot: the first enforced nightly that selects
+flags uses it up. After `enforce off` and then `on` again, or after a thin
+backlog run, every flag that accumulated meanwhile counts as new, and the
+circuit breaker (`max_new_per_run`) holds them all (event 1200) until you
+raise `max_new_per_run` for a run.
+
+## Events
+
+Events go to the Windows Application log, source `adhibp`. The same records
+go to syslog (RFC 5424 over UDP, TCP or TLS) as CEF or JSON, and to a JSON
+lines file if `outputs.jsonl.dir` is set.
+
+**CLI events reach the SIEM too.** Admin actions (1900, 1910, 1101 from
+`unflag` ...) go to the Event Log, the configured syslog targets and the CLI's
+own `events\cli` folder as JSON lines. Delivery is best effort and bounded (a
+few seconds): it never blocks the action, and syslog frames not yet sent wait
+in `spool\cli` for the next command. The CLI never writes into
+`outputs.jsonl.dir` or a service's events folder; before each write it checks
+that `events\cli` has a trusted owner, no other writers and no reparse point,
+and skips JSON lines (with a note on stderr) if not.
+
+**Failures are loud.** Every audit setup failure (ledger, DC, LDAP, groups,
+replication) raises 1300 at severity 7, which the sync relays by email (the relay keeps the severity the audit
+recorded when it is higher than the table's, so the 1102-1105 and 1107
+raises at 9 and the 1300 raises at 7 are emailed too; a run that replicated
+blind raises 1300 `secrets_missing` or `replication_failed`, and a run that
+could not read a scope group or the rotate group raises 1300
+`scope_unreadable` or `rotate_group_unreadable`, clears nothing and is not
+recorded as a completed nightly): the
+`detail` is `setup_<stage>`, or `group_not_found` when a scope or rotate group
+was renamed (the audit stops until the config names it again), or
+`traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
+raises 1302 at severity 7 (`nightly_stale`, or `nightly_unknown` when none is
+recorded) when the last nightly audit is older than 24 hours plus the window
+length, at most once a day per condition.
+
+| ID | Event | Severity |
+|---|---|---|
+| 1000 / 1001 | Job start / end (job, run id, counts, duration, partial) | 1 |
+| 1100 | Account flagged | 5 |
+| 1101 | Cleared or unflagged | 1 |
+| 1102 | Privileged account flagged | 9 |
+| 1103 / 1104 / 1105 | Breached but report-only: password never expires / has an SPN / exception | 5 |
+| 1106 | Repeat offence | 6 |
+| 1107 | Enforcement write failed (retried next run) | 7 |
+| 1200 | Circuit breaker tripped | 8 |
+| 1300 / 1301 / 1302 | Store invalid or stale / download failed / run missed its window | 6 (7 for the alerts above) |
+| 1303 | Privileged lookup failed, enforcement suppressed | 7 |
+| 1304 | Status pipe unavailable | 6 |
+| 1305 | Audit alert relay behind | 7 |
+| 1310 | Service stop timed out (`job` = the service, `dump` = the stack dump file name) | 8 |
+| 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 |
+| 1700 | Heartbeat (hourly) | 0 |
+| 1900 | Admin action from the CLI or pipe | 3 |
+| 1910 | Enforcement mode changed (from, to, caller) | 5 |
+
+**1900 fields.** `caller` (the identity that ran the command), `action` (a
+fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`), `reason` (your `-m`
+text), and where relevant `user` (the target account), `outcome` (`partial` or
+`failed`) and `detail` (a short code, such as `outside_window`). The `user`
+field follows `outputs.account_names`, so it is hashed or dropped when those
+modes become selectable.
+
+The email digest (counts, report-only lists, coverage gaps, store age, age of
+the last nightly audit) goes out
+daily, and alerts go out immediately at the configured severity or above.
+
+## State on the host
+
+Under `C:\ProgramData\adhibp\`:
+
+| Path | Contents |
+|---|---|
+| `adhibp.yaml` | The config. Administrators write; both gMSAs read. |
+| `state\sync\state.db` | Sync runs, coverage, the OUs the sync follows (sync only). |
+| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode, the last accepted store (audit gMSA and Administrators; the sync gMSA has no access). |
+| `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
+| `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
+| `state\names.key` | Reserved for hashed account names (not selectable yet). |
+| `admin\apply.db` | What `apply` created or adopted, for `plan` and `uninstall --plan`. Administrators and SYSTEM only. If it is lost, `plan` re-adopts the ledger files that pass the trust checks (see `--reset-ledger`). |
+| `hashes\<version>\` | `ntlm.bin`, `index.bin`, `manifest.json`; `hashes\current` points at the live one and the previous version is kept. |
+| `reports\` | One JSON lines file per audit run. Account names only. |
+| `events\audit\` | The audit's events as JSON lines; the sync relays alerts from it by email. |
+| `events\cli\` | CLI admin events as JSON lines. SYSTEM and Administrators only. |
+| `spool\sync\`, `spool\audit\`, `spool\cli\` | Outbound syslog buffer, one per process; `spool\cli` is SYSTEM and Administrators only. |
+| `logs\sync\`, `logs\audit\` | Each service's diagnostic log, `service.log` (UTC timestamps, rotated at 10 MB, 3 files in all: `service.log`, `.1`, `.2`), and any `stop-hang-<UTC>.txt` stack dump. The owning service writes; Administrators read; the other service has no access. Never holds secrets, hashes or passwords. |
+
+Nothing the sync identity can write is trusted by the audit service. Before it
+acts, the audit validates the config and the store (sorted entries, a count at
+least 90% of the previous store, a consistent manifest). The audit also keeps
+its own record of the last store it accepted in `audit.db` and checks each
+store against that too (at least 90% of its count, not an older version), so
+rewriting `hashes\previous` cannot lower the baseline. A store whose version
+name lies in the future (more than 5 minutes ahead of the clock) is refused
+(1300 `future`) before it can become that record. If the store fails,
+it aborts with event 1300 and enforces nothing new; existing flags stay.
+
+The full SHA-256 of the store files (about 3 minutes for the 32 GB
+`ntlm.bin`) runs once per store version. The audit records the verified
+version, its sums and the files' identities (size, last write time, volume
+serial and file index) in `audit.db`; later runs of the same version with
+unchanged files skip the full hash, and any change verifies in full again.
+The other checks run every time, and each lookup checks that the bucket it
+searches is within the file and sorted around the probe (a corrupt bucket is
+an error for that account, never "not breached").
+
+## Security notes and limits
+
+- **NT hashes exist only in process memory.** They are held in one reused
+  16-byte buffer per replication worker, which is zeroed after each lookup. They are never written to
+  disk, logs, events, reports or email, and the event and report code drops
+  anything that looks like a hash (32 or more hex characters), except in the
+  objectGUID and the account name, which come from the directory.
+- **Go does not guarantee that.** The Go runtime can copy values (stack
+  growth, garbage collection) and the operating system can page memory to disk,
+  so a copy may exist for a while after the buffer is zeroed. `adhibp` does not
+  lock memory. Treat the memory of the audit service as sensitive for as long
+  as it runs.
+- **Crash dumps and hibernation.** The Go runtime hands a crash to Windows
+  Error Reporting only when `GOTRACEBACK` is `crash` or `wer`; otherwise it
+  prints a traceback and exits. The audit service refuses to run under those
+  settings (1300 `traceback_unsafe`) and turns off the fault dialogs with
+  `SetErrorMode` at start. That is the whole guarantee. Anyone who can take a
+  memory dump of the running audit process (an administrator, ProcDump, an
+  EDR), or read the pagefile or a hibernation file, may still recover hashes or
+  key material. Restrict crash dumps and WER local dumps on the host, keep the
+  pagefile on an encrypted volume, and do not hibernate.
+- **Key material.** The audit gMSA's key is derived in memory from its own
+  managed password, and the key slice is cleared once the replication session
+  has opened. A new session is opened for each run.
+- **The sync identity is less trusted than the audit identity.** It cannot
+  flag, unflag, exempt or change the enforcement mode. It can, however, hold
+  the audit's output files (reports, events, snapshot) open and so block those
+  outputs. It cannot affect the audit ledger.
+- **Reports and email carry account names only,** never hashes. Reports are
+  restricted by ACL.
+- **The HIBP list is public data.** The store is not secret, but a modified
+  store could make the audit flag wrongly or miss accounts, which is why the
+  audit validates it.
+- **Releases are not signed yet,** and this phase has no release automation.
+  Build from source and keep your own binaries under tier-0 controls.
+
+## Operating notes
+
+- `apply` can refuse with a stale-plan error if anything changed between
+  `plan` and `apply`. If the services are already running, the sync service can
+  change a group between the two. Re-run `plan`, then `apply`.
+- Schedules are in one IANA time zone. A time skipped by a DST change runs at
+  the next valid minute (this includes the start of `audit.window`: when it falls
+  in the skipped hour, that night's audit still runs once the clock is past the
+  gap); a repeated time runs once. A missed nightly run
+  catches up only if the service starts inside `audit.window`; otherwise it
+  waits for the next night and emits 1302. A service start outside the window
+  with no nightly ever recorded emits nothing (nothing was missed); the
+  hourly nightly watch raises 1302 `nightly_unknown` if none follows.
+- LDAP reads and writes (sync and audit) use the same DC within a run: the
+  PDC emulator by default, with ordered fallbacks from `dc.fallbacks`. The
+  audit's replication alone uses `dc.replicate` (default `nearest`), because
+  one DRSR call per account to a distant PDC is slow (about 300 ms per call
+  instead of 2 ms on a site-local DC). It replicates up to
+  `audit.replication_concurrency` accounts at once. A replication connection
+  that breaks mid-run is replaced (at most twice per connection) rather than
+  failing every account it would have served.
+- **Diagnostic logs.** Under the service manager stderr is discarded, so each
+  service also writes its log lines to `logs\<service>\service.log` (for
+  example why a sync aborted with `ldap_error`, with the rule index and the
+  LDAP error). Look there first when a job fails.
+- **Bounded stop.** A service asked to stop (or shut down) has 60 seconds to
+  finish. If it has not, it writes every goroutine's stack to
+  `logs\<service>\stop-hang-<UTC>.txt` (nowhere else: if that folder is
+  missing, 1310 says `outcome=dump_failed`), writes 1310 at severity 8 with
+  that file name straight to the Event Log and to `service.log` (not through
+  the output queue, which may be what hangs), offers it to syslog and email
+  for at most 5 seconds, reports Stopped and exits with a non-zero code, so a stuck stop
+  never leaves the service in StopPending. Send the dump with a bug report.
+  The audit service's dump lists functions and lines only (no argument
+  values, which could hold key material).
+- Early re-checks: when the sync service sees that a flagged user's password
+  changed, it starts the audit to re-check just those accounts, inside the
+  window.
+
+## Cross-checking with DSInternals (optional)
+
+The v1 scripts used the [DSInternals](https://github.com/MichaelGrafnetter/DSInternals)
+PowerShell module and the HIBP downloader. `adhibp` does not need either.
+You can still use DSInternals as an independent check: run its HIBP comparison
+on the same data on the same night and compare the flagged accounts with the
+`adhibp` report. That is check 6 in the
+[production checks](docs/testing/production-checks.md), and it is a good way to
+build trust before you enforce.
+
+## Building
+
+```
+go test ./... -count=1
+go vet ./...
+GOOS=windows go build -o adhibp.exe ./cmd/adhibp
+```
+
+The module is `github.com/litobro/ad-hibp-audit`. The binary is `adhibp`.
+
+## Tests and production checks
+
+Unit tests run anywhere. The checks in
+[`docs/testing/production-checks.md`](docs/testing/production-checks.md) need a
+real domain and are run by hand before you rely on a build.
+
+## v1
+
+The original PowerShell scripts are in [`powershell/`](powershell/README.md).
+They are superseded by this tool. See the `v1` tag.

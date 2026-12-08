@@ -1,0 +1,408 @@
+package plan
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+)
+
+const ps1Header = `# adhibp install script, generated from a plan.
+# It makes the same changes as "adhibp apply". Every step checks the current
+# state before it changes anything, so it is safe to run again.
+# It cannot write the adhibp registry in state.db: run "adhibp plan" and
+# "adhibp apply" afterwards so the objects are recorded (adopted) by objectGUID.
+#Requires -RunAsAdministrator
+#Requires -Modules ActiveDirectory
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+`
+
+const ps1Helpers = `
+# Every value taken from the config or the directory is passed base64
+# encoded, so no quote, newline or $() in a name can change the script.
+function D([string]$B64) { [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($B64)) }
+
+function Get-AdhibpSid([string]$Sam) {
+    $o = Get-ADObject -Filter 'sAMAccountName -eq $Sam' -Properties objectSid
+    if (-not $o) { throw "no directory object named $Sam" }
+    $o.objectSid.Value
+}
+
+function Resolve-AdhibpSddl([string]$Template) {
+    $s = $Template
+    if ($s.Contains('{sync}')) { $s = $s.Replace('{sync}', (Get-AdhibpSid $SyncGmsa)) }
+    if ($s.Contains('{audit}')) { $s = $s.Replace('{audit}', (Get-AdhibpSid $AuditGmsa)) }
+    $s
+}
+
+function Add-AdhibpAce([string]$Path, [string]$Sam, [string]$Rights, [guid]$ObjectType, [bool]$InheritUsers) {
+    $sid = New-Object System.Security.Principal.SecurityIdentifier (Get-AdhibpSid $Sam)
+    $r = [System.DirectoryServices.ActiveDirectoryRights]$Rights
+    if ($InheritUsers) {
+        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'Descendents', [guid]'bf967aba-0de6-11d0-a285-00aa003049e2')
+    } else {
+        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'None')
+    }
+    $acl = Get-Acl -Path "AD:\$Path"
+    # A NULL DACL grants everyone everything; adding one entry would change
+    # its meaning entirely. Refuse, as apply does.
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
+    foreach ($e in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($e.IdentityReference -eq $sid -and $e.AccessControlType -eq 'Allow' -and $e.ObjectType -eq $rule.ObjectType -and
+            $e.InheritedObjectType -eq $rule.InheritedObjectType -and $e.InheritanceType -eq $rule.InheritanceType -and
+            ($e.ActiveDirectoryRights -band $r) -eq $r) { return }
+    }
+    $acl.AddAccessRule($rule)
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
+function Set-AdhibpPso([string]$DN, [string]$Name, [string]$Container, [hashtable]$Attrs, [string]$GroupDN) {
+    $dn = $DN
+    if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {
+        New-ADObject -Name $Name -Type 'msDS-PasswordSettings' -Path $Container -OtherAttributes $Attrs
+    } else {
+        Set-ADObject -Identity $dn -Replace $Attrs
+    }
+    if ($GroupDN) {
+        $applies = (Get-ADObject -Identity $dn -Properties 'msDS-PSOAppliesTo').'msDS-PSOAppliesTo'
+        if (-not ($applies -contains $GroupDN)) { Set-ADObject -Identity $dn -Add @{ 'msDS-PSOAppliesTo' = $GroupDN } }
+    }
+}
+
+$TrustedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$Aside = '.preexisting-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+
+function New-AdhibpSecurity([bool]$Directory, [string]$Sddl) {
+    if ($Directory) { $acl = New-Object System.Security.AccessControl.DirectorySecurity }
+    else { $acl = New-Object System.Security.AccessControl.FileSecurity }
+    $acl.SetSecurityDescriptorSddlForm((Resolve-AdhibpSddl $Sddl))
+    $acl
+}
+
+# Creates a new file holding 32 random bytes, with its ACL set at creation.
+function Write-AdhibpRandomFile([string]$Path, [string]$Sddl) {
+    $b = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::CreateNew, [System.Security.AccessControl.FileSystemRights]::Write,
+        [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, (New-AdhibpSecurity $false $Sddl))
+    try { $fs.Write($b, 0, 32) } finally { $fs.Dispose(); [Array]::Clear($b, 0, 32) }
+}
+
+# A missing path is created with its ACL in one step. An existing one must
+# not be a reparse point and must be owned by SYSTEM, Administrators or
+# TrustedInstaller unless the plan was made with force-adopt.
+function Set-AdhibpPath([string]$Path, [string]$Init, [string]$Sddl, [bool]$Regenerate, [bool]$ForceAdopt) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        switch ($Init) {
+            'dir'      { [void][System.IO.Directory]::CreateDirectory($Path, (New-AdhibpSecurity $true $Sddl)) }
+            'random32' { Write-AdhibpRandomFile $Path $Sddl }
+        }
+        return
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "$Path is a reparse point (symlink or junction); remove it" }
+    $owner = $item.GetAccessControl('Owner').GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if (($TrustedOwners -notcontains $owner) -and -not $ForceAdopt) { throw "$Path is owned by $owner; check it, then plan with force-adopt" }
+    if ($Regenerate) {
+        $tmp = $Path + '.new-' + [guid]::NewGuid().ToString('N')
+        Write-AdhibpRandomFile $tmp $Sddl
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        $item = Get-Item -LiteralPath $Path -Force
+    }
+    $item.SetAccessControl((New-AdhibpSecurity $item.PSIsContainer $Sddl))
+}
+
+function Move-AdhibpAside([string]$Path) {
+    foreach ($p in @($Path, "$Path-journal", "$Path-wal", "$Path-shm")) {
+        if (Test-Path -LiteralPath $p) { Move-Item -LiteralPath $p -Destination ($p + $Aside) }
+    }
+}
+
+if (-not ('AdhibpLsa' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class AdhibpLsa {
+    [StructLayout(LayoutKind.Sequential)] struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; [MarshalAs(UnmanagedType.LPWStr)] public string Buffer; }
+    [StructLayout(LayoutKind.Sequential)] struct LSA_OBJECT_ATTRIBUTES { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public int Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr systemName, ref LSA_OBJECT_ATTRIBUTES attrs, int access, out IntPtr handle);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr handle, byte[] sid, LSA_UNICODE_STRING[] rights, int count);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr handle);
+    [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+    public static void Grant(string sid, string right) {
+        var attrs = new LSA_OBJECT_ATTRIBUTES(); attrs.Length = Marshal.SizeOf(attrs);
+        IntPtr h; uint st = LsaOpenPolicy(IntPtr.Zero, ref attrs, 0x810, out h);
+        if (st != 0) throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(st));
+        try {
+            var s = new System.Security.Principal.SecurityIdentifier(sid);
+            var b = new byte[s.BinaryLength]; s.GetBinaryForm(b, 0);
+            var r = new LSA_UNICODE_STRING[1];
+            r[0].Buffer = right; r[0].Length = (ushort)(right.Length * 2); r[0].MaximumLength = (ushort)(right.Length * 2 + 2);
+            st = LsaAddAccountRights(h, b, r, 1);
+            if (st != 0) throw new System.ComponentModel.Win32Exception(LsaNtStatusToWinError(st));
+        } finally { LsaClose(h); }
+    }
+}
+'@
+}
+
+function Set-AdhibpService([string]$Name, [string]$DisplayName, [string]$Description, [string]$Command, [string]$Account,
+                           [string]$Start, [string]$Sddl, [int[]]$RestartMs, [int]$ResetSec) {
+    $mode = if ($Start -eq 'demand') { 'Manual' } else { 'Automatic' }
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'"
+    if (-not $svc) {
+        $r = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{ Name = $Name; DisplayName = $DisplayName;
+            PathName = $Command; ServiceType = [byte]16; ErrorControl = [byte]1; StartMode = $mode; DesktopInteract = $false; StartName = $Account }
+    } else {
+        $r = Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments @{ DisplayName = $DisplayName; PathName = $Command;
+            StartMode = $mode; StartName = $Account }
+    }
+    if ($r.ReturnValue -ne 0) { throw "service ${Name}: Win32_Service returned $($r.ReturnValue)" }
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    Set-ItemProperty -Path $key -Name Description -Value $Description
+    Set-ItemProperty -Path $key -Name DelayedAutostart -Value ([int]($Start -eq 'auto-delayed')) -Type DWord
+    $actions = ($RestartMs | ForEach-Object { "restart/$_" }) -join '/'
+    & sc.exe failure $Name reset= $ResetSec actions= $actions | Out-Null
+    if ($LASTEXITCODE) { throw "sc.exe failure $Name exited $LASTEXITCODE" }
+    if ($Sddl) {
+        & sc.exe sdset $Name (Resolve-AdhibpSddl $Sddl) | Out-Null
+        if ($LASTEXITCODE) { throw "sc.exe sdset $Name exited $LASTEXITCODE" }
+    }
+}
+`
+
+// EmitPS1 writes a PowerShell script that makes the plan's changes. Each
+// step checks for the object or setting first, so the script is
+// idempotent. Values from the config or the directory are embedded as
+// base64 and decoded at run time; a value with a control character (CR,
+// LF, NUL, ...) is refused outright.
+func EmitPS1(p *Plan, w io.Writer) error {
+	if p == nil {
+		return errors.New("plan: nil plan")
+	}
+	e := &emitter{}
+	if !isHex(p.CfgHash) {
+		return errors.New("plan: config hash is not hex")
+	}
+	e.WriteString(ps1Header)
+	fmt.Fprintf(e, "# Config sha256 %s\n", p.CfgHash)
+	// The helpers define D, so every (D '...') value comes after them.
+	e.WriteString(ps1Helpers)
+	fmt.Fprintf(e, "\n$SyncGmsa = %s\n$AuditGmsa = %s\n", e.v(p.SyncGMSA), e.v(p.AuditGMSA))
+	for i, c := range p.Changes {
+		da := ""
+		if c.NeedsDA {
+			da = " [DA]"
+		}
+		fmt.Fprintf(e, "\n# --- %d. %s %s %s%s\n", i+1, e.comment(c.Action), e.comment(c.Kind), e.comment(c.Target), da)
+		if c.Op == nil {
+			return fmt.Errorf("plan: change %d has no operation", i+1)
+		}
+		if err := e.op(c.Op); err != nil {
+			return fmt.Errorf("plan: change %d: %w", i+1, err)
+		}
+		if e.err != nil {
+			return fmt.Errorf("plan: change %d: %w", i+1, e.err)
+		}
+	}
+	if e.err != nil {
+		return e.err
+	}
+	e.WriteString("\nWrite-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'\n")
+	_, err := io.WriteString(w, e.String())
+	return err
+}
+
+func isHex(s string) bool {
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// psq quotes a constant as a PowerShell single-quoted string. PowerShell
+// also treats U+2018..U+201B as single quotes, so they are doubled too.
+func psq(s string) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch r {
+		case '\'', '\u2018', '\u2019', '\u201A', '\u201B':
+			b.WriteRune(r)
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+func psBool(b bool) string {
+	if b {
+		return "$true"
+	}
+	return "$false"
+}
+
+// checkText refuses control characters and line separators.
+func checkText(s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("value %q is not valid UTF-8", s)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return fmt.Errorf("value %q contains control character %U", s, r)
+		}
+	}
+	return nil
+}
+
+type emitter struct {
+	strings.Builder
+	err error
+}
+
+func (e *emitter) fail(err error) {
+	if e.err == nil {
+		e.err = err
+	}
+}
+
+// v renders a config- or directory-derived value as (D 'base64').
+func (e *emitter) v(s string) string {
+	if err := checkText(s); err != nil {
+		e.fail(err)
+		return "''"
+	}
+	return "(D '" + base64.StdEncoding.EncodeToString([]byte(s)) + "')"
+}
+
+// comment returns s for a comment line, refusing anything that could end it.
+func (e *emitter) comment(s string) string {
+	if err := checkText(s); err != nil {
+		e.fail(err)
+		return ""
+	}
+	return s
+}
+
+func (e *emitter) list(s []string) string {
+	q := make([]string, len(s))
+	for i, x := range s {
+		q[i] = e.v(x)
+	}
+	return "@(" + strings.Join(q, ", ") + ")"
+}
+
+func psPSOAttrs(s ad.PSOSettings) string {
+	attrs := ad.PSOAttributes(s)
+	names := make([]string, 0, len(attrs))
+	for n := range attrs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	b.WriteString("@{\n")
+	for _, n := range names {
+		v := attrs[n]
+		switch v {
+		case "TRUE":
+			v = "$true"
+		case "FALSE":
+			v = "$false"
+		default:
+			if strings.HasSuffix(n, "Age") || strings.HasSuffix(n, "Window") || strings.HasSuffix(n, "Duration") {
+				v = "[long]" + v // Large Integer (interval) syntax
+			} else {
+				v = "[int]" + v
+			}
+		}
+		fmt.Fprintf(&b, "    %s = %s\n", psq(n), v)
+	}
+	b.WriteString("}")
+	return b.String()
+}
+
+func ms(d time.Duration) string { return strconv.FormatInt(d.Milliseconds(), 10) }
+
+func (e *emitter) op(op *Op) error {
+	switch op.Type {
+	case opKDS:
+		e.WriteString("if (-not (Get-KdsRootKey)) {\n    Add-KdsRootKey -EffectiveImmediately | Out-Null\n" +
+			"    throw 'Created a KDS root key. Wait 10 hours for it to replicate and become usable, then run this script again.'\n}\n")
+	case opGMSACreate:
+		var first []string
+		for _, r := range op.Retrievers {
+			if !strings.EqualFold(r, op.Name+"$") {
+				first = append(first, r)
+			}
+		}
+		fmt.Fprintf(e, "$n = %s\n$sam = %s\n", e.v(op.Name), e.v(op.Name+"$"))
+		fmt.Fprintf(e, "if (-not (Get-ADServiceAccount -Filter 'sAMAccountName -eq $sam')) {\n"+
+			"    New-ADServiceAccount -Name $n -Path %s -DNSHostName %s -KerberosEncryptionType AES128,AES256 -ManagedPasswordIntervalInDays 30 -PrincipalsAllowedToRetrieveManagedPassword %s\n}\n",
+			e.v(op.ParentDN), e.v(op.DNSHostName), e.list(first))
+		fmt.Fprintf(e, "Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword %s\n", e.list(op.Retrievers))
+	case opGMSARetrievers:
+		fmt.Fprintf(e, "Set-ADServiceAccount -Identity %s -PrincipalsAllowedToRetrieveManagedPassword %s\n", e.v(op.Name), e.list(op.Retrievers))
+	case opAdopt, opRegister:
+		fmt.Fprintf(e, "# Registry only (no change here): adhibp apply records %s %s, objectGUID %s.\n", e.comment(op.Kind), e.comment(op.Name), e.comment(op.GUID))
+	case opGroupCreate:
+		fmt.Fprintf(e, "$n = %s\nif (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {\n"+
+			"    New-ADGroup -Name $n -SamAccountName $n -GroupScope Global -GroupCategory Security -Path %s\n}\n", e.v(op.Name), e.v(op.ParentDN))
+	case opPSOCreate:
+		fmt.Fprintf(e, "Set-AdhibpPso -DN %s -Name %s -Container %s -GroupDN %s -Attrs %s\n",
+			e.v("CN="+escapeRDN(op.Name)+","+op.ParentDN), e.v(op.Name), e.v(op.ParentDN), e.v(op.GroupDN), psPSOAttrs(*op.PSO))
+	case opPSOUpdate:
+		fmt.Fprintf(e, "Set-AdhibpPso -DN %s -Name %s -Container %s -GroupDN '' -Attrs %s\n",
+			e.v(op.DN), e.v(cnOf(op.DN)), e.v(parentDN(op.DN)), psPSOAttrs(*op.PSO))
+	case opPSOLink:
+		fmt.Fprintf(e, "$dn = %s\n$g = %s\nif (-not ((Get-ADObject -Identity $dn -Properties 'msDS-PSOAppliesTo').'msDS-PSOAppliesTo' -contains $g)) {\n"+
+			"    Set-ADObject -Identity $dn -Add @{ 'msDS-PSOAppliesTo' = $g }\n}\n", e.v(op.DN), e.v(op.GroupDN))
+	case opACE:
+		a := op.ACE
+		rights := "WriteProperty"
+		if a.Mask == ad.RightDSControlAccess {
+			rights = "ExtendedRight"
+		} else if a.Mask != ad.RightDSWriteProperty {
+			return fmt.Errorf("no PowerShell rendering for access mask %#x", a.Mask)
+		}
+		fmt.Fprintf(e, "Add-AdhibpAce -Path %s -Sam %s -Rights %s -ObjectType %s -InheritUsers %s\n",
+			e.v(a.TargetDN), e.v(a.Trustee), psq(rights), psq(a.ObjectType.String()), psBool(a.InheritUsers))
+	case opEventSource:
+		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName Application -Source %s\n}\n", psq(op.Name), psq(op.Name))
+	case opPath:
+		fmt.Fprintf(e, "Set-AdhibpPath -Path %s -Init %s -Sddl %s -Regenerate %s -ForceAdopt %s\n",
+			e.v(op.Path.Path), psq(string(op.Path.Init)), e.v(op.Path.SDDL), psBool(op.Regenerate), psBool(op.ForceAdopt))
+	case opInitDB:
+		fmt.Fprintf(e, "# %s is created by adhibp apply, which records it in apply.db; a database\n"+
+			"# it did not record is kept only if it passes the trust checks. Run adhibp apply before starting the services.\n", e.comment(op.Name))
+	case opAdoptFile:
+		fmt.Fprintf(e, "# Registry only (no change here): adhibp apply records %s, which passed its trust checks, as kept.\n", e.comment(op.Name))
+	case opMoveAside:
+		fmt.Fprintf(e, "Move-AdhibpAside -Path %s\n", e.v(op.Name))
+	case opLogonRight:
+		fmt.Fprintf(e, "[AdhibpLsa]::Grant((Get-AdhibpSid %s), 'SeServiceLogonRight')\n", e.v(op.Account))
+	case opService:
+		s := op.Service
+		r := make([]string, len(s.Recovery))
+		for i, d := range s.Recovery {
+			r[i] = ms(d)
+		}
+		fmt.Fprintf(e, "Set-AdhibpService -Name %s -DisplayName %s -Description %s -Command %s -Account %s -Start %s -Sddl %s -RestartMs @(%s) -ResetSec %d\n",
+			psq(s.Name), e.v(s.DisplayName), e.v(s.Description), e.v(s.Command), e.v(s.Account), psq(string(s.StartType)), e.v(s.SDDL),
+			strings.Join(r, ", "), int64(s.ResetPeriod/time.Second))
+	default:
+		return fmt.Errorf("unknown operation %q", op.Type)
+	}
+	return nil
+}
