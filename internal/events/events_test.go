@@ -109,7 +109,7 @@ func TestNamesHashedStable(t *testing.T) {
 
 func TestNewRejectsHashMaterial(t *testing.T) {
 	h := "8846F7EAEE8FB117AD06BDD830B7586C"
-	for _, f := range []map[string]string{{"detail": h}, {"detail": "x " + strings.ToLower(h) + " y"}, {"user": h}, {h: "v"}} {
+	for _, f := range []map[string]string{{"detail": h}, {"detail": "x " + strings.ToLower(h) + " y"}, {h: "v"}} {
 		if _, err := New(EvFlagged, f); err == nil {
 			t.Errorf("accepted %v", f)
 		}
@@ -119,6 +119,20 @@ func TestNewRejectsHashMaterial(t *testing.T) {
 	}
 	if _, err := New(EvFlagged, map[string]string{"detail": "8846F7EA-EE8F-B117-AD06-BDD830B7586C"}); err != nil {
 		t.Errorf("dashed GUID rejected: %v", err)
+	}
+}
+
+// The account name comes from the directory and is never hash material:
+// a name with a long hex run (a service account named after a GUID) must
+// not lose its events.
+func TestNewAllowsHexAccountName(t *testing.T) {
+	name := "svc-" + strings.Repeat("0123456789abcdef", 2)
+	e, err := New(EvFlagged, map[string]string{"user": name})
+	if err != nil {
+		t.Fatalf("account name rejected: %v", err)
+	}
+	if e.Account != name {
+		t.Fatalf("Account = %q", e.Account)
 	}
 }
 

@@ -2162,3 +2162,32 @@ func TestRunUnexpireRefusedLeavesMustChange(t *testing.T) {
 		t.Fatalf("no 1107 unexpire_failed alert")
 	}
 }
+
+// M-12: an account name with 32 or more hex characters (a service account
+// named after a GUID) keeps its events and its report line.
+func TestRunHexAccountNameKeepsEventsAndReport(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	name := "svc-" + strings.Repeat("0123456789abcdef", 2)
+	u := e.addUser(true, 90*24*time.Hour, func(u *ad.User) { u.SAM = name })
+	s := e.mustRun(Nightly)
+	if s.Errors != 0 {
+		t.Fatalf("errors = %d, want 0 (%+v)", s.Errors, s)
+	}
+	ev := e.bus.byID(events.EvFlagged)
+	if len(ev) != 1 || ev[0].Account != name || ev[0].Fields["objectGUID"] != guidHex(u.GUID) {
+		t.Fatalf("1100 = %+v", ev)
+	}
+	files, _ := filepath.Glob(filepath.Join(e.deps.ReportDir, "*.jsonl"))
+	if len(files) != 1 {
+		t.Fatalf("reports: %v", files)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"user":"`+name+`"`) || strings.Contains(string(b), `"dropped_lines"`) {
+		t.Fatalf("report:\n%s", b)
+	}
+}

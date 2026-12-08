@@ -61,8 +61,8 @@ type reportSummary struct {
 }
 
 // writeReport writes ReportDir/<run_id>.jsonl: one line per account reached
-// by the scan, then a summary line. A line that would contain a 32-hex run is
-// dropped and counted. An empty ReportDir disables the report.
+// by the scan, then a summary line. A line that would contain a 32-hex run
+// outside the account name is dropped and counted. An empty ReportDir disables the report.
 func (r *runner) writeReport(runErr error) {
 	if r.d.ReportDir == "" {
 		return
@@ -75,9 +75,16 @@ func (r *runner) writeReport(runErr error) {
 	}
 	w := bufio.NewWriter(f)
 	dropped := 0
-	line := func(v any) {
+	// line writes v, unless its JSON holds a 32-hex run. For an account line
+	// the check leaves the account name out: the name is directory data, not
+	// hash material, and a service account may be named after a GUID.
+	line := func(v any, check any) {
 		b, err := json.Marshal(v)
-		if err != nil || hashLike.Match(b) {
+		c := b
+		if err == nil && check != nil {
+			c, err = json.Marshal(check)
+		}
+		if err != nil || hashLike.Match(c) {
 			dropped++
 			return
 		}
@@ -88,11 +95,14 @@ func (r *runner) writeReport(runErr error) {
 		if !a.scanned {
 			continue
 		}
-		line(reportAccount{
+		ra := reportAccount{
 			Type: "account", User: a.user.SAM, Action: actionCode(a.dec.Action), Event: a.dec.Event,
 			Reason: reasonIfAny(a), Outcome: a.outcome, Breached: a.breached,
 			Privileged: a.privileged || a.user.AdminCount, NoPassword: a.noPassword, Error: a.errCode, Detail: a.detail,
-		})
+		}
+		check := ra
+		check.User = ""
+		line(ra, check)
 	}
 	result := "ok"
 	switch {
@@ -108,7 +118,7 @@ func (r *runner) writeReport(runErr error) {
 		Scanned: s.Scanned, Breached: s.Breached, Flagged: s.Flagged, Cleared: s.Cleared, Queued: s.Queued,
 		Errors: s.Errors + r.dropped, Partial: r.partial, Clean: s.Clean, BreakerTripped: s.BreakerTripped,
 		Result: result, DroppedLines: dropped,
-	})
+	}, nil)
 	if err := w.Flush(); err != nil {
 		r.reportErr = err
 	}

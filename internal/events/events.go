@@ -85,13 +85,16 @@ type Event struct {
 // hexRun matches 32 or more consecutive hex characters (an NT hash is 32).
 var hexRun = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
 
-// guidFields are allowed to carry an undashed 32-hex GUID.
-var guidFields = map[string]bool{"objectGUID": true}
+// hexAllowed are the fields allowed to carry 32 or more hex characters:
+// objectGUID holds an undashed GUID, and user holds the account name as
+// the directory returns it (a service account may be named after a GUID).
+// Neither is ever derived from a password hash.
+var hexAllowed = map[string]bool{"objectGUID": true, "user": true}
 
 // New builds an event with the name and severity from the table and the
 // current UTC time. It returns an error (it does not panic) for an unknown
-// ID or if any field key or value (or the user) looks like hash material:
-// 32 or more consecutive hex characters, except in allow-listed GUID fields.
+// ID or if any field key or value looks like hash material: 32 or more
+// consecutive hex characters, except in the hexAllowed fields.
 func New(id int, fields map[string]string) (Event, error) {
 	d, ok := table[id]
 	if !ok {
@@ -99,7 +102,7 @@ func New(id int, fields map[string]string) (Event, error) {
 	}
 	e := Event{ID: id, Time: time.Now().UTC(), Severity: d.sev, Name: d.name, Fields: map[string]string{}}
 	for k, v := range fields {
-		if hexRun.MatchString(k) || (!guidFields[k] && hexRun.MatchString(v)) {
+		if hexRun.MatchString(k) || (!hexAllowed[k] && hexRun.MatchString(v)) {
 			return Event{}, fmt.Errorf("events: field %q looks like hash material", k)
 		}
 		if k == "user" {

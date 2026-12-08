@@ -485,7 +485,8 @@ an error for that account, never "not breached").
 - **NT hashes exist only in process memory.** They are held in one reused
   16-byte buffer per replication worker, which is zeroed after each lookup. They are never written to
   disk, logs, events, reports or email, and the event and report code drops
-  anything that looks like a hash.
+  anything that looks like a hash (32 or more hex characters), except in the
+  objectGUID and the account name, which come from the directory.
 - **Go does not guarantee that.** The Go runtime can copy values (stack
   growth, garbage collection) and the operating system can page memory to disk,
   so a copy may exist for a while after the buffer is zeroed. `adhibp` does not
