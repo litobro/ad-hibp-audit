@@ -38,6 +38,9 @@ const (
 	EvHeartbeat       = 1700
 	EvAdminAction     = 1900
 	EvEnforceMode     = 1910
+	// EvUpgraded and EvUpgradeRolledBack record `adhibp upgrade`.
+	EvUpgraded          = 1930
+	EvUpgradeRolledBack = 1931
 )
 
 type def struct {
@@ -46,29 +49,31 @@ type def struct {
 }
 
 var table = map[int]def{
-	EvJobStart:        {"Job start", 1},
-	EvJobEnd:          {"Job end", 1},
-	EvFlagged:         {"Account flagged", 5},
-	EvCleared:         {"Account cleared", 1},
-	EvPrivilegedFlag:  {"Privileged account flagged", 9},
-	EvReportNoExpire:  {"Breached, password never expires (report only)", 5},
-	EvReportSPN:       {"Breached, has SPN (report only)", 5},
-	EvReportException: {"Breached, covered by exception (report only)", 5},
-	EvRepeatOffence:   {"Repeat offence", 6},
-	EvEnforceFailed:   {"Enforcement write failed", 7},
-	EvCircuitBreaker:  {"Circuit breaker tripped", 8},
-	EvStoreInvalid:    {"Store invalid or stale", 6},
-	EvDownloadFailed:  {"Hash download failed", 6},
-	EvRunMissedWindow: {"Run missed its window", 6},
-	EvPrivLookupFail:  {"Privileged lookup failed, enforcement suppressed", 7},
-	EvPipeUnavailable: {"Status pipe unavailable", 6},
-	EvAlertsDropped:   {"Audit alert relay behind; remaining alerts follow", 7},
-	EvStopTimeout:     {"Service stop timed out", 8},
-	EvSyncSummary:     {"Sync summary", 1},
-	EvSyncAborted:     {"Sync aborted by safety limit", 7},
-	EvHeartbeat:       {"Heartbeat", 0},
-	EvAdminAction:     {"Admin action", 3},
-	EvEnforceMode:     {"Enforcement mode changed", 5},
+	EvJobStart:          {"Job start", 1},
+	EvJobEnd:            {"Job end", 1},
+	EvFlagged:           {"Account flagged", 5},
+	EvCleared:           {"Account cleared", 1},
+	EvPrivilegedFlag:    {"Privileged account flagged", 9},
+	EvReportNoExpire:    {"Breached, password never expires (report only)", 5},
+	EvReportSPN:         {"Breached, has SPN (report only)", 5},
+	EvReportException:   {"Breached, covered by exception (report only)", 5},
+	EvRepeatOffence:     {"Repeat offence", 6},
+	EvEnforceFailed:     {"Enforcement write failed", 7},
+	EvCircuitBreaker:    {"Circuit breaker tripped", 8},
+	EvStoreInvalid:      {"Store invalid or stale", 6},
+	EvDownloadFailed:    {"Hash download failed", 6},
+	EvRunMissedWindow:   {"Run missed its window", 6},
+	EvPrivLookupFail:    {"Privileged lookup failed, enforcement suppressed", 7},
+	EvPipeUnavailable:   {"Status pipe unavailable", 6},
+	EvAlertsDropped:     {"Audit alert relay behind; remaining alerts follow", 7},
+	EvStopTimeout:       {"Service stop timed out", 8},
+	EvSyncSummary:       {"Sync summary", 1},
+	EvSyncAborted:       {"Sync aborted by safety limit", 7},
+	EvHeartbeat:         {"Heartbeat", 0},
+	EvAdminAction:       {"Admin action", 3},
+	EvEnforceMode:       {"Enforcement mode changed", 5},
+	EvUpgraded:          {"Upgraded", 3},
+	EvUpgradeRolledBack: {"Upgrade rolled back", 7},
 }
 
 // Event is one audit record. Account is the canonical user name; New moves a
@@ -86,10 +91,11 @@ type Event struct {
 var hexRun = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
 
 // hexAllowed are the fields allowed to carry 32 or more hex characters:
-// objectGUID holds an undashed GUID, and user holds the account name as
-// the directory returns it (a service account may be named after a GUID).
-// Neither is ever derived from a password hash.
-var hexAllowed = map[string]bool{"objectGUID": true, "user": true}
+// objectGUID holds an undashed GUID, user holds the account name as the
+// directory returns it (a service account may be named after a GUID), and
+// config_sha256 and sha256 hold the SHA-256 of a config or exe file. None is
+// ever derived from a password hash.
+var hexAllowed = map[string]bool{"objectGUID": true, "user": true, "config_sha256": true, "sha256": true}
 
 // New builds an event with the name and severity from the table and the
 // current UTC time. It returns an error (it does not panic) for an unknown
@@ -171,8 +177,12 @@ var safeFields = map[string]bool{
 	"action": true, "domain": true, "outcome": true, "errors": true,
 	// Numeric sync fields: counts and the rule index.
 	"non_user_members": true, "rule": true,
-	// detail carries short machine codes only (e.g. no_space, outside_window).
+	// detail carries short machine codes only (e.g. no_space, outside_window,
+	// start_failed,restore_failed); never error text or paths.
 	"detail": true,
 	// dump is the file name of a stop-hang stack dump (1310), no path.
 	"dump": true,
+	// The change-control audit trail: build versions, config version ids
+	// and SHA-256s of config and exe files. None names an account.
+	"sha256": true, "version": true, "config_version": true, "config_sha256": true, "from_version": true,
 }

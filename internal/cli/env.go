@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/cli/wizard"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
 // env holds everything a command touches outside its own arguments, so tests
@@ -49,6 +51,10 @@ type env struct {
 	// startAudit and startSync start the services through the SCM.
 	startAudit func(ctx context.Context) error
 	startSync  func(ctx context.Context) error
+	// restartSync restarts adhibp-sync only if it is running (stop, then
+	// start), so it reads an applied config; a stopped service is left
+	// stopped and restarted is false. apply never restarts the audit service.
+	restartSync func(ctx context.Context) (restarted bool, err error)
 	// sleep waits between pipe retries.
 	sleep    func(time.Duration)
 	startErr error // set when startAudit failed (so run withdraws its override)
@@ -56,27 +62,46 @@ type env struct {
 	isTTY func() bool
 	// wizard asks the questions of `init` interactively, filling o.
 	wizard func(o *initOptions, in io.Reader, out io.Writer) error
+	// modWizard asks the questions of `init --modify`; validate checks one
+	// answer (the real wizard shows its error and asks again).
+	modWizard func(fields []wizard.Field, validate func(key, value string) error, in io.Reader, out io.Writer) ([]wizard.Field, error)
+
+	// svc drives the adhibp services through the SCM (upgrade).
+	svc svcManager
+	// runExe runs another adhibp build (upgrade runs `<exe> version` and
+	// `<exe> plan`).
+	runExe func(ctx context.Context, path string, args ...string) (stdout, stderr string, err error)
+	// renameFile moves the installed exe aside and back (os.Rename).
+	renameFile func(old, new string) error
+	// copyFile copies a file to a path that must not exist (copyFileSync).
+	copyFile func(src, dst string) error
 }
 
 // defaultEnv wires the production implementations.
 func defaultEnv(out, errOut io.Writer) *env {
 	e := &env{
 		out: out, errOut: errOut, in: os.Stdin,
-		now:        time.Now,
-		caller:     currentCaller,
-		pickDC:     ad.PickDC,
-		replDC:     ad.ReplicationDC,
-		openAdmin:  ad.OpenAdmin,
-		newHost:    plan.NewHost,
-		checkLDAPS: checkLDAPS,
-		joined:     domainJoined,
-		readSecret: readSecretNoEcho,
-		dialPipe:   dialStatusPipe,
-		startAudit: startAuditService,
-		isTTY:      stdinIsTTY,
-		wizard:     runWizard,
-		startSync:  startSyncService,
-		sleep:      time.Sleep,
+		now:         time.Now,
+		caller:      currentCaller,
+		pickDC:      ad.PickDC,
+		replDC:      ad.ReplicationDC,
+		openAdmin:   ad.OpenAdmin,
+		newHost:     plan.NewHost,
+		checkLDAPS:  checkLDAPS,
+		joined:      domainJoined,
+		readSecret:  readSecretNoEcho,
+		dialPipe:    dialStatusPipe,
+		startAudit:  startAuditService,
+		isTTY:       stdinIsTTY,
+		wizard:      runWizard,
+		modWizard:   runModWizard,
+		startSync:   startSyncService,
+		restartSync: restartSyncService,
+		sleep:       time.Sleep,
+		svc:         newSvcManager(),
+		runExe:      runExecutable,
+		renameFile:  os.Rename,
+		copyFile:    copyFileSync,
 	}
 	e.emit = e.deliverEvent
 	return e
@@ -171,7 +196,7 @@ func needReason(reason string) (string, error) {
 // failure to build or deliver the event is reported on stderr and never
 // aborts the command.
 func (e *env) adminAction(action, reason string, kv ...string) {
-	f := map[string]string{"caller": e.caller(), "action": action}
+	f := map[string]string{"caller": e.caller(), "action": action, "version": version.Version}
 	if reason != "" {
 		f["reason"] = reason
 	}
@@ -181,6 +206,7 @@ func (e *env) adminAction(action, reason string, kv ...string) {
 		}
 	}
 	e.send(events.EvAdminAction, f)
+	e.recordAdminAction(f)
 }
 
 // send builds and emits an event, logging a plain error if it cannot.
@@ -193,17 +219,14 @@ func (e *env) send(id int, f map[string]string) {
 	e.emit(ev)
 }
 
-// loadConfig loads and validates the config and returns its hash.
-func (c *common) loadConfig() (*config.Config, string, error) {
-	cfg, err := config.Load(c.configPath())
+// loadConfig reads the config once and returns it validated, with the exact
+// bytes read and their SHA-256. apply records those bytes, never a re-read.
+func (c *common) loadConfig() (cfg *config.Config, raw []byte, sha string, err error) {
+	cfg, raw, sha, err = config.Read(c.configPath())
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	h, err := config.Hash(c.configPath())
-	if err != nil {
-		return nil, "", err
-	}
-	return cfg, h, nil
+	return cfg, raw, sha, nil
 }
 
 // connect picks a DC and opens the admin directory as the current identity.

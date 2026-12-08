@@ -182,6 +182,13 @@ func (a *AuditDB) CloseFlag(g ad.GUID, reason string) error {
 	return affected(res, err)
 }
 
+// FlagsChangedSince counts ledger rows flagged or closed after t.
+func (a *AuditDB) FlagsChangedSince(t time.Time) (int, error) {
+	var n int
+	err := a.db.QueryRow(`SELECT COUNT(*) FROM flags WHERE flagged_at > ? OR closed_at > ?`, ts(t), ts(t)).Scan(&n)
+	return n, err
+}
+
 func affected(res sql.Result, err error) error {
 	if err != nil {
 		return err
@@ -440,4 +447,62 @@ func (a *AuditDB) SetStoreVerified(v hashstore.Verified) error {
 		v.Version, v.NTLM.Size, v.NTLM.ModTime, v.NTLM.ID, v.NTLMSHA,
 		v.Index.Size, v.Index.ModTime, v.Index.ID, v.IndexSHA)
 	return err
+}
+
+// ModeChange is one mode_history row.
+type ModeChange struct {
+	At         time.Time
+	Mode       Mode
+	By, Reason string
+}
+
+// ModeHistory returns every recorded mode change, oldest first.
+func (a *AuditDB) ModeHistory() ([]ModeChange, error) {
+	rows, err := a.db.Query(`SELECT at, mode, by, reason FROM mode_history ORDER BY at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ModeChange
+	for rows.Next() {
+		var m ModeChange
+		var at int64
+		var mode string
+		if err := rows.Scan(&at, &mode, &m.By, &m.Reason); err != nil {
+			return nil, err
+		}
+		m.At, m.Mode = fromTS(at), Mode(mode)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ExceptionRecord is an exception as history shows it: the account is named
+// by sAMAccountName when the flags ledger still knows it, never by GUID.
+type ExceptionRecord struct {
+	Created       time.Time
+	Owner, Reason string
+	SAM           string // empty when unknown
+}
+
+// AllExceptions returns every exception, expired ones included, oldest
+// created first.
+func (a *AuditDB) AllExceptions() ([]ExceptionRecord, error) {
+	rows, err := a.db.Query(`SELECT e.created, e.owner, e.reason, COALESCE(f.sam, '')
+		FROM exceptions e LEFT JOIN flags f ON f.guid = e.guid ORDER BY e.created, e.guid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExceptionRecord
+	for rows.Next() {
+		var r ExceptionRecord
+		var c int64
+		if err := rows.Scan(&c, &r.Owner, &r.Reason, &r.SAM); err != nil {
+			return nil, err
+		}
+		r.Created = fromTS(c)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

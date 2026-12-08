@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/litobro/ad-hibp-audit/internal/plan"
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 // Plan runs `adhibp plan`.
@@ -25,8 +26,18 @@ func runPlan(args []string, e *env) int {
 		return 2
 	}
 	ctx := context.Background()
-	cfg, hash, err := c.loadConfig()
+	cfg, raw, hash, err := c.loadConfig()
 	if err != nil {
+		return e.finish("plan", err)
+	}
+	// A database a newer build migrated is refused here, not read past: an
+	// older build's plan failing is how upgrade --rollback learns this
+	// build cannot run on the current state. (apply.db is checked when the
+	// registry is read.)
+	if err := state.CheckStateSchema(c.paths().StateDB()); err != nil {
+		return e.finish("plan", err)
+	}
+	if err := state.CheckAuditSchema(c.paths().AuditDB()); err != nil {
 		return e.finish("plan", err)
 	}
 	adm, err := e.connect(ctx, cfg)
@@ -46,9 +57,11 @@ func runPlan(args []string, e *env) int {
 	if err != nil {
 		return e.finish("plan", err)
 	}
+	e.maybeBaseline(reg, p, raw, hash)
 	if err := p.Render(e.out); err != nil {
 		return e.finish("plan", err)
 	}
+	sayConfigDiffers(e.out, reg, p, raw)
 	warnModeMismatch(e.out, &c, cfg.Domain().Enforcement.Mode)
 	if outFile != "" {
 		if err := p.WriteFile(outFile); err != nil {

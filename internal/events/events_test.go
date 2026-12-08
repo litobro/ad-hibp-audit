@@ -64,7 +64,7 @@ func TestSyslogSeverity(t *testing.T) {
 
 func TestSeverityTable(t *testing.T) {
 	want := map[int]int{1000: 1, 1001: 1, 1100: 5, 1101: 1, 1102: 9, 1103: 5, 1104: 5, 1105: 5, 1106: 6, 1107: 7,
-		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5}
+		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5, 1930: 3, 1931: 7}
 	if len(want) != len(table) {
 		t.Errorf("table has %d ids, want %d", len(table), len(want))
 	}
@@ -198,5 +198,40 @@ func TestAlertRelayEventName(t *testing.T) {
 	}
 	if e.Name != "Audit alert relay behind; remaining alerts follow" {
 		t.Fatalf("name = %q", e.Name)
+	}
+}
+
+// config_sha256 and sha256 carry the SHA-256 of a config or exe file, never
+// anything derived from a password; every other field still refuses hex runs.
+func TestShaFieldsAllowed(t *testing.T) {
+	sum := strings.Repeat("0123456789abcdef", 4)
+	for _, k := range []string{"config_sha256", "sha256"} {
+		if _, err := New(EvAdminAction, map[string]string{k: sum}); err != nil {
+			t.Errorf("%s rejected: %v", k, err)
+		}
+	}
+	for _, k := range []string{"detail", "reason", "config_version", "caller", "sha1"} {
+		if _, err := New(EvAdminAction, map[string]string{k: sum}); err == nil {
+			t.Errorf("%s accepted a hex run", k)
+		}
+	}
+}
+
+func TestAuditTrailFieldsSurviveNameHiding(t *testing.T) {
+	f := map[string]string{
+		"sha256":         strings.Repeat("ab", 32),
+		"config_sha256":  strings.Repeat("cd", 32),
+		"version":        "v2.0.0",
+		"config_version": "7",
+		"from_version":   "6",
+	}
+	e := mk(t, EvAdminAction, f)
+	for _, mode := range []string{"hashed", "none"} {
+		got := ApplyNames(e, mode, []byte("k"))
+		for k, v := range f {
+			if got.Fields[k] != v {
+				t.Errorf("%s: %s = %q, want %q", mode, k, got.Fields[k], v)
+			}
+		}
 	}
 }

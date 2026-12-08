@@ -21,6 +21,15 @@ func Apply(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string, d a
 	return ApplyWith(ctx, p, cfg, cfgHash, d, reg, host, Options{})
 }
 
+// ExecError wraps an error ApplyWith returned after it began executing
+// changes: some may already have been made, whatever the cause (errors.Is
+// still matches the wrapped sentinels). Errors before that point are not
+// wrapped; nothing had changed.
+type ExecError struct{ Err error }
+
+func (e *ExecError) Error() string { return e.Err.Error() }
+func (e *ExecError) Unwrap() error { return e.Err }
+
 // ApplyWith carries out a plan. It refuses with ErrStalePlan when:
 //   - the config hash differs;
 //   - d is bound to another DC than the plan's, or opts differ from the plan's;
@@ -80,14 +89,14 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 	}
 	for i, c := range fresh.Changes {
 		if err := ctx.Err(); err != nil {
-			return err
+			return &ExecError{err}
 		}
 		if err := x.run(c); err != nil {
-			return fmt.Errorf("plan: change %d (%s %s %s): %w", i+1, c.Action, c.Kind, c.Target, err)
+			return &ExecError{fmt.Errorf("plan: change %d (%s %s %s): %w", i+1, c.Action, c.Kind, c.Target, err)}
 		}
 	}
 	if sr, ok := reg.(*ApplyRegistry); ok && len(sr.Pending()) > 0 {
-		return fmt.Errorf("plan: %d registrations could not be written to %s", len(sr.Pending()), sr.Path)
+		return &ExecError{fmt.Errorf("plan: %d registrations could not be written to %s", len(sr.Pending()), sr.Path)}
 	}
 	return nil
 }
@@ -462,13 +471,27 @@ func (p *Plan) Render(w io.Writer) error {
 	return err
 }
 
+// Summary is the plan's change lines, one per change ("<action> <kind>
+// <target>"), as Render prints them; config history stores it.
+func (p *Plan) Summary() string {
+	var b strings.Builder
+	for _, c := range p.Changes {
+		b.WriteString(c.line())
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// line is a change as Render and Summary print it.
+func (c Change) line() string { return c.Action + " " + c.Kind + " " + c.Target }
+
 func writeChanges(b *strings.Builder, cs []Change) {
 	for i, c := range cs {
 		da := ""
 		if c.NeedsDA {
 			da = " [DA]"
 		}
-		fmt.Fprintf(b, "%3d. %s %s %s%s\n", i+1, c.Action, c.Kind, c.Target, da)
+		fmt.Fprintf(b, "%3d. %s%s\n", i+1, c.line(), da)
 		if c.Detail != "" {
 			fmt.Fprintf(b, "       %s\n", c.Detail)
 		}

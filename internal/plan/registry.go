@@ -105,13 +105,14 @@ func (r *ApplyRegistry) sidesPresent() (bool, error) {
 
 // recover rolls back a hot journal (or folds in any side file) by opening
 // apply.db read-write as the administrator, inside the verified admin\,
-// then re-verifies. The caller has verified the registry.
+// then re-verifies. It does not migrate the file. The caller has verified
+// the registry.
 func (r *ApplyRegistry) recover() error {
 	sides, err := r.sidesPresent()
 	if err != nil || !sides {
 		return err
 	}
-	db, err := state.OpenApply(r.Path)
+	db, err := state.OpenApplyExisting(r.Path)
 	if err != nil {
 		return fmt.Errorf("%w: recover %s: %v", ErrRegistryUnusable, r.Path, err)
 	}
@@ -144,6 +145,11 @@ func (r *ApplyRegistry) Registry() ([]state.Object, error) {
 			return nil, err
 		}
 		db, err := state.OpenApplyReadOnly(r.Path)
+		if errors.Is(err, state.ErrSchemaNewer) {
+			// A newer build's file is not unusable: it must not be moved
+			// aside, so plan stops here instead.
+			return nil, fmt.Errorf("plan: %s was migrated by a newer build: %w", r.Path, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrRegistryUnusable, err)
 		}

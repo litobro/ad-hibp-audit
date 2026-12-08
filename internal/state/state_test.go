@@ -1,7 +1,9 @@
 package state
 
 import (
+	"bytes"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -422,5 +424,159 @@ func TestStoreVerified(t *testing.T) {
 	}
 	if got, _, _ := a.StoreVerified(); got != v {
 		t.Fatalf("not replaced: %+v", got)
+	}
+}
+
+func TestApplyMigration2(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "apply.db")
+	old, err := openMode(p, false, applyMigrations[:1], "DELETE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := register(old, "path", "x", g(7), false); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	a, err := OpenApply(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if objs, err := a.Registry(); err != nil || len(objs) != 1 || objs[0].Name != "x" {
+		t.Fatalf("registry after migration: %v %v", objs, err)
+	}
+	id, err := a.AddVersion(ConfigVersion{Kind: "apply", Config: []byte("a: 1\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := a.VersionByID(id)
+	if err != nil || string(v.Config) != "a: 1\n" {
+		t.Fatalf("read back: %+v %v", v, err)
+	}
+}
+
+func TestVersionRoundTrip(t *testing.T) {
+	a, err := OpenApply(filepath.Join(t.TempDir(), "apply.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, err := a.LatestVersion(); !errors.Is(err, ErrNoVersion) {
+		t.Fatalf("empty latest: %v", err)
+	}
+	if _, err := a.VersionByID(1); !errors.Is(err, ErrNoVersion) {
+		t.Fatalf("missing id: %v", err)
+	}
+	cfg := []byte("domains: []\n")
+	at := time.Unix(1700000000, 5).UTC()
+	id1, err := a.AddVersion(ConfigVersion{ID: 99, AppliedAt: at, Caller: `CORP\admin`, Reason: "r", Kind: "apply",
+		ExeVersion: "1.0.0", Config: cfg, SHA256: "ab", PlanSummary: "s", Baseline: true})
+	if err != nil || id1 != 1 {
+		t.Fatalf("first: %d %v", id1, err)
+	}
+	id2, err := a.AddVersion(ConfigVersion{Kind: "rollback", Config: []byte("b")})
+	if err != nil || id2 != 2 {
+		t.Fatalf("second: %d %v", id2, err)
+	}
+	if l, err := a.LatestVersion(); err != nil || l.ID != 2 || string(l.Config) != "b" {
+		t.Fatalf("latest: %+v %v", l, err)
+	}
+	v, err := a.VersionByID(1)
+	if err != nil || !bytes.Equal(v.Config, cfg) || !v.AppliedAt.Equal(at) || v.AppliedAt.Location() != time.UTC ||
+		v.Caller != `CORP\admin` || !v.Baseline || v.SHA256 != "ab" || v.PlanSummary != "s" || v.ExeVersion != "1.0.0" {
+		t.Fatalf("by id: %+v %v", v, err)
+	}
+	if l, err := a.Versions(1); err != nil || len(l) != 1 || l[0].ID != 2 || l[0].Config != nil {
+		t.Fatalf("limit 1: %+v %v", l, err)
+	}
+	if l, err := a.Versions(0); err != nil || len(l) != 2 || l[0].ID != 2 || l[1].ID != 1 {
+		t.Fatalf("all: %+v %v", l, err)
+	}
+	if _, err := a.AddVersion(ConfigVersion{Kind: "bogus", Config: cfg}); err == nil {
+		t.Fatal("kind outside VersionKinds accepted")
+	}
+	for _, k := range VersionKinds {
+		if _, err := a.AddVersion(ConfigVersion{Kind: k, Config: cfg}); err != nil {
+			t.Fatalf("kind %s: %v", k, err)
+		}
+	}
+}
+
+func TestAdminActionsOrder(t *testing.T) {
+	a, err := OpenApply(filepath.Join(t.TempDir(), "apply.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for i, act := range []string{"first", "second", "third"} {
+		if err := a.AddAdminAction(AdminAction{At: time.Unix(int64(100-i), 0), Caller: "c", Action: act, Reason: "r", Detail: "d", Via: "cli", ExeVersion: "v"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l, err := a.AdminActions()
+	if err != nil || len(l) != 3 || l[0].Action != "first" || l[2].Action != "third" || l[0].Via != "cli" || l[0].ID != 1 {
+		t.Fatalf("order: %+v %v", l, err)
+	}
+}
+
+func TestModeHistoryReader(t *testing.T) {
+	a, _ := newAudit(t)
+	if got, err := a.ModeHistory(); err != nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+	a.SetMode(ModeEnforced, "CORP\\a", "go live")
+	a.SetMode(ModeReportOnly, "CORP\\b", "back off")
+	got, err := a.ModeHistory()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got[0].Mode != ModeEnforced || got[0].By != "CORP\\a" || got[0].Reason != "go live" || got[1].Mode != ModeReportOnly {
+		t.Fatalf("order/fields: %+v", got)
+	}
+	if got[0].At.IsZero() || got[1].At.Before(got[0].At) {
+		t.Fatalf("times: %+v", got)
+	}
+}
+
+func TestAllExceptionsIncludesExpiredAndSAM(t *testing.T) {
+	a, _ := newAudit(t)
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	a.AddException(Exception{GUID: g(1), Owner: "o1", Reason: "old", Created: now.Add(-48 * time.Hour), Expires: now.Add(-time.Hour)})
+	a.AddException(Exception{GUID: g(2), Owner: "o2", Reason: "live", Created: now, Expires: now.Add(time.Hour)})
+	a.Flag(Flag{GUID: g(2), SAM: "jdoe", FlaggedAt: now, ExpiresAt: now.Add(time.Hour), Status: StatusFlagged})
+	got, err := a.AllExceptions()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got[0].Reason != "old" || got[0].SAM != "" || got[1].Owner != "o2" || got[1].SAM != "jdoe" {
+		t.Fatalf("%+v", got)
+	}
+	if !got[0].Created.Equal(now.Add(-48 * time.Hour)) {
+		t.Fatalf("created %v", got[0].Created)
+	}
+}
+
+func TestFlagsChangedSince(t *testing.T) {
+	a, p := newAudit(t)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for i, at := range []time.Time{t0.Add(-time.Hour), t0.Add(-time.Minute), t0.Add(time.Hour)} {
+		if err := a.Flag(Flag{GUID: g(byte(i + 1)), SAM: "u", FlaggedAt: at, Status: StatusFlagged}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.CloseFlag(g(2), "changed"); err != nil { // closed now: after t0
+		t.Fatal(err)
+	}
+	ro, err := OpenAudit(p, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if n, err := ro.FlagsChangedSince(t0); err != nil || n != 2 {
+		t.Fatalf("since t0: %d %v, want 2", n, err)
+	}
+	if n, err := ro.FlagsChangedSince(time.Now().Add(time.Hour)); err != nil || n != 0 {
+		t.Fatalf("since the future: %d %v", n, err)
 	}
 }

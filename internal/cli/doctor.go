@@ -163,7 +163,7 @@ func runDoctorReplDC(args []string, e *env) int {
 	if _, err := parse(fs, args); err != nil {
 		return 2
 	}
-	cfg, _, err := c.loadConfig()
+	cfg, _, _, err := c.loadConfig()
 	if err != nil {
 		return e.finish("doctor replication-dc", err)
 	}

@@ -21,9 +21,13 @@ var commands = map[string]subcommand{
 	"enforce":   cli.Enforce,
 	"exception": cli.Exception,
 	"hashes":    cli.Hashes,
+	"history":   cli.History,
+	"diff":      cli.Diff,
+	"show":      cli.Show,
 	"import-v1": cli.ImportV1,
 	"init":      cli.Init,
 	"plan":      cli.Plan,
+	"rollback":  cli.Rollback,
 	"run":       cli.Run,
 	"secrets":   cli.Secrets,
 	"service":   service.Main,
@@ -32,11 +36,12 @@ var commands = map[string]subcommand{
 	"test":      cli.Test,
 	"unflag":    cli.Unflag,
 	"uninstall": cli.Uninstall,
+	"upgrade":   cli.Upgrade,
 	"version":   cmdVersion,
 }
 
 func cmdVersion(_ []string, out, _ io.Writer) int {
-	fmt.Fprintln(out, version.Version)
+	fmt.Fprintln(out, version.String())
 	return 0
 }
 

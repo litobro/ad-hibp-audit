@@ -32,6 +32,9 @@ type model struct {
 	err       string
 	done      bool
 	cancelled bool
+	// validate, when set, checks each answer on enter; a failure is shown
+	// and the same field is asked again.
+	validate func(key, value string) error
 }
 
 func newModel(fields []Field) *model {
@@ -65,6 +68,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if v == "" && f.Required {
 			m.err = f.Label + " is required"
 			return m, nil
+		}
+		if m.validate != nil {
+			if err := m.validate(f.Key, v); err != nil {
+				m.err = err.Error()
+				return m, nil
+			}
 		}
 		f.Value, m.err = v, ""
 		m.idx++
@@ -111,7 +120,14 @@ func (m *model) View() string {
 
 // Run asks every field and writes the answers back into fields.
 func Run(fields []Field, in io.Reader, out io.Writer) error {
+	return RunValidated(fields, nil, in, out)
+}
+
+// RunValidated is Run with a check of each answer as it is entered: when
+// validate returns an error the wizard shows it and asks the field again.
+func RunValidated(fields []Field, validate func(key, value string) error, in io.Reader, out io.Writer) error {
 	m := newModel(fields)
+	m.validate = validate
 	final, err := tea.NewProgram(m, tea.WithInput(in), tea.WithOutput(out)).Run()
 	if err != nil {
 		return err

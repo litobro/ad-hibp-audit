@@ -300,23 +300,45 @@ func (e Email) SMTPUsername() string {
 	return e.From
 }
 
-// Load reads path, rejects unknown keys, applies defaults and validates.
-func Load(path string) (*Config, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
+// Parse decodes raw config bytes, rejects unknown keys, applies defaults and
+// validates. It is Load without the file read.
+func Parse(raw []byte) (*Config, error) { return parse(raw, "config") }
+
+// parse is Parse with name used in error messages (the file path for Load).
+func parse(raw []byte, name string) (*Config, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", name, err)
 	}
 	c.applyDefaults()
 	if err := c.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config %s: %w", path, err)
+		return nil, fmt.Errorf("invalid config %s: %w", name, err)
 	}
 	return &c, nil
+}
+
+// Read reads path once and returns the parsed config, the raw bytes and their
+// hex SHA-256 (the same value Hash returns).
+func Read(path string) (cfg *Config, raw []byte, sha string, err error) {
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	sum := sha256.Sum256(raw)
+	sha = hex.EncodeToString(sum[:])
+	cfg, err = parse(raw, path)
+	if err != nil {
+		return nil, raw, sha, err
+	}
+	return cfg, raw, sha, nil
+}
+
+// Load reads path, rejects unknown keys, applies defaults and validates.
+func Load(path string) (*Config, error) {
+	cfg, _, _, err := Read(path)
+	return cfg, err
 }
 
 // Hash returns the hex SHA-256 of the file bytes.

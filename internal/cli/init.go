@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -252,8 +253,23 @@ func runInit(args []string, e *env) int {
 	fs.BoolVar(&o.NoChecks, "no-checks", false, "skip the prerequisite checks (writes the config without reading the directory)")
 	fs.BoolVar(&o.Force, "force", false, "replace an existing config file")
 	fs.BoolVar(&o.Wizard, "wizard", false, "ask the questions in a terminal wizard")
+	modify := fs.Bool("modify", false, "edit the existing config with validated answers (never applies)")
 	if _, err := parse(fs, args); err != nil {
 		return 2
+	}
+	if *modify {
+		var stray []string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "modify", "m", "root", "config":
+			default:
+				stray = append(stray, "--"+f.Name)
+			}
+		})
+		if len(stray) > 0 {
+			return e.finish("init", usagef("--modify takes only -m, --root and --config, not %s", strings.Join(stray, ", ")))
+		}
+		return runModify(&c, e)
 	}
 	o.Reason = c.reason
 	if o.Wizard || (len(args) == 0 && e.isTTY()) {

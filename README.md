@@ -161,7 +161,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 
 | Command | What it does |
 |---|---|
-| `init` | Writes the config and checks prerequisites. Flags: `--domain`, `--timezone`, `--include-ou` and `--exclude-ou` (repeatable), `--host`, `--baseline-group`, `--rotate-group`, `--sync-gmsa`, `--audit-gmsa`, `--grace-days`, `--window`, `--audit-time`, `--smtp`, `--mail-from`, `--mail-to`, `--syslog`, `--preset` (only `nist`), `--server`, `--no-checks`, `--force`, `--wizard`. |
+| `init` | Writes the config and checks prerequisites. `init --modify -m <reason>` instead edits the existing config with validated answers (DC choice, shadow OUs, baseline policy numbers, PSO precedences, grace days, audit window ...; group, gMSA and domain names are not offered). It never applies: run `plan` and `apply` next. Flags: `--domain`, `--timezone`, `--include-ou` and `--exclude-ou` (repeatable), `--host`, `--baseline-group`, `--rotate-group`, `--sync-gmsa`, `--audit-gmsa`, `--grace-days`, `--window`, `--audit-time`, `--smtp`, `--mail-from`, `--mail-to`, `--syslog`, `--preset` (only `nist`), `--server`, `--no-checks`, `--force`, `--wizard`. |
 | `plan [-out file]` | Shows what `apply` would change. `--force-adopt` plans to adopt managed paths whose owner is not SYSTEM or Administrators. `--reset-ledger`: see "Ledger files and `--reset-ledger`" below. It also warns how many passwords would expire at once (see "Mass-expiry warnings" below). |
 | `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` and `--reset-ledger` as for `plan`; a plan made with either must be applied with the same flag. |
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
@@ -175,7 +175,13 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `sync reregister-ou <DN>` | Confirms a deleted and recreated include or exclude OU (new objectGUID, same DN) is the intended one. |
 | `doctor gmsa-self ...`, `doctor ldaps ...`, `doctor replication-dc` | Diagnostics. `gmsa-self` is check 1. `replication-dc` prints the DC the audit would replicate from and the LDAP DC, and exits 1 when `dc.replicate` falls back. `status` prints the same line. |
 | `uninstall --plan` | Lists everything `apply` created, newest first. It removes nothing; remove those objects by hand. |
-| `version` | Prints the version. |
+| `history [--all] [-n N]` | Lists config versions (id, time, caller, kind `apply` or `rollback`, build, reason). A `*` after the kind marks the baseline recorded for an install made before history existed. `--all` also merges admin actions, enforcement mode changes and exceptions. `-n` limits the rows (default 20, 0 = all). |
+| `diff [N [M]]` | Shows the config key changes between versions N and M, between N and the config file on disk, or (no arguments) between the latest version and the file on disk. |
+| `show N` | Prints the config as it was in version N. |
+| `rollback N -m <reason> [--discard-edits] [--yes]` | Returns the config to version N: shows the plan, asks to confirm, then applies it and records a new version of kind `rollback`. `--discard-edits` replaces edits to `adhibp.yaml` that were not applied; without it, such edits stop the rollback. |
+| `version` | Prints the version, commit and build date. |
+| `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. |
+| `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once no database (`apply.db`, `state.db`, `audit.db`) is at a higher schema than its copy in the snapshot taken before the upgrade from that build (`admin\upgrade-<previous version>\`) and the previous build's `plan` accepts the current state. If either fails because of a newer database schema or config keys, the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. A `plan` failure for any other reason (the directory unreachable, say) is shown with its first line: fix it and retry. Rolling back to a build from before config history always needs `--restore-snapshot`: its `apply.db` has no history tables, the new build adds them, and the old build refuses a schema newer than its own. It also recovers an install whose exe is missing while `.prev` exists. |
 | `service sync\|audit` | The service entry points. `apply` configures the services to run these; you do not run them by hand. |
 
 Notes on specific commands:
@@ -445,6 +451,8 @@ length, at most once a day per condition.
 | 1700 | Heartbeat (hourly) | 0 |
 | 1900 | Admin action from the CLI or pipe | 3 |
 | 1910 | Enforcement mode changed (from, to, caller) | 5 |
+| 1930 | Upgraded (`upgrade` succeeded) | 3 |
+| 1931 | Upgrade rolled back (automatic after a failed upgrade, or `upgrade --rollback`) | 7 |
 
 **1900 fields.** `caller` (the identity that ran the command), `action` (a
 fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`), `reason` (your `-m`
@@ -452,6 +460,29 @@ text), and where relevant `user` (the target account), `outcome` (`partial` or
 `failed`) and `detail` (a short code, such as `outside_window`). The `user`
 field follows `outputs.account_names`, so it is hashed or dropped when those
 modes become selectable.
+
+Fields added for change
+control: every 1900 carries `version` (the build that ran the command);
+`apply` and `rollback` carry `config_version` (the id of the version they
+recorded) and `config_sha256` (SHA-256 of that config), and `rollback` also
+`from_version` (the version rolled back to). `upgrade` and `upgrade_rollback`
+carry `from`, `to` and `sha256`. These fields name no account, so they stay
+in the hashed and none name modes.
+
+**1930 and 1931 fields.** 1930: `from` (build before), `to` (build installed
+after), `sha256` (hash of the new exe) and `reason`. 1931: `from`, `to`,
+`sha256`, `reason` and `detail`. For 1931, `from` is the build before the
+event, `to` is the build installed after it, and `sha256` is the hash of the
+build installed after it (absent when the installed path holds no exe). For
+an automatic rollback `from` is the new build that failed and `to` the build
+now installed, normally the old one. `detail` holds short codes only, comma
+separated: `copy_failed`, `hash_mismatch`, `snapshot_failed`, `stop_failed`,
+`swap_failed`, `start_failed`, `no_answer` (the service did not report a
+version in time), `wrong_version`, `failed` (other); then, if the rollback
+itself had trouble, `restore_failed`, `old_<code>` (the old build then failed
+too), `undo_<code>` and `undo_failed`, `exe_missing`; and `manual` for
+`upgrade --rollback`, with `snapshot_restored` added to its 1900. Error text
+and paths go to the console only, never to an event.
 
 The email digest (counts, report-only lists, coverage gaps, store age, age of
 the last nightly audit) goes out
@@ -470,6 +501,11 @@ Under `C:\ProgramData\adhibp\`:
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |
 | `admin\apply.db` | What `apply` created or adopted, for `plan` and `uninstall --plan`. Administrators and SYSTEM only. If it is lost, `plan` re-adopts the ledger files that pass the trust checks (see `--reset-ledger`). |
+| `admin\apply.db` (tables `config_versions`, `admin_actions`) | Also holds the config history: every config version `apply` or `rollback` recorded (with the exact YAML) and a record of each admin action. `history`, `diff`, `show` and `rollback` read them. Only recording a config version (`apply`, `rollback`, `plan`'s baseline) adds these tables to an older `apply.db`; reading history and noting admin actions never change its schema, so admin actions before the first such record are in event 1900 only. |
+| `admin\upgrade-<version>\` | Copy of `apply.db`, `state.db`, `audit.db` (with any `-wal`/`-shm`) and `adhibp.yaml` taken by `upgrade` while the services were stopped, named for the build it replaced. Administrators only. |
+| `admin\rollback-<version>\` | The state in place before `upgrade --rollback --restore-snapshot` replaced it, named for the build that was installed. |
+| `adhibp.exe.prev` | In the install folder: the build `upgrade` replaced (or `upgrade --rollback` swapped out). |
+| `adhibp.exe.new` | In the install folder, transient: the verified copy `upgrade` stages before the swap. A stale one is replaced by the next upgrade. |
 | `hashes\<version>\` | `ntlm.bin`, `index.bin`, `manifest.json`; `hashes\current` points at the live one and the previous version is kept. |
 | `reports\` | One JSON lines file per audit run. Account names only. |
 | `events\audit\` | The audit's events as JSON lines; the sync relays alerts from it by email. |
@@ -586,8 +622,14 @@ build trust before you enforce.
 ```
 go test ./... -count=1
 go vet ./...
-GOOS=windows go build -o adhibp.exe ./cmd/adhibp
+make windows
 ```
+
+`make windows` stamps the version (from `git describe`, matching only
+`vX.Y.Z` tags), commit and build date into `adhibp.exe`. Tag the release
+commit first, for example `git tag v2.1.0`, then run `make windows`; a commit
+after the tag builds as `v2.1.0-3-g<commit>`. With no such tag the build is
+stamped `dev`, and `upgrade` refuses it without `--allow-dev`.
 
 The module is `github.com/litobro/ad-hibp-audit`. The binary is `adhibp`.
 
