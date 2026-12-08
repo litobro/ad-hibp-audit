@@ -8,6 +8,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -151,7 +152,7 @@ func TestRollbackNoHistory(t *testing.T) {
 func TestRollbackApplyFailureKeepsFileAndEmitsPartial(t *testing.T) {
 	h, v1 := twoVersions(t)
 	h.e.openAdmin = func(context.Context, string, string) (ad.Admin, error) {
-		return failUpdate{h.adm}, nil
+		return failUpdate{Admin: h.adm}, nil
 	}
 	if code := h.rollback("", "1", "--yes", "-m", "x"); code != 1 {
 		t.Fatalf("exit %d", code)
@@ -172,6 +173,36 @@ func TestRollbackApplyFailureKeepsFileAndEmitsPartial(t *testing.T) {
 }
 
 // failUpdate makes every PSO update fail, as a permission error would.
-type failUpdate struct{ ad.Admin }
+type failUpdate struct {
+	ad.Admin
+	err error
+}
 
-func (failUpdate) UpdatePSO(context.Context, string, ad.PSOSettings) error { return os.ErrPermission }
+func (f failUpdate) UpdatePSO(context.Context, string, ad.PSOSettings) error {
+	if f.err != nil {
+		return f.err
+	}
+	return os.ErrPermission
+}
+
+// A stale-plan error raised while changes run is not "nothing changed": the
+// file keeps version N and the 1900 says partial.
+func TestRollbackMidRunStaleErrorKeepsFile(t *testing.T) {
+	h, v1 := twoVersions(t)
+	h.e.openAdmin = func(context.Context, string, string) (ad.Admin, error) {
+		return failUpdate{h.adm, plan.ErrStalePlan}, nil
+	}
+	if code := h.rollback("", "1", "--yes", "-m", "x"); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if string(h.configBytes()) != string(v1) {
+		t.Fatal("file must hold version 1")
+	}
+	if strings.Contains(h.err.String(), "nothing applied") {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["action"] != "rollback" || ev.Fields["outcome"] != "partial" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+}

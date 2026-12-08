@@ -85,8 +85,7 @@ func runApply(args []string, e *env) int {
 	// p says whether this apply discards service data files.
 	resets := len(p.ResetsLedger()) > 0
 	if err := plan.ApplyWith(ctx, p, cfg, hash, adm, reg, host, opts); err != nil {
-		if !errors.Is(err, plan.ErrStalePlan) && !errors.Is(err, plan.ErrUntrustedRegistry) && !errors.Is(err, plan.ErrRegistryUnusable) &&
-			!errors.Is(err, plan.ErrLedgerReset) {
+		if errors.As(err, new(*plan.ExecError)) {
 			// Changes may already have been made before the failure.
 			e.adminAction("apply", reason, "outcome", "partial")
 			if resets {

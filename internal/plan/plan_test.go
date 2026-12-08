@@ -937,3 +937,34 @@ func TestSummaryMatchesRender(t *testing.T) {
 		t.Fatal("empty plan has a summary")
 	}
 }
+
+// failReg fails every registration with err, as a distrusted registry would
+// after earlier changes ran.
+type failReg struct {
+	*memReg
+	err error
+}
+
+func (r failReg) Register(string, string, ad.GUID, bool) error { return r.err }
+
+func TestApplyExecErrorMarksMidRunFailures(t *testing.T) {
+	e := newEnv(t)
+	p := e.build(t)
+	reg := failReg{e.reg.(*memReg), ErrStalePlan}
+	err := Apply(context.Background(), p, e.cfg, e.hash, e.ad, reg, e.host)
+	if !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("err = %v", err)
+	}
+	var xe *ExecError
+	if !errors.As(err, &xe) {
+		t.Fatalf("mid-run stale error is not an *ExecError: %v", err)
+	}
+
+	// Refused before any change: not an ExecError.
+	e2 := newEnv(t)
+	p2 := e2.build(t)
+	err = Apply(context.Background(), p2, e2.cfg, "different-hash", e2.ad, e2.reg, e2.host)
+	if !errors.Is(err, ErrStalePlan) || errors.As(err, &xe) {
+		t.Fatalf("pre-run err = %v (ExecError=%v)", err, errors.As(err, &xe))
+	}
+}

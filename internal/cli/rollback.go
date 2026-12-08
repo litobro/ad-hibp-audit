@@ -151,8 +151,7 @@ func runRollback(args []string, e *env) int {
 		}
 	}
 	if err := plan.ApplyWith(ctx, p, cfg, hash, adm, reg, host, opts); err != nil {
-		if errors.Is(err, plan.ErrStalePlan) || errors.Is(err, plan.ErrUntrustedRegistry) ||
-			errors.Is(err, plan.ErrRegistryUnusable) || errors.Is(err, plan.ErrLedgerReset) {
+		if !errors.As(err, new(*plan.ExecError)) {
 			return restore(hintRegistry(err))
 		}
 		// Changes may already have been made: the objects may match
