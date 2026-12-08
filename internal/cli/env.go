@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/cli/wizard"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
@@ -61,6 +62,9 @@ type env struct {
 	isTTY func() bool
 	// wizard asks the questions of `init` interactively, filling o.
 	wizard func(o *initOptions, in io.Reader, out io.Writer) error
+	// modWizard asks the questions of `init --modify`; validate checks one
+	// answer (the real wizard shows its error and asks again).
+	modWizard func(fields []wizard.Field, validate func(key, value string) error, in io.Reader, out io.Writer) ([]wizard.Field, error)
 }
 
 // defaultEnv wires the production implementations.
@@ -80,6 +84,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 		startAudit:  startAuditService,
 		isTTY:       stdinIsTTY,
 		wizard:      runWizard,
+		modWizard:   runModWizard,
 		startSync:   startSyncService,
 		restartSync: restartSyncService,
 		sleep:       time.Sleep,
