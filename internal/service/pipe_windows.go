@@ -138,10 +138,16 @@ func serveInstance(ctx context.Context, ph windows.Handle, h *Handler, logf func
 	}
 	defer windows.CloseHandle(ev)
 	for ctx.Err() == nil {
-		ov := windows.Overlapped{HEvent: ev}
-		err := windows.ConnectNamedPipe(ph, &ov)
+		op := newIOOp(ev, nil)
+		err := windows.ConnectNamedPipe(ph, op.ov)
 		if errors.Is(err, windows.ERROR_IO_PENDING) {
-			_, err = waitIO(ctx, ph, &ov, time.Time{})
+			_, err = waitIO(ctx, ph, op, time.Time{})
+		} else {
+			op.release()
+		}
+		if errors.Is(err, errIOStuck) {
+			logf("status pipe: a cancelled connect did not complete; this instance stops serving")
+			return
 		}
 		if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
 			if ctx.Err() != nil {
@@ -249,12 +255,7 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 	if !time.Now().Before(c.deadline) {
 		return 0, errPipeTimeout
 	}
-	var n uint32
-	ov := windows.Overlapped{HEvent: c.ev}
-	err := windows.ReadFile(c.h, p, &n, &ov)
-	if errors.Is(err, windows.ERROR_IO_PENDING) {
-		n, err = waitIO(c.ctx, c.h, &ov, c.deadline)
-	}
+	n, err := c.overlapped(p, func(op *ioOp) error { return windows.ReadFile(c.h, p, nil, op.ov) })
 	if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
 		return int(n), io.EOF
 	}
@@ -265,13 +266,21 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 	if !time.Now().Before(c.deadline) {
 		return 0, errPipeTimeout
 	}
-	var n uint32
-	ov := windows.Overlapped{HEvent: c.ev}
-	err := windows.WriteFile(c.h, p, &n, &ov)
-	if errors.Is(err, windows.ERROR_IO_PENDING) {
-		n, err = waitIO(c.ctx, c.h, &ov, c.deadline)
-	}
+	n, err := c.overlapped(p, func(op *ioOp) error { return windows.WriteFile(c.h, p, nil, op.ov) })
 	return int(n), err
+}
+
+// overlapped starts one read or write on a pinned OVERLAPPED and buffer and
+// waits for it. ReadFile and WriteFile get a nil byte count, as Windows
+// requires for overlapped I/O; the count comes from GetOverlappedResult.
+func (c *pipeConn) overlapped(p []byte, start func(*ioOp) error) (uint32, error) {
+	op := newIOOp(c.ev, p)
+	err := start(op)
+	if err == nil || errors.Is(err, windows.ERROR_IO_PENDING) {
+		return waitIO(c.ctx, c.h, op, c.deadline)
+	}
+	op.release()
+	return 0, err
 }
 
 // drain waits briefly for the client to close its end, so disconnecting does
@@ -291,21 +300,57 @@ func (c *pipeConn) drain() {
 	}
 }
 
+// errIOStuck reports an overlapped operation that did not complete within
+// ioCancelWait of being cancelled. Its OVERLAPPED and buffer stay pinned for
+// the life of the process, so the kernel can never write into reused memory.
+var errIOStuck = errors.New("overlapped I/O did not complete after cancel")
+
+const ioCancelWait = 5 * time.Second
+
+// ioOp is one overlapped operation. The OVERLAPPED and the data buffer are
+// pinned until the operation has completed: the kernel keeps their addresses
+// and writes to them asynchronously, so they must neither move (a goroutine
+// stack grows by being copied) nor be freed while the I/O is pending.
+// Stack-allocated OVERLAPPEDs made CancelIoEx miss the pending connect, and a
+// service stop then waited for it forever.
+type ioOp struct {
+	ov  *windows.Overlapped
+	pin runtime.Pinner
+}
+
+func newIOOp(ev windows.Handle, buf []byte) *ioOp {
+	op := &ioOp{ov: &windows.Overlapped{HEvent: ev}}
+	op.pin.Pin(op.ov)
+	if len(buf) > 0 {
+		op.pin.Pin(&buf[0])
+	}
+	return op
+}
+
+// release unpins once the kernel is done with the operation.
+func (op *ioOp) release() { op.pin.Unpin() }
+
 // waitIO waits for a pending overlapped operation until deadline (zero: no
-// limit) or ctx is done, cancelling the operation in that case.
-func waitIO(ctx context.Context, h windows.Handle, ov *windows.Overlapped, deadline time.Time) (uint32, error) {
+// limit) or ctx is done. Then it cancels every I/O on the handle and waits at
+// most ioCancelWait for the cancellation to complete; if it does not, it
+// returns errIOStuck and leaves op pinned (deliberately never released).
+func waitIO(ctx context.Context, h windows.Handle, op *ioOp, deadline time.Time) (uint32, error) {
 	for {
-		ev, err := windows.WaitForSingleObject(ov.HEvent, 250)
+		ev, err := windows.WaitForSingleObject(op.ov.HEvent, 250)
 		if err != nil {
-			return 0, err
+			return 0, err // op stays pinned: its state is unknown
 		}
 		if ev == windows.WAIT_OBJECT_0 {
 			break
 		}
 		if ctx.Err() != nil || (!deadline.IsZero() && time.Now().After(deadline)) {
-			_ = windows.CancelIoEx(h, ov)
+			_ = windows.CancelIoEx(h, nil)
+			if w, err := windows.WaitForSingleObject(op.ov.HEvent, uint32(ioCancelWait/time.Millisecond)); err != nil || w != windows.WAIT_OBJECT_0 {
+				return 0, errIOStuck
+			}
 			var n uint32
-			_ = windows.GetOverlappedResult(h, ov, &n, true)
+			_ = windows.GetOverlappedResult(h, op.ov, &n, false)
+			op.release()
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
@@ -313,7 +358,8 @@ func waitIO(ctx context.Context, h windows.Handle, ov *windows.Overlapped, deadl
 		}
 	}
 	var n uint32
-	err := windows.GetOverlappedResult(h, ov, &n, false)
+	err := windows.GetOverlappedResult(h, op.ov, &n, false)
+	op.release()
 	return n, err
 }
 
