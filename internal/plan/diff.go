@@ -985,11 +985,6 @@ func (df *differ) aces() error {
 			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChanges},
 		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "DS-Replication-Get-Changes-All",
 			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChangesAll},
-		// Needed to write pwdLastSet = -1 (start the grace period). It only
-		// takes effect where the audit can also write pwdLastSet, which is
-		// the delegated scope OUs below.
-		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "Unexpire-Password",
-			Mask: ad.RightDSControlAccess, ObjectType: ad.RightUnexpirePassword},
 	}
 	for _, g := range df.m.Shadow {
 		specs = append(specs, ACESpec{TargetDN: df.groupDN[strings.ToLower(g)], TargetName: "group " + g, Trustee: sync.SAM,
@@ -1000,6 +995,10 @@ func (df *differ) aces() error {
 	for _, t := range df.m.PwdTargets {
 		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "write pwdLastSet on descendant users",
 			Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true})
+		// pwdLastSet = -1 (after 0) restarts the password clock; AD checks
+		// Unexpire-Password on the user being modified.
+		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "unexpire password on descendant users",
+			Mask: ad.RightDSControlAccess, ObjectType: ad.RightUnexpirePassword, InheritUsers: true})
 	}
 	for _, a := range specs {
 		sid := df.sids[strings.ToLower(a.Trustee)]

@@ -499,9 +499,17 @@ func (d *ldapDir) SetPwdLastSetNow(ctx context.Context, user GUID) error {
 	if err != nil {
 		return err
 	}
-	req := ldap.NewModifyRequest(dn, nil)
-	req.Replace("pwdLastSet", []string{"-1"})
-	return mapErr(d.conn.Modify(req))
+	zero := ldap.NewModifyRequest(dn, nil)
+	zero.Replace("pwdLastSet", []string{"0"})
+	if err := mapErr(d.conn.Modify(zero)); err != nil {
+		return err
+	}
+	now := ldap.NewModifyRequest(dn, nil)
+	now.Replace("pwdLastSet", []string{"-1"}) // needs Unexpire-Password on the user
+	if err := mapErr(d.conn.Modify(now)); err != nil {
+		return fmt.Errorf("%w: %v", ErrUnexpireFailed, err)
+	}
+	return nil
 }
 
 func (d *ldapDir) ExpirePasswordNow(ctx context.Context, user GUID) error {

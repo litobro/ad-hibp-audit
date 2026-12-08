@@ -19,6 +19,7 @@ type Fake struct {
 	ous         map[string]GUID       // key: lowercased DN
 	failAfter   int                   // entries a search may stream before failing; -1 = never fail
 	denyPwd     map[GUID]bool
+	denyUnexp   map[GUID]bool
 	managedPw   map[string][]byte
 	pdc         string
 	nextGroupID byte
@@ -39,7 +40,7 @@ var _ Directory = (*Fake)(nil)
 func NewFake() *Fake {
 	return &Fake{
 		users: map[GUID]*User{}, groups: map[string]*fakeGroup{}, ous: map[string]GUID{},
-		failAfter: -1, denyPwd: map[GUID]bool{}, managedPw: map[string][]byte{},
+		failAfter: -1, denyPwd: map[GUID]bool{}, denyUnexp: map[GUID]bool{}, managedPw: map[string][]byte{},
 		pdc: "dc1.corp.contoso.com",
 	}
 }
@@ -135,6 +136,10 @@ func (f *Fake) DenyPwdLastSet(g GUID) { f.mu.Lock(); f.denyPwd[g] = true; f.mu.U
 
 // AllowPwdLastSet undoes DenyPwdLastSet.
 func (f *Fake) AllowPwdLastSet(g GUID) { f.mu.Lock(); delete(f.denyPwd, g); f.mu.Unlock() }
+
+// DenyUnexpire makes SetPwdLastSetNow write 0 and then fail the -1, as AD
+// does for a caller without Unexpire-Password on the user.
+func (f *Fake) DenyUnexpire(g GUID) { f.mu.Lock(); f.denyUnexp[g] = true; f.mu.Unlock() }
 
 // checkSearch applies the injected paging failure to a result of n entries. Caller holds mu.
 func (f *Fake) checkSearch(n int) error {
@@ -326,6 +331,11 @@ func (f *Fake) SetPwdLastSetNow(_ context.Context, g GUID) error {
 	u, ok := f.users[g]
 	if !ok {
 		return ErrNotFound
+	}
+	if f.denyUnexp[g] {
+		u.PwdLastSet = 0
+		f.Calls = append(f.Calls, "pwdlastset0")
+		return ErrUnexpireFailed
 	}
 	u.PwdLastSet = time.Now().UnixNano()/100 + 116444736000000000
 	f.Calls = append(f.Calls, "pwdlastset")

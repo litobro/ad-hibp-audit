@@ -203,7 +203,7 @@ Requirements:
 
    One Allow entry must come back (`1131f6ad-…` is
    *DS-Replication-Get-Changes-All*; `1131f6aa-…`, *Get-Changes*, must be
-   there too). The domain head must also grant the audit gMSA *Unexpire Password* (`ccc2dc7d-…`); without it every flag fails with 1107 `reset_denied` (AD answers INSUFF_ACCESS_RIGHTS to `pwdLastSet = -1`).
+   there too). The scope OUs must also grant the audit gMSA *Unexpire Password* (`ccc2dc7d-…`) inherited to user objects, next to the `pwdLastSet` write; without it a flag leaves the password expired and raises 1107 `unexpire_failed`.
 7. Prove the replication-right alert, against these test accounts only and
    still in report-only (or in a lab). With your change approval and a Domain
    Admin, remove that one Allow entry for the test audit gMSA, wait for AD
@@ -399,7 +399,7 @@ Requirements:
    flagged with a deadline, and event 1100 is in the Application log.
 4. Check the directory:
    - the user is in the rotate group;
-   - `pwdLastSet` is not 0 (the tool wrote -1, and Windows turned it into the
+   - `pwdLastSet` is not 0 (the tool wrote 0 then -1, and Windows turned it into the
      current time);
    - `msDS-UserPasswordExpiryTimeComputed` equals the flag time plus
      `grace_days`. Convert it with `[datetime]::FromFileTime(...)`.

@@ -2132,3 +2132,33 @@ func TestRunPrivilegedRepeatNoGrace(t *testing.T) {
 		t.Fatalf("writes after the repeat was expired: %v", e.dir.Calls)
 	}
 }
+
+// A flag restarts the password clock with two writes, pwdLastSet = 0 then
+// -1 (AD ignores -1 on a password that is not expired). If the second write
+// is refused, the account is left at 0, must change at next sign-in: it is
+// still flagged and put in the rotate group, the flag records an immediate
+// expiry, and 1107 unexpire_failed is raised at alert severity.
+func TestRunUnexpireRefusedLeavesMustChange(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.markBacklogDone()
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.DenyUnexpire(u.GUID)
+	e.mustRun(Nightly)
+	if !e.members()[u.GUID] {
+		t.Fatalf("not added to the rotate group: calls %v", e.dir.Calls)
+	}
+	f := e.flagOf(u.GUID)
+	if f == nil || f.Status != state.StatusFlagged || !f.ExpiresAt.Equal(f.FlaggedAt) {
+		t.Fatalf("flag %+v, want flagged with immediate expiry", f)
+	}
+	var alerted bool
+	for _, ev := range e.bus.byID(events.EvEnforceFailed) {
+		if ev.Fields["reason"] == "unexpire_failed" && ev.Severity >= 7 {
+			alerted = true
+		}
+	}
+	if !alerted {
+		t.Fatalf("no 1107 unexpire_failed alert")
+	}
+}

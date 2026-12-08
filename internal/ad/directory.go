@@ -34,6 +34,9 @@ var (
 	ErrNotFound = errors.New("ad: object not found")
 	// ErrAccessDenied means the bound identity lacks rights (LDAP insufficientAccessRights).
 	ErrAccessDenied = errors.New("ad: access denied")
+	// ErrUnexpireFailed: pwdLastSet was set to 0 but the following -1 was
+	// refused, so the password is expired (must change at next sign-in).
+	ErrUnexpireFailed = errors.New("ad: password expired, but restarting its clock failed")
 	// ErrAmbiguous means a lookup that must match one object matched several.
 	ErrAmbiguous = errors.New("ad: more than one object matched")
 )
@@ -69,7 +72,11 @@ type Directory interface {
 	// AddMembers and RemoveMembers write in batches of 500.
 	AddMembers(ctx context.Context, groupDN string, users []GUID) error
 	RemoveMembers(ctx context.Context, groupDN string, users []GUID) error
-	// SetPwdLastSetNow writes pwdLastSet = -1.
+	// SetPwdLastSetNow restarts the password clock: it writes pwdLastSet = 0
+	// and then -1, which AD turns into the current time (a lone -1 on a
+	// password that is not expired is ignored). If the first write fails
+	// nothing changed; if the second fails the password is left expired
+	// (must change at next sign-in) and the error wraps ErrUnexpireFailed.
 	SetPwdLastSetNow(ctx context.Context, user GUID) error
 	// ExpirePasswordNow writes pwdLastSet = 0: the password has expired and
 	// must be changed at next logon.

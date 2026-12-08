@@ -8,14 +8,14 @@
        Log on as a service
   5. remove eventsource adhibp
        unregister the Application log source
-  6. remove ace write pwdLastSet on descendant users on OU=Staff,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
+  6. remove ace unexpire password on descendant users on OU=Staff,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
        remove the ACE from objectGUID 000002a0-0000-0000-0000-000000000000
-  7. remove ace write member on CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
+  7. remove ace write pwdLastSet on descendant users on OU=Staff,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
+       remove the ACE from objectGUID 000002a0-0000-0000-0000-000000000000
+  8. remove ace write member on CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
        remove the ACE from objectGUID 000001f0-0000-0000-0000-000000000000
-  8. remove ace write member on CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com for gmsa-hibp-sync$ [DA]
+  9. remove ace write member on CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com for gmsa-hibp-sync$ [DA]
        remove the ACE from objectGUID 000002f0-0000-0000-0000-000000000000
-  9. remove ace Unexpire-Password on DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
-       remove the ACE from objectGUID 000001a0-0000-0000-0000-000000000000
  10. remove ace DS-Replication-Get-Changes-All on DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
        remove the ACE from objectGUID 000001a0-0000-0000-0000-000000000000
  11. remove ace DS-Replication-Get-Changes on DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]

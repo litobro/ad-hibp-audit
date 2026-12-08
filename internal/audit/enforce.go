@@ -319,8 +319,18 @@ func (r *runner) enforceFlag(a *account) error {
 	now := r.now()
 	flaggedAt, expires := now, now // NoReset: already must-change
 
+	unexpireFailed := false
 	if !a.dec.NoReset {
-		if err := r.d.Dir.SetPwdLastSetNow(r.ctx, g); err != nil {
+		err := r.d.Dir.SetPwdLastSetNow(r.ctx, g)
+		if errors.Is(err, ad.ErrUnexpireFailed) {
+			// pwdLastSet is 0: the password is already expired, which is
+			// stricter than the grace period. Keep going so the account is
+			// still in the rotate group and on record, and raise an alert.
+			r.logf("audit: %s: unexpire_failed: %v", guidHex(g), err)
+			unexpireFailed = true
+			err = nil
+		}
+		if err != nil {
 			code := "reset_failed"
 			if errors.Is(err, ad.ErrAccessDenied) {
 				code = "reset_denied"
@@ -331,15 +341,17 @@ func (r *runner) enforceFlag(a *account) error {
 			r.logf("audit: %s: %s: %v", guidHex(g), code, err)
 			return r.enforceFailed(a, orig, code)
 		}
-		u, err := r.d.Dir.ReadUser(r.ctx, g)
-		if err != nil || u.PwdLastSet <= 0 {
-			r.ldapErr = true
-			r.sum.Errors++
-			r.logf("audit: %s: readback_failed: %v", guidHex(g), err)
-			return r.enforceFailed(a, orig, "readback_failed")
+		if !unexpireFailed {
+			u, err := r.d.Dir.ReadUser(r.ctx, g)
+			if err != nil || u.PwdLastSet <= 0 {
+				r.ldapErr = true
+				r.sum.Errors++
+				r.logf("audit: %s: readback_failed: %v", guidHex(g), err)
+				return r.enforceFailed(a, orig, "readback_failed")
+			}
+			flaggedAt = fileTimeToTime(u.PwdLastSet)
+			expires = flaggedAt.Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
 		}
-		flaggedAt = fileTimeToTime(u.PwdLastSet)
-		expires = flaggedAt.Add(time.Duration(r.d.Dom.Audit.GraceDays) * 24 * time.Hour)
 	}
 
 	if err := r.d.Dir.AddMembers(r.ctx, r.d.RotateGroupDN, []ad.GUID{g}); err != nil {
@@ -356,6 +368,12 @@ func (r *runner) enforceFlag(a *account) error {
 	a.outcome = outApplied
 	r.sum.Flagged++
 	r.emitFlagged(a, f, evFlagged, nil)
+	if unexpireFailed {
+		r.emit(events.EvEnforceFailed, max(a.dec.Severity, alertSeverity), map[string]string{
+			"user": a.user.SAM, "objectGUID": guidHex(g), "reason": "unexpire_failed", "outcome": "expired_now",
+			"action": actionCode(a.dec.Action), "mode": r.eventMode(true), "run_id": r.runID,
+		})
+	}
 	return nil
 }
 
