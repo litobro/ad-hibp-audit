@@ -827,16 +827,33 @@ func (df *differ) countExpiry(role string, p config.PSO, cur *ad.PSOInfo) {
 			df.expiry = append(df.expiry, fmt.Sprintf("could not count the passwords the %s PSO would expire at once (members of %s): %v", role, p.Group, err))
 			return
 		}
-		n := 0
+		// A password already past the current max age expired before
+		// apply; only those between the two limits expire because of it.
+		var oldAge time.Duration
+		if cur != nil {
+			oldAge = cur.Settings.MaxAge
+		}
+		oldCutoff := df.now().Add(-oldAge)
+		expired := func(u ad.User) bool {
+			return oldAge > 0 && !u.PwdNeverExpires && u.PwdLastSet > 0 && !fileTime(u.PwdLastSet).After(oldCutoff)
+		}
+		n, already := 0, 0
 		for _, u := range users {
 			members[u.GUID] = true
-			if stale(u) {
+			switch {
+			case expired(u):
+				already++
+			case stale(u):
 				n++
 			}
 		}
-		if lowered := cur == nil || cur.Settings.MaxAge == 0 || cur.Settings.MaxAge > maxAge; lowered && n > 0 {
-			df.expiry = append(df.expiry, fmt.Sprintf("%d passwords of current members of %s will expire at once when apply sets the %s PSO's maximum password age to %s (their pwdLastSet is older than that)",
-				n, p.Group, role, fmtDur(maxAge, "never")))
+		if lowered := oldAge == 0 || oldAge > maxAge; lowered && n > 0 {
+			msg := fmt.Sprintf("%d passwords of current members of %s will expire at once when apply sets the %s PSO's maximum password age to %s (their pwdLastSet is older than that)",
+				n, p.Group, role, fmtDur(maxAge, "never"))
+			if already > 0 {
+				msg += fmt.Sprintf("; %d more had already expired under the current maximum age (%s)", already, fmtDur(oldAge, "never"))
+			}
+			df.expiry = append(df.expiry, msg)
 		}
 	}
 	if role != "baseline" {

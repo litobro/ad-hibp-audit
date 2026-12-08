@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/oiweiwei/go-msrpc/dcerpc"
@@ -102,6 +103,13 @@ func toDTYPGUID(g ad.GUID) *dtyp.GUID {
 // replicator's security context (not go-msrpc's process-global registry), so
 // several replicators can coexist without picking up each other's credentials.
 // The replicator's lifetime is independent of ctx; ctx only bounds Open itself.
+// networkTimeout is how long go-msrpc waits for each packet of a reply
+// before it gives up and closes the connection (its default is 10 s). A DC
+// under load can pause longer than that on one GetNCChanges; a pause up to
+// this long no longer costs the connection, and a longer one is handled by
+// Pool, which reopens the connection and retries.
+const networkTimeout = 30 * time.Second
+
 func Open(ctx context.Context, server, realm, principal string, aes256 [32]byte) (Replicator, error) {
 	kc, err := newKRB5Config(server, realm)
 	if err != nil {
@@ -127,7 +135,8 @@ func Open(ctx context.Context, server, realm, principal string, aes256 [32]byte)
 	defer ocancel()
 
 	conn, err := dcerpc.Dial(sctx, "ncacn_ip_tcp:"+server,
-		epm.EndpointMapper(sctx, net.JoinHostPort(server, "135"), dcerpc.WithInsecure()))
+		epm.EndpointMapper(sctx, net.JoinHostPort(server, "135"), dcerpc.WithInsecure(), dcerpc.WithTimeout(networkTimeout)),
+		dcerpc.WithTimeout(networkTimeout))
 	if err != nil {
 		return fail(fmt.Errorf("drsr: dial %s: %w", server, err))
 	}

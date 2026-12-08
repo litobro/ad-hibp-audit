@@ -7,12 +7,14 @@ import (
 	"net"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 )
 
-// maxReopensPerMember bounds how often one pool slot replaces a broken
-// connection in a run. Past it the slot is dropped.
+// maxReopensPerMember bounds how often in a row one pool slot replaces a
+// broken connection (a successful call resets the count). Past it the slot
+// is dropped.
 const maxReopensPerMember = 2
 
 // ErrNoConnection is returned when every connection of a pool has broken
@@ -79,7 +81,10 @@ func (p *Pool) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (Result, er
 		return Result{}, ctx.Err()
 	}
 	res, err := r.NTHash(ctx, g, out)
-	if err == nil || ctx.Err() != nil || !IsTransportError(err) {
+	if err == nil || callerDone(ctx) || !IsTransportError(err) {
+		if err == nil {
+			p.answered(r)
+		}
 		p.idle <- r
 		return res, err
 	}
@@ -91,7 +96,10 @@ func (p *Pool) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (Result, er
 		return res, err
 	}
 	res, err = nr.NTHash(ctx, g, out)
-	if err != nil && ctx.Err() == nil && IsTransportError(err) {
+	if err == nil {
+		p.answered(nr)
+	}
+	if err != nil && !callerDone(ctx) && IsTransportError(err) {
 		if nn := p.replace(ctx, nr); nn != nil {
 			p.idle <- nn
 		}
@@ -99,6 +107,27 @@ func (p *Pool) NTHash(ctx context.Context, g ad.GUID, out *[16]byte) (Result, er
 	}
 	p.idle <- nr
 	return res, err
+}
+
+// answered resets a member's reopen count: the budget bounds consecutive
+// breaks, so a connection that answers again earns it back. Without this,
+// a few accounts that always stall would drain every slot over a long run.
+func (p *Pool) answered(r Replicator) {
+	p.mu.Lock()
+	delete(p.reopens, r)
+	p.mu.Unlock()
+}
+
+// callerDone reports whether ctx is finished or its deadline has passed.
+// The deadline check covers the moment between a call's own timer for that
+// deadline firing and ctx recording it: such an error is the caller's, not
+// a broken connection's.
+func callerDone(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	d, ok := ctx.Deadline()
+	return ok && !time.Now().Before(d)
 }
 
 // replace closes a broken member and opens its successor, or drops the
@@ -145,9 +174,17 @@ func (p *Pool) Close() error {
 // IsTransportError reports whether err means the connection itself failed
 // (closed, reset, timed out, cut short) rather than the DC answering with
 // an error, such as access denied. A cancelled context is not one.
+//
+// context.DeadlineExceeded is one: go-msrpc reports a DC that does not
+// answer within its network timeout as its own DeadlineExceeded and closes
+// the connection. Callers must check their own context first (Pool does),
+// so a deadline that is the caller's never reaches this function.
 func IsTransportError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 	var ne net.Error
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||

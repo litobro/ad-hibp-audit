@@ -2,6 +2,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,54 @@ func TestRotateMassExpiryWarning(t *testing.T) {
 			got := hasWarning(p.ExpiryWarnings, "1 passwords of current members of PSO-Rotate will expire at once")
 			if got != tc.want {
 				t.Fatalf("warning %t, want %t: %q", got, tc.want, p.ExpiryWarnings)
+			}
+		})
+	}
+}
+
+// TestRotateExpiryWarningSeparatesAlreadyExpired: when the max age is
+// lowered from one limit to another, passwords already past the current
+// limit have expired before apply; only those between the two limits expire
+// because of it. The warning counts those, and names the others apart.
+func TestRotateExpiryWarningSeparatesAlreadyExpired(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ages    []int
+		want    string
+		already string
+	}{
+		{"some newly", []int{30, 17, 3}, "1 passwords of current members of PSO-Rotate will expire at once", "1 more had already expired under the current maximum age (20d)"},
+		{"none newly", []int{30, 40, 3}, "", ""},
+		{"none already", []int{17, 3}, "1 passwords of current members of PSO-Rotate will expire at once", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			grp := "CN=PSO-Rotate," + usersCN
+			e.ad.AddGroupNamed("PSO-Rotate", usersCN)
+			for i, age := range tc.ages {
+				n := byte(i + 1)
+				e.ad.AddUser(ad.User{GUID: userGUID(n), SAM: fmt.Sprintf("u%d", n), DN: fmt.Sprintf("CN=u%d,%s", n, staffOU), Enabled: true, PwdLastSet: daysAgo(age)})
+				e.ad.AddMember(grp, userGUID(n))
+			}
+			_, rot := e.cfg.Domains[0].ResolvedPolicies()
+			s := psoSettings(rot)
+			s.MaxAge = 20 * 24 * time.Hour
+			e.ad.AddPSO("PSO-Rotate", s, grp)
+			p := e.build(t)
+			if tc.want == "" {
+				if hasWarning(p.ExpiryWarnings, "PSO-Rotate") {
+					t.Fatalf("no password newly expires, but: %q", p.ExpiryWarnings)
+				}
+				return
+			}
+			if tc.already == "" {
+				if !hasWarning(p.ExpiryWarnings, tc.want) || hasWarning(p.ExpiryWarnings, "already expired") {
+					t.Fatalf("want %q without an already-expired count in %q", tc.want, p.ExpiryWarnings)
+				}
+				return
+			}
+			if !hasWarning(p.ExpiryWarnings, tc.want) || !hasWarning(p.ExpiryWarnings, tc.already) {
+				t.Fatalf("want %q and %q in %q", tc.want, tc.already, p.ExpiryWarnings)
 			}
 		})
 	}
