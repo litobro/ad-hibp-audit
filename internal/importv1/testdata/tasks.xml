@@ -3,9 +3,9 @@
   <RegistrationInfo><URI>\Shadow Users</URI></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>CORP\svc-hibp$</UserId><LogonType>Password</LogonType></Principal></Principals>
   <Actions Context="Author">
-    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Sales,OU=Users and Groups,DC=corp,DC=contoso,DC=com' -group 'hibp-users' -filter 'enabled -eq $true'</Arguments></Exec>
-    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Finance,OU=Users and Groups,DC=corp,DC=contoso,DC=com' -group 'hibp-users' -filter 'enabled -eq $true'</Arguments></Exec>
-    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Field Ops,OU=Users and Groups,DC=corp,DC=contoso,DC=com' -group 'hibp-users' -filter 'enabled -eq $true'</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Sales,OU=Staff,DC=corp,DC=contoso,DC=com' -group 'breach-watch' -filter 'enabled -eq $true'</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Finance,OU=Staff,DC=corp,DC=contoso,DC=com' -group 'breach-watch' -filter 'enabled -eq $true'</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\ShadowUsers.ps1 -ou 'OU=users,OU=Field Ops,OU=Staff,DC=corp,DC=contoso,DC=com' -group 'breach-watch' -filter 'enabled -eq $true'</Arguments></Exec>
   </Actions>
 </Task>
 <?xml version="1.0" encoding="UTF-16"?>
@@ -13,7 +13,7 @@
   <RegistrationInfo><URI>\Unshadow Disabled Users</URI></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>CORP\svc-hibp$</UserId><LogonType>Password</LogonType></Principal></Principals>
   <Actions Context="Author">
-    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\UnshadowDisabledUsers.ps1 -group 'hibp-users'</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\UnshadowDisabledUsers.ps1 -group 'breach-watch'</Arguments></Exec>
   </Actions>
 </Task>
 <?xml version="1.0" encoding="UTF-16"?>
@@ -21,6 +21,6 @@
   <RegistrationInfo><URI>\Audit Passwords</URI></RegistrationInfo>
   <Principals><Principal id="Author"><UserId>CORP\svc-hibp$</UserId><LogonType>Password</LogonType></Principal></Principals>
   <Actions Context="Author">
-    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\Audit-Passwords.ps1 -group "hibp-users-rotate" -targetUserGroup 'CN=hibp-users,OU=Groups,OU=Users and Groups,DC=corp,DC=contoso,DC=com' -server "dc01.corp.contoso.com" -download "y"</Arguments></Exec>
+    <Exec><Command>powershell.exe</Command><Arguments>C:\scripts\Audit-Passwords.ps1 -group "breach-watch-rotate" -targetUserGroup 'CN=breach-watch,OU=Groups,OU=Staff,DC=corp,DC=contoso,DC=com' -server "dc01.corp.contoso.com" -download "y"</Arguments></Exec>
   </Actions>
 </Task>

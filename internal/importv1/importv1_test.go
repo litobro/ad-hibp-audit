@@ -15,11 +15,11 @@ import (
 )
 
 const (
-	ouSales   = "OU=users,OU=Sales,OU=Users and Groups,DC=corp,DC=contoso,DC=com"
-	ouFin     = "OU=users,OU=Finance,OU=Users and Groups,DC=corp,DC=contoso,DC=com"
-	ouField   = "OU=users,OU=Field Ops,OU=Users and Groups,DC=corp,DC=contoso,DC=com"
-	grpShadow = "CN=hibp-users,OU=Groups,OU=Users and Groups,DC=corp,DC=contoso,DC=com"
-	grpRotate = "CN=hibp-users-rotate,OU=Groups,OU=Users and Groups,DC=corp,DC=contoso,DC=com"
+	ouSales   = "OU=users,OU=Sales,OU=Staff,DC=corp,DC=contoso,DC=com"
+	ouFin     = "OU=users,OU=Finance,OU=Staff,DC=corp,DC=contoso,DC=com"
+	ouField   = "OU=users,OU=Field Ops,OU=Staff,DC=corp,DC=contoso,DC=com"
+	grpShadow = "CN=breach-watch,OU=Groups,OU=Staff,DC=corp,DC=contoso,DC=com"
+	grpRotate = "CN=breach-watch-rotate,OU=Groups,OU=Staff,DC=corp,DC=contoso,DC=com"
 	psoBase   = "CN=PSO-Baseline,CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com"
 	psoRot    = "CN=PSO-Rotate,CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com"
 )
@@ -59,7 +59,7 @@ func setup() (*ad.Fake, fakeRes, map[string]ad.GUID) {
 		g[dn] = d.AddGroup(dn)
 	}
 	return d, fakeRes{
-		groups: map[string]string{"hibp-users": grpShadow, "hibp-users-rotate": grpRotate},
+		groups: map[string]string{"breach-watch": grpShadow, "breach-watch-rotate": grpRotate},
 		psos:   map[string][]string{grpShadow: {psoBase}, grpRotate: {psoRot}},
 		prec:   map[string]int{psoBase: 20, psoRot: 10},
 	}, g
@@ -72,7 +72,7 @@ func TestParseShadowActions(t *testing.T) {
 	}
 	want := []string{ouSales, ouFin, ouField}
 	for i, a := range v.Shadow {
-		if a.OU != want[i] || a.Group != "hibp-users" || a.Filter != "enabled -eq $true" {
+		if a.OU != want[i] || a.Group != "breach-watch" || a.Filter != "enabled -eq $true" {
 			t.Errorf("action %d = %+v", i, a)
 		}
 	}
@@ -109,7 +109,7 @@ func TestParseAuditArgs(t *testing.T) {
 		t.Fatalf("audit actions = %d", len(v.Audit))
 	}
 	a := v.Audit[0]
-	if a.Group != "hibp-users-rotate" || a.TargetUserGroup != grpShadow || a.Server != "dc01.corp.contoso.com" || a.Download != "y" {
+	if a.Group != "breach-watch-rotate" || a.TargetUserGroup != grpShadow || a.Server != "dc01.corp.contoso.com" || a.Download != "y" {
 		t.Fatalf("audit = %+v", a)
 	}
 	r, err := Convert(context.Background(), v, nil, "PWAUDIT01$", Options{})
@@ -117,12 +117,12 @@ func TestParseAuditArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	dom := r.Config.Domain()
-	if dom.Policies.Rotate.Group != "hibp-users-rotate" ||
-		!reflect.DeepEqual(dom.Audit.Scope, []string{"hibp-users"}) ||
+	if dom.Policies.Rotate.Group != "breach-watch-rotate" ||
+		!reflect.DeepEqual(dom.Audit.Scope, []string{"breach-watch"}) ||
 		!reflect.DeepEqual(dom.DC.Fallbacks, []string{"dc01.corp.contoso.com"}) || dom.Name != "corp.contoso.com" {
 		t.Errorf("domain = %+v", dom)
 	}
-	if len(v.Unshadow) != 1 || v.Unshadow[0].Group != "hibp-users" {
+	if len(v.Unshadow) != 1 || v.Unshadow[0].Group != "breach-watch" {
 		t.Errorf("unshadow = %+v", v.Unshadow)
 	}
 }
@@ -135,8 +135,8 @@ func TestToConfigAdoptsByGUID(t *testing.T) {
 	}
 	want := []Adopt{
 		{KindOU, ouSales, g[ouSales]}, {KindOU, ouFin, g[ouFin]}, {KindOU, ouField, g[ouField]},
-		{KindGroup, "hibp-users", g[grpShadow]}, {KindPSO, "PSO-Baseline", g[psoBase]},
-		{KindGroup, "hibp-users-rotate", g[grpRotate]}, {KindPSO, "PSO-Rotate", g[psoRot]},
+		{KindGroup, "breach-watch", g[grpShadow]}, {KindPSO, "PSO-Baseline", g[psoBase]},
+		{KindGroup, "breach-watch-rotate", g[grpRotate]}, {KindPSO, "PSO-Rotate", g[psoRot]},
 	}
 	if !reflect.DeepEqual(r.Adopt, want) {
 		t.Errorf("adopt = %+v\nwant %+v", r.Adopt, want)

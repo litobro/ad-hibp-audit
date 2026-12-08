@@ -933,18 +933,16 @@ func TestUninstallPlanOnly(t *testing.T) {
 func TestImportV1WiresResolversAndDedupes(t *testing.T) {
 	h := newHarness(t)
 	realmDN := testDomainDN
-	for _, ou := range []string{"OU=Users and Groups," + realmDN} {
-		h.adm.AddOU(ou)
-	}
+	// OU=Staff itself is created by newHarness.
 	for _, d := range []string{"Sales", "Finance", "Field Ops"} {
-		h.adm.AddOU("OU=users,OU=" + d + ",OU=Users and Groups," + realmDN)
+		h.adm.AddOU("OU=users,OU=" + d + ",OU=Staff," + realmDN)
 	}
-	grp := h.adm.AddGroupNamed("hibp-users", realmDN)
-	h.adm.AddGroupNamed("hibp-users-rotate", realmDN)
+	grp := h.adm.AddGroupNamed("breach-watch", realmDN)
+	h.adm.AddGroupNamed("breach-watch-rotate", realmDN)
 	_ = grp
 	h.adm.AddPSO("PSO-Base-v1", ad.PSOSettings{Precedence: 25, MinLength: 17, History: 12, Complexity: true, MaxAge: 0,
-		LockoutThreshold: 5, LockoutDuration: 30 * time.Minute, LockoutWindow: 30 * time.Minute}, "CN=hibp-users,"+realmDN)
-	h.adm.AddPSO("PSO-Rot-v1", ad.PSOSettings{Precedence: 5, MinLength: 17, MaxAge: 14 * 24 * time.Hour}, "CN=hibp-users-rotate,"+realmDN)
+		LockoutThreshold: 5, LockoutDuration: 30 * time.Minute, LockoutWindow: 30 * time.Minute}, "CN=breach-watch,"+realmDN)
+	h.adm.AddPSO("PSO-Rot-v1", ad.PSOSettings{Precedence: 5, MinLength: 17, MaxAge: 14 * 24 * time.Hour}, "CN=breach-watch-rotate,"+realmDN)
 
 	task := filepath.Join("..", "importv1", "testdata", "tasks.xml")
 	if code := runImportV1(h.args("--host", "PWAUDIT01$", "-m", "migrating from v1", task), h.e); code != 0 {
@@ -962,7 +960,7 @@ func TestImportV1WiresResolversAndDedupes(t *testing.T) {
 		t.Fatal("not report-only")
 	}
 	out := h.out.String()
-	if !strings.Contains(out, "apply will adopt") || !strings.Contains(out, "adopt group hibp-users") || !strings.Contains(out, "adopt pso PSO-Base-v1") {
+	if !strings.Contains(out, "apply will adopt") || !strings.Contains(out, "adopt group breach-watch") || !strings.Contains(out, "adopt pso PSO-Base-v1") {
 		t.Fatalf("adoptions not listed:\n%s", out)
 	}
 	if !strings.Contains(out, "disable these v1 scheduled tasks") {
