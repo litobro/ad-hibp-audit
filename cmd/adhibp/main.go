@@ -36,6 +36,7 @@ var commands = map[string]subcommand{
 	"test":      cli.Test,
 	"unflag":    cli.Unflag,
 	"uninstall": cli.Uninstall,
+	"upgrade":   cli.Upgrade,
 	"version":   cmdVersion,
 }
 

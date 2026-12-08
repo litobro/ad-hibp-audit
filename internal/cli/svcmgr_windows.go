@@ -1,0 +1,115 @@
+//go:build windows
+
+package cli
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/litobro/ad-hibp-audit/internal/service"
+)
+
+// winSvcManager drives services through the SCM.
+type winSvcManager struct{}
+
+func newSvcManager() svcManager { return winSvcManager{} }
+
+// open connects to the SCM and opens name; done closes both.
+func openSvc(name string) (s *mgr.Service, done func(), err error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err = m.OpenService(name)
+	if err != nil {
+		m.Disconnect()
+		return nil, nil, fmt.Errorf("open %s: %w", name, err)
+	}
+	return s, func() { s.Close(); m.Disconnect() }, nil
+}
+
+func (winSvcManager) State(name string) (string, error) {
+	s, done, err := openSvc(name)
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	st, err := s.Query()
+	if err != nil {
+		return "", err
+	}
+	return stateName(st.State), nil
+}
+
+func stateName(s svc.State) string {
+	switch s {
+	case svc.Stopped:
+		return "stopped"
+	case svc.Running:
+		return "running"
+	}
+	return "pending"
+}
+
+func (winSvcManager) Stop(ctx context.Context, name string) error {
+	s, done, err := openSvc(name)
+	if err != nil {
+		return err
+	}
+	defer done()
+	st, err := s.Query()
+	if err != nil {
+		return err
+	}
+	if st.State == svc.Stopped {
+		return nil
+	}
+	if st.State != svc.StopPending {
+		if _, err := s.Control(svc.Stop); err != nil {
+			return fmt.Errorf("stop %s: %w", name, err)
+		}
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if st, err = s.Query(); err == nil && st.State == svc.Stopped {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s did not stop within 30 s", name)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func (winSvcManager) Start(ctx context.Context, name string) error { return startService(ctx, name) }
+
+func (winSvcManager) BinaryPath(name string) (string, error) {
+	s, done, err := openSvc(name)
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	c, err := s.Config()
+	if err != nil {
+		return "", err
+	}
+	p := exePath(c.BinaryPathName)
+	if p == "" {
+		return "", fmt.Errorf("%s has no binary path", name)
+	}
+	return p, nil
+}
+
+// restartSyncService restarts adhibp-sync only if it is running: it stops
+// it, waits up to 30 s for Stopped, then starts it. A stopped service is
+// left stopped (restarted is false).
+func restartSyncService(ctx context.Context) (restarted bool, err error) {
+	return restartVia(ctx, winSvcManager{}, service.SyncServiceName)
+}

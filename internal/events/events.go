@@ -38,6 +38,9 @@ const (
 	EvHeartbeat       = 1700
 	EvAdminAction     = 1900
 	EvEnforceMode     = 1910
+	// EvUpgraded and EvUpgradeRolledBack record `adhibp upgrade`.
+	EvUpgraded          = 1930
+	EvUpgradeRolledBack = 1931
 )
 
 type def struct {
@@ -46,29 +49,31 @@ type def struct {
 }
 
 var table = map[int]def{
-	EvJobStart:        {"Job start", 1},
-	EvJobEnd:          {"Job end", 1},
-	EvFlagged:         {"Account flagged", 5},
-	EvCleared:         {"Account cleared", 1},
-	EvPrivilegedFlag:  {"Privileged account flagged", 9},
-	EvReportNoExpire:  {"Breached, password never expires (report only)", 5},
-	EvReportSPN:       {"Breached, has SPN (report only)", 5},
-	EvReportException: {"Breached, covered by exception (report only)", 5},
-	EvRepeatOffence:   {"Repeat offence", 6},
-	EvEnforceFailed:   {"Enforcement write failed", 7},
-	EvCircuitBreaker:  {"Circuit breaker tripped", 8},
-	EvStoreInvalid:    {"Store invalid or stale", 6},
-	EvDownloadFailed:  {"Hash download failed", 6},
-	EvRunMissedWindow: {"Run missed its window", 6},
-	EvPrivLookupFail:  {"Privileged lookup failed, enforcement suppressed", 7},
-	EvPipeUnavailable: {"Status pipe unavailable", 6},
-	EvAlertsDropped:   {"Audit alert relay behind; remaining alerts follow", 7},
-	EvStopTimeout:     {"Service stop timed out", 8},
-	EvSyncSummary:     {"Sync summary", 1},
-	EvSyncAborted:     {"Sync aborted by safety limit", 7},
-	EvHeartbeat:       {"Heartbeat", 0},
-	EvAdminAction:     {"Admin action", 3},
-	EvEnforceMode:     {"Enforcement mode changed", 5},
+	EvJobStart:          {"Job start", 1},
+	EvJobEnd:            {"Job end", 1},
+	EvFlagged:           {"Account flagged", 5},
+	EvCleared:           {"Account cleared", 1},
+	EvPrivilegedFlag:    {"Privileged account flagged", 9},
+	EvReportNoExpire:    {"Breached, password never expires (report only)", 5},
+	EvReportSPN:         {"Breached, has SPN (report only)", 5},
+	EvReportException:   {"Breached, covered by exception (report only)", 5},
+	EvRepeatOffence:     {"Repeat offence", 6},
+	EvEnforceFailed:     {"Enforcement write failed", 7},
+	EvCircuitBreaker:    {"Circuit breaker tripped", 8},
+	EvStoreInvalid:      {"Store invalid or stale", 6},
+	EvDownloadFailed:    {"Hash download failed", 6},
+	EvRunMissedWindow:   {"Run missed its window", 6},
+	EvPrivLookupFail:    {"Privileged lookup failed, enforcement suppressed", 7},
+	EvPipeUnavailable:   {"Status pipe unavailable", 6},
+	EvAlertsDropped:     {"Audit alert relay behind; remaining alerts follow", 7},
+	EvStopTimeout:       {"Service stop timed out", 8},
+	EvSyncSummary:       {"Sync summary", 1},
+	EvSyncAborted:       {"Sync aborted by safety limit", 7},
+	EvHeartbeat:         {"Heartbeat", 0},
+	EvAdminAction:       {"Admin action", 3},
+	EvEnforceMode:       {"Enforcement mode changed", 5},
+	EvUpgraded:          {"Upgraded", 3},
+	EvUpgradeRolledBack: {"Upgrade rolled back", 7},
 }
 
 // Event is one audit record. Account is the canonical user name; New moves a

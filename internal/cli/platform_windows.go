@@ -128,52 +128,6 @@ func startAuditService(ctx context.Context) error { return startService(ctx, ser
 
 func startSyncService(ctx context.Context) error { return startService(ctx, service.SyncServiceName) }
 
-// restartSyncService restarts adhibp-sync only if it is running: it stops
-// it, waits up to 30 s for Stopped, then starts it. A stopped service is
-// left stopped (restarted is false).
-func restartSyncService(ctx context.Context) (restarted bool, err error) {
-	name := service.SyncServiceName
-	m, err := mgr.Connect()
-	if err != nil {
-		return false, err
-	}
-	defer m.Disconnect()
-	s, err := m.OpenService(name)
-	if err != nil {
-		return false, fmt.Errorf("open %s: %w", name, err)
-	}
-	defer s.Close()
-	st, err := s.Query()
-	if err != nil {
-		return false, err
-	}
-	if st.State == svc.Stopped {
-		return false, nil
-	}
-	if st.State != svc.StopPending {
-		if _, err := s.Control(svc.Stop); err != nil {
-			return false, fmt.Errorf("stop %s: %w", name, err)
-		}
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		if st, err = s.Query(); err == nil && st.State == svc.Stopped {
-			break
-		}
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		if time.Now().After(deadline) {
-			return false, fmt.Errorf("%s did not stop within 30 s", name)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if err := startService(ctx, name); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 // startService asks the SCM to start a stopped service.
 func startService(ctx context.Context, name string) error {
 	m, err := mgr.Connect()

@@ -65,6 +65,16 @@ type env struct {
 	// modWizard asks the questions of `init --modify`; validate checks one
 	// answer (the real wizard shows its error and asks again).
 	modWizard func(fields []wizard.Field, validate func(key, value string) error, in io.Reader, out io.Writer) ([]wizard.Field, error)
+
+	// svc drives the adhibp services through the SCM (upgrade).
+	svc svcManager
+	// runExe runs another adhibp build (upgrade runs `<exe> version` and
+	// `<exe> plan`).
+	runExe func(ctx context.Context, path string, args ...string) (stdout, stderr string, err error)
+	// renameFile moves the installed exe aside and back (os.Rename).
+	renameFile func(old, new string) error
+	// copyFile copies a file to a path that must not exist (copyFileSync).
+	copyFile func(src, dst string) error
 }
 
 // defaultEnv wires the production implementations.
@@ -88,6 +98,10 @@ func defaultEnv(out, errOut io.Writer) *env {
 		startSync:   startSyncService,
 		restartSync: restartSyncService,
 		sleep:       time.Sleep,
+		svc:         newSvcManager(),
+		runExe:      runExecutable,
+		renameFile:  os.Rename,
+		copyFile:    copyFileSync,
 	}
 	e.emit = e.deliverEvent
 	return e
