@@ -154,6 +154,10 @@ func serveInstance(ctx context.Context, ph windows.Handle, h *Handler, logf func
 				return
 			}
 			logf("status pipe: connect: %v", err)
+			// A client that connected and closed before this connect
+			// (ERROR_NO_DATA) leaves the instance unusable until it is
+			// disconnected; without this every retry fails the same way.
+			_ = windows.DisconnectNamedPipe(ph)
 			select {
 			case <-ctx.Done():
 			case <-time.After(time.Second):
