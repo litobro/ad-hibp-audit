@@ -208,7 +208,9 @@ func (a *AuditService) RunOnce(ctx context.Context) error {
 			"job": "audit-" + kind.String(), "errors": strconv.Itoa(sum.Errors),
 		})
 	}
-	if kind == audit.Nightly && runErr == nil {
+	// A blind nightly (scope or rotate group unreadable) is not a completed
+	// nightly: the nightly watch keeps firing and the next run retries it.
+	if kind == audit.Nightly && runErr == nil && !sum.Blind {
 		if err := ledger.SetLastNightly(now); err != nil {
 			return fmt.Errorf("record nightly run: %w", err)
 		}

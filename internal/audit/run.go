@@ -49,6 +49,12 @@ type Summary struct {
 	// PrivilegedLookupFailed means a privileged-group lookup failed, so the
 	// run was partial and all new enforcement was suppressed.
 	PrivilegedLookupFailed bool
+	// Blind means the run could not read its scope (a scope group, or the
+	// would-be scope in report-only mode) or the rotate group: it audited
+	// part of the domain or nothing, cleared nothing, and raised 1300 at
+	// alert severity. The service does not record a blind nightly as a
+	// completed nightly, so the nightly watch still fires.
+	Blind bool
 }
 
 // Deps is everything Run needs. The caller opens and closes Repl, Store and
@@ -175,6 +181,7 @@ type runner struct {
 	accounts []*account
 
 	partial    bool // some account was not checked
+	blind      bool // the scope or the rotate group could not be read
 	ldapErr    bool
 	replErr    bool
 	pwChecked  int // accounts replicated without error
@@ -284,6 +291,7 @@ func (r *runner) reconnect() error {
 func (r *runner) finish(err error) (Summary, error) {
 	r.sum.Partial = r.partial
 	r.sum.PrivilegedLookupFailed = r.privFailed
+	r.sum.Blind = r.blind
 	if err != nil {
 		r.sum.Clean = false
 	}
@@ -449,9 +457,13 @@ func (r *runner) load() error {
 	members, err := r.d.Dir.DirectMembers(r.ctx, r.d.RotateGroupDN)
 	if err != nil {
 		// Without the group's membership no decision is safe: stop here.
-		r.ldapErr, r.partial = true, true
+		r.logf("audit: rotate group unreadable: %v", err)
+		r.ldapErr, r.partial, r.blind = true, true, true
 		r.sum.Errors++
 		r.inGroup = nil
+		r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
+			"detail": "rotate_group_unreadable", "run_id": r.runID,
+		})
 		return nil
 	}
 	r.inGroup = map[ad.GUID]bool{}
@@ -741,17 +753,26 @@ func replicaLags(u ad.User, res drsr.Result, require bool) bool {
 // open ledger account (section 6.4: flagged accounts stay audited after they
 // leave scope) and every direct member of the rotate group, so an adopted
 // member outside the scope is adopted or cleared too.
+//
+// A scope that cannot be read in full makes the run partial (no clears) and
+// blind, and raises one alert-severity 1300 scope_unreadable: the accounts
+// it would have covered go unaudited.
 func (r *runner) buildNightlyScope() {
 	seen := map[ad.GUID]*account{}
+	unreadable := 0
 	if len(r.d.ScopeGroupDNs) != len(r.d.Dom.Audit.Scope) || len(r.d.ScopeGroupDNs) == 0 {
+		r.logf("audit: %d scope group(s) resolved for %d configured", len(r.d.ScopeGroupDNs), len(r.d.Dom.Audit.Scope))
 		r.ldapErr, r.partial = true, true
 		r.sum.Errors++
+		unreadable++
 	}
-	for _, dn := range r.d.ScopeGroupDNs {
+	for i, dn := range r.d.ScopeGroupDNs {
 		users, err := r.d.Dir.InChainUsers(r.ctx, dn)
 		if err != nil {
+			r.logf("audit: scope group %d unreadable: %v", i, err)
 			r.ldapErr, r.partial = true, true
 			r.sum.Errors++
+			unreadable++
 			continue
 		}
 		for _, u := range users {
@@ -762,8 +783,15 @@ func (r *runner) buildNightlyScope() {
 			}
 		}
 	}
-	if r.mode == state.ModeReportOnly {
-		r.addWouldBeScope(seen)
+	if r.mode == state.ModeReportOnly && !r.addWouldBeScope(seen) {
+		unreadable++
+	}
+	if unreadable > 0 {
+		r.blind = true
+		r.emit(events.EvStoreInvalid, alertSeverity, map[string]string{
+			"detail": "scope_unreadable", "run_id": r.runID,
+			"counts": fmt.Sprintf("unreadable=%d scope_groups=%d", unreadable, len(r.d.Dom.Audit.Scope)),
+		})
 	}
 	sort.SliceStable(r.accounts, func(i, j int) bool { return r.accounts[i].user.SAM < r.accounts[j].user.SAM })
 	for _, f := range r.sortedFlags() {
@@ -791,13 +819,14 @@ func (r *runner) buildNightlyScope() {
 // fresh install the scope groups are empty; without this a report-only
 // report and auto's clean-run count would cover nobody. The planner reads
 // the directory with the audit's own connection and takes nothing the sync
-// writes. A failure makes the run partial.
-func (r *runner) addWouldBeScope(seen map[ad.GUID]*account) {
+// writes. A failure makes the run partial and returns false.
+func (r *runner) addWouldBeScope(seen map[ad.GUID]*account) bool {
 	users, err := syncer.WouldBeMembers(r.ctx, r.d.Dir, r.d.Dom)
 	if err != nil {
+		r.logf("audit: would-be scope unreadable: %v", err)
 		r.ldapErr, r.partial = true, true
 		r.sum.Errors++
-		return
+		return false
 	}
 	for _, u := range users {
 		if _, ok := seen[u.GUID]; !ok {
@@ -806,6 +835,7 @@ func (r *runner) addWouldBeScope(seen map[ad.GUID]*account) {
 			r.accounts = append(r.accounts, a)
 		}
 	}
+	return true
 }
 
 // buildRecheckScope lists open flags only; check skips those whose password

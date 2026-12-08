@@ -217,6 +217,33 @@ func TestAuditFailedNightlyIsRetried(t *testing.T) {
 	}
 }
 
+// I-1: a nightly that could not read its scope or rotate group is not a
+// completed nightly: the nightly watch keeps firing and the next run in the
+// window retries it.
+func TestAuditBlindNightlyNotRecorded(t *testing.T) {
+	e := newAuditEnv(t)
+	e.sum = audit.Summary{Partial: true, Blind: true, Errors: 1}
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	adb, err := state.OpenAudit(e.svc.Paths.AuditDB(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, err := adb.LastNightly()
+	adb.Close()
+	if err != nil || !last.IsZero() {
+		t.Fatalf("blind nightly recorded: %v %v", last, err)
+	}
+	e.sum, e.now = audit.Summary{}, at(2, 30)
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.kinds[1] != audit.Nightly {
+		t.Fatalf("second run %v, want nightly retry", e.kinds[1])
+	}
+}
+
 func TestAuditOutsideWindow(t *testing.T) {
 	e := newAuditEnv(t)
 	e.now = at(12, 0)

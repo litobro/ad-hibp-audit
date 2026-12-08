@@ -2191,3 +2191,82 @@ func TestRunHexAccountNameKeepsEventsAndReport(t *testing.T) {
 		t.Fatalf("report:\n%s", b)
 	}
 }
+
+// blindDir fails reading the scope group's members, the rotate group's
+// members, or both.
+type blindDir struct {
+	*ad.Fake
+	scope, rotate bool
+}
+
+func (d *blindDir) InChainUsers(ctx context.Context, dn string) ([]ad.User, error) {
+	if d.scope && strings.EqualFold(dn, scopeDN) {
+		return nil, errors.New("injected time limit exceeded")
+	}
+	return d.Fake.InChainUsers(ctx, dn)
+}
+
+func (d *blindDir) DirectMembers(ctx context.Context, dn string) ([]ad.GUID, error) {
+	if d.rotate && strings.EqualFold(dn, rotateDN) {
+		return nil, errors.New("injected time limit exceeded")
+	}
+	return d.Fake.DirectMembers(ctx, dn)
+}
+
+// I-1: a nightly that cannot read its scope group or the rotate group
+// clears nothing, raises 1300 at alert severity and reports itself blind,
+// so the service does not record it as a completed nightly.
+func TestRunBlindReadsAlertAndClearNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		scope, rotate bool
+		detail        string
+	}{
+		{"scope", true, false, "scope_unreadable"},
+		{"rotate", false, true, "rotate_group_unreadable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.setMode(state.ModeEnforced, 1)
+			e.markBacklogDone()
+			// A flagged account that changed to a clean password: a
+			// complete run would clear it.
+			fixed := e.addUser(false, time.Hour, nil)
+			e.flagged(fixed, runNow.Add(-48*time.Hour), state.StatusFlagged)
+			e.deps.Dir = &blindDir{Fake: e.dir, scope: tc.scope, rotate: tc.rotate}
+			var logged []string
+			e.deps.Logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+			s := e.mustRun(Nightly)
+			if !s.Blind || s.Clean || !s.Partial || s.Cleared != 0 {
+				t.Fatalf("summary = %+v", s)
+			}
+			if f := e.flagOf(fixed.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[fixed.GUID] {
+				t.Fatalf("cleared on a blind run: %+v", f)
+			}
+			if callIndex(e.dir.Calls, "remove:") >= 0 {
+				t.Fatalf("removal on a blind run: %v", e.dir.Calls)
+			}
+			var alert bool
+			for _, ev := range e.bus.byID(events.EvStoreInvalid) {
+				if ev.Fields["detail"] == tc.detail && ev.Severity >= 7 {
+					alert = true
+				}
+			}
+			if !alert {
+				t.Fatalf("no 1300 %s alert: %+v", tc.detail, e.bus.byID(events.EvStoreInvalid))
+			}
+			if !strings.Contains(strings.Join(logged, "\n"), "injected time limit exceeded") {
+				t.Fatalf("directory error not logged: %q", logged)
+			}
+		})
+	}
+}
+
+// A run that reads both groups is not blind.
+func TestRunNotBlind(t *testing.T) {
+	e := newEnv(t)
+	e.addUser(false, time.Hour, nil)
+	if s := e.mustRun(Nightly); s.Blind {
+		t.Fatalf("summary = %+v", s)
+	}
+}

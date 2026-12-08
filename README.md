@@ -402,7 +402,10 @@ and skips JSON lines (with a note on stderr) if not.
 replication) raises 1300 at severity 7, which the sync relays by email (the relay keeps the severity the audit
 recorded when it is higher than the table's, so the 1102-1105 and 1107
 raises at 9 and the 1300 raises at 7 are emailed too; a run that replicated
-blind raises 1300 `secrets_missing` or `replication_failed`): the
+blind raises 1300 `secrets_missing` or `replication_failed`, and a run that
+could not read a scope group or the rotate group raises 1300
+`scope_unreadable` or `rotate_group_unreadable`, clears nothing and is not
+recorded as a completed nightly): the
 `detail` is `setup_<stage>`, or `group_not_found` when a scope or rotate group
 was renamed (the audit stops until the config names it again), or
 `traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
