@@ -2,8 +2,8 @@ package state
 
 import (
 	"bytes"
-	"errors"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
