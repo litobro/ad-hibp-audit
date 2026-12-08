@@ -995,10 +995,11 @@ func (df *differ) aces() error {
 	for _, t := range df.m.PwdTargets {
 		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "write pwdLastSet on descendant users",
 			Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true})
-		// pwdLastSet = -1 (after 0) restarts the password clock; AD checks
-		// Unexpire-Password on the user being modified.
-		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "unexpire password on descendant users",
-			Mask: ad.RightDSControlAccess, ObjectType: ad.RightUnexpirePassword, InheritUsers: true})
+		// Domain controllers also require Reset Password on the user before
+		// they accept the pwdLastSet writes (0, then -1). The audit never
+		// sets a password; the right is held only by the audit gMSA.
+		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "reset password on descendant users",
+			Mask: ad.RightDSControlAccess, ObjectType: ad.RightResetPassword, InheritUsers: true})
 	}
 	for _, a := range specs {
 		sid := df.sids[strings.ToLower(a.Trustee)]

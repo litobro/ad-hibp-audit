@@ -302,7 +302,7 @@ Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28s
 Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
 
 # --- 33. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
-Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType 'ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501' -InheritUsers $true
+Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '00299570-246d-11d0-a768-00aa006e0529' -InheritUsers $true
 
 # --- 34. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {

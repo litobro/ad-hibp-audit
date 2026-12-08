@@ -203,7 +203,7 @@ Requirements:
 
    One Allow entry must come back (`1131f6ad-…` is
    *DS-Replication-Get-Changes-All*; `1131f6aa-…`, *Get-Changes*, must be
-   there too). The scope OUs must also grant the audit gMSA *Unexpire Password* (`ccc2dc7d-…`) inherited to user objects, next to the `pwdLastSet` write; without it a flag leaves the password expired and raises 1107 `unexpire_failed`.
+   there too). The scope OUs must also grant the audit gMSA *Reset Password* (`00299570-…`) inherited to user objects, next to the `pwdLastSet` write; without it every flag fails with 1107 `reset_denied`.
 7. Prove the replication-right alert, against these test accounts only and
    still in report-only (or in a lab). With your change approval and a Domain
    Admin, remove that one Allow entry for the test audit gMSA, wait for AD

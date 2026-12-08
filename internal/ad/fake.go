@@ -138,7 +138,7 @@ func (f *Fake) DenyPwdLastSet(g GUID) { f.mu.Lock(); f.denyPwd[g] = true; f.mu.U
 func (f *Fake) AllowPwdLastSet(g GUID) { f.mu.Lock(); delete(f.denyPwd, g); f.mu.Unlock() }
 
 // DenyUnexpire makes SetPwdLastSetNow write 0 and then fail the -1, as AD
-// does for a caller without Unexpire-Password on the user.
+// does when the second write is refused.
 func (f *Fake) DenyUnexpire(g GUID) { f.mu.Lock(); f.denyUnexp[g] = true; f.mu.Unlock() }
 
 // checkSearch applies the injected paging failure to a result of n entries. Caller holds mu.

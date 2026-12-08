@@ -505,7 +505,7 @@ func (d *ldapDir) SetPwdLastSetNow(ctx context.Context, user GUID) error {
 		return err
 	}
 	now := ldap.NewModifyRequest(dn, nil)
-	now.Replace("pwdLastSet", []string{"-1"}) // needs Unexpire-Password on the user
+	now.Replace("pwdLastSet", []string{"-1"}) // turns into the current time
 	if err := mapErr(d.conn.Modify(now)); err != nil {
 		return fmt.Errorf("%w: %v", ErrUnexpireFailed, err)
 	}

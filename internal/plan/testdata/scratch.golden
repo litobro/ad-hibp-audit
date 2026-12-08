@@ -64,7 +64,7 @@ Changes (38; [DA] needs Domain Admin):
  32. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
        write pwdLastSet on descendant users to gmsa-hibp-aud$ (OA;CIIO;WP;bf967a0a-0de6-11d0-a285-00aa003049e2;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
  33. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
-       unexpire password on descendant users to gmsa-hibp-aud$ (OA;CIIO;CR;ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
+       reset password on descendant users to gmsa-hibp-aud$ (OA;CIIO;CR;00299570-246d-11d0-a768-00aa006e0529;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
  34. create eventlog Application/adhibp
        register the Event Log source
  35. grant logon-right gmsa-hibp-sync$

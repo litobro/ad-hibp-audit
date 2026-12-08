@@ -8,7 +8,7 @@
        Log on as a service
   5. remove eventsource adhibp
        unregister the Application log source
-  6. remove ace unexpire password on descendant users on OU=Staff,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
+  6. remove ace reset password on descendant users on OU=Staff,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
        remove the ACE from objectGUID 000002a0-0000-0000-0000-000000000000
   7. remove ace write pwdLastSet on descendant users on OU=Staff,DC=corp,DC=contoso,DC=com for gmsa-hibp-aud$ [DA]
        remove the ACE from objectGUID 000002a0-0000-0000-0000-000000000000

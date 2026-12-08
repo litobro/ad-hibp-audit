@@ -167,20 +167,20 @@ func TestPlanFromScratchGolden(t *testing.T) {
 			}
 		}
 	}
-	if repl != 2 { // Get-Changes, Get-Changes-All; Unexpire-Password is on the scope OUs
+	if repl != 2 { // Get-Changes, Get-Changes-All; Reset Password is on the scope OUs
 		t.Errorf("want 2 domain-head ACEs, got %d", repl)
 	}
-	// pwdLastSet = 0 then -1 restarts the clock; AD checks Unexpire-Password
-	// on the user object, so it is inherited to users on the scope OUs.
+	// DCs refuse pwdLastSet writes without Reset Password on the user, so it
+	// is inherited to users on the scope OUs.
 	var unexp *Change
 	for i := range p.Changes {
 		c := &p.Changes[i]
-		if c.Kind == "ace" && c.Target == staffOU && c.Op.ACE != nil && c.Op.ACE.ObjectType == ad.RightUnexpirePassword {
+		if c.Kind == "ace" && c.Target == staffOU && c.Op.ACE != nil && c.Op.ACE.ObjectType == ad.RightResetPassword {
 			unexp = c
 		}
 	}
 	if unexp == nil || !unexp.Op.ACE.InheritUsers || unexp.Op.ACE.Mask != ad.RightDSControlAccess || unexp.Op.ACE.Trustee != "gmsa-hibp-aud$" {
-		t.Fatalf("Unexpire-Password ACE on the scope OU: %+v", unexp)
+		t.Fatalf("Reset Password ACE on the scope OU: %+v", unexp)
 	}
 	pwd := find(p, "ace", "grant", staffOU)
 	if pwd == nil || !pwd.Op.ACE.InheritUsers || pwd.Op.ACE.ObjectType != ad.AttrPwdLastSet || pwd.Op.ACE.Trustee != "gmsa-hibp-aud$" {
