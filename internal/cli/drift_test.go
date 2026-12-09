@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -147,12 +148,6 @@ func TestDriftExitCodes(t *testing.T) {
 
 func TestDriftSubcommandsNotYet(t *testing.T) {
 	h := installedDrift(t)
-	for _, sub := range []string{"adopt"} {
-		code, out := h.drift(sub)
-		if code != 2 || !strings.Contains(out+h.err.String(), "not available yet") {
-			t.Fatalf("%s: exit %d %s", sub, code, out)
-		}
-	}
 	if code, _ := h.drift("bogus"); code != 2 {
 		t.Fatalf("bogus: exit %d", code)
 	}
@@ -532,5 +527,235 @@ func TestDriftRevertAppliedWithLeftover(t *testing.T) {
 	}
 	if h.psoByGUID(p.GUID).Settings.MinLength != 15 || h.versions()[0].Kind != "drift_revert" {
 		t.Fatal("revert not applied")
+	}
+}
+
+func (h *harness) driftAdopt(in string, args ...string) (int, string) {
+	h.t.Helper()
+	h.reset()
+	h.e.in = strings.NewReader(in)
+	code := runDrift(h.args(append([]string{"adopt"}, args...)...), h.e)
+	return code, h.out.String()
+}
+
+// basePSO is the baseline PSO as the desired state names it.
+func (h *harness) basePSO() ad.PSOInfo {
+	h.t.Helper()
+	d, _ := h.desired()
+	if len(d.PSOs) < 2 {
+		h.t.Fatal("desired.json lacks the PSOs")
+	}
+	return h.psoByGUID(d.PSOs[0].GUID)
+}
+
+func (h *harness) setBase(mut func(*ad.PSOSettings)) ad.PSOInfo {
+	h.t.Helper()
+	p := h.basePSO()
+	mut(&p.Settings)
+	h.adm.SetPSO(p.GUID, p)
+	return p
+}
+
+func TestDriftAdoptPSOSetting(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12 })
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "keep the live value", p.Name, "min_length")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	now := h.configBytes()
+	if !strings.Contains(string(now), "min_length: 12") || strings.Contains(string(now), "min_length: 15") {
+		t.Fatalf("config:\n%s", now)
+	}
+	bak, err := os.ReadFile(h.paths().Config() + ".bak")
+	if err != nil || string(bak) != string(before) {
+		t.Fatalf(".bak %v", err)
+	}
+	vs := h.versions()
+	if len(vs) != 2 || vs[0].Kind != "drift_adopt" || vs[0].Reason != "keep the live value" || vs[0].SHA256 != sha256Hex(now) {
+		t.Fatalf("versions %+v", vs[0])
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["action"] != "drift_adopt" || ev.Fields["config_version"] != "2" || ev.Fields["adopted"] != "min_length" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+	if d, _ := h.desired(); d.Version != 2 {
+		t.Fatalf("desired.json version %d", d.Version)
+	}
+	if code, out := h.drift(); code != 0 {
+		t.Fatalf("drift after adopt: exit %d: %s", code, out)
+	}
+}
+
+func TestDriftAdoptWritesConfigFormats(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) {
+		s.LockoutDuration = 30 * time.Minute
+		s.MaxAge = 60 * 24 * time.Hour
+		s.Complexity = !s.Complexity
+	})
+	code, out := h.driftAdopt("", "--yes", "-m", "x", "all")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	b := string(h.configBytes())
+	for _, w := range []string{"duration: 30m", `max_age: "60d"`} {
+		if !strings.Contains(b, w) {
+			t.Fatalf("no %q in:\n%s", w, b)
+		}
+	}
+	if got := h.psoByGUID(p.GUID).Settings; got.LockoutDuration != 30*time.Minute {
+		t.Fatalf("live %+v", got)
+	}
+}
+
+func TestDriftAdoptRefusesGuard(t *testing.T) {
+	h := installedRevert(t)
+	help := h.adm.AddPrincipal("HelpDesk")
+	group := h.firstPSO().AppliesTo[0]
+	guard := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.AttrMember, SID: help}
+	h.addACE(group, guard)
+	_, dout := h.drift()
+	var obj string
+	for _, l := range strings.Split(dout, "\n") {
+		if strings.HasPrefix(l, "group ") && strings.Contains(l, " guard:") {
+			obj = strings.Fields(l)[1]
+		}
+	}
+	if obj == "" {
+		t.Fatalf("no guard finding: %s", dout)
+	}
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "x", obj, "guard")
+	if code == 0 || !strings.Contains(out+h.err.String(), "cannot be adopted") || !strings.Contains(out+h.err.String(), "adhibp drift revert") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) || len(h.versions()) != 1 {
+		t.Fatal("something changed")
+	}
+}
+
+func TestDriftAdoptUnknownItem(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12 })
+	code, out := h.driftAdopt("", "--yes", "-m", "x", p.Name, "history")
+	if code != 2 || !strings.Contains(h.err.String(), p.Name+" min_length") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+}
+
+func TestDriftAdoptAll(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12; s.History = 5 })
+	help := h.adm.AddPrincipal("HelpDesk")
+	group := h.firstPSO().AppliesTo[0]
+	h.addACE(group, ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.AttrMember, SID: help})
+	code, out := h.driftAdopt("", "--yes", "-m", "x", "all")
+	if code != 1 {
+		t.Fatalf("exit %d (a difference is left): %s\n%s", code, out, h.err.String())
+	}
+	b := string(h.configBytes())
+	if !strings.Contains(b, "min_length: 12") || !strings.Contains(b, "history: 5") {
+		t.Fatalf("config:\n%s", b)
+	}
+	if !strings.Contains(out, "not adopted") || !strings.Contains(out, "guard") {
+		t.Fatalf("leftover not named: %s", out)
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["adopted"] != "history,min_length" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+	_ = p
+}
+
+func TestDriftAdoptRefusesUnappliedEdits(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12 })
+	h.editConfig("history: 24", "history: 20")
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "x", p.Name, "min_length")
+	if code == 0 || !strings.Contains(h.err.String(), "--discard-edits") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) || len(h.versions()) != 1 {
+		t.Fatal("something changed")
+	}
+	code, out = h.driftAdopt("", "--yes", "--discard-edits", "-m", "x", p.Name, "min_length")
+	if code != 0 {
+		t.Fatalf("with --discard-edits: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	b := string(h.configBytes())
+	if !strings.Contains(b, "min_length: 12") || strings.Contains(b, "history: 20") {
+		t.Fatalf("config:\n%s", b)
+	}
+}
+
+func TestDriftAdoptInvalidValueRefused(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 0 })
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "x", p.Name, "min_length")
+	if code == 0 || !strings.Contains(h.err.String(), "min_length") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) || len(h.versions()) != 1 {
+		t.Fatal("something changed")
+	}
+	if _, err := os.Stat(h.paths().Config() + ".bak"); err == nil {
+		t.Fatal(".bak written")
+	}
+}
+
+func TestDriftAdoptDeclinedRestoresFile(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12 })
+	before := h.configBytes()
+	code, out := h.driftAdopt("n\n", "-m", "x", p.Name, "min_length")
+	if code != 1 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) || len(h.versions()) != 1 || h.event(events.EvAdminAction) != nil {
+		t.Fatal("not restored")
+	}
+}
+
+func TestDriftAdoptRotateInheritedRefused(t *testing.T) {
+	h := installedRevert(t)
+	d, _ := h.desired()
+	r := h.psoByGUID(d.PSOs[1].GUID)
+	r.Settings.MinLength = 12
+	h.adm.SetPSO(r.GUID, r)
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "x", r.Name, "min_length")
+	if code == 0 || !strings.Contains(h.err.String(), "baseline") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) {
+		t.Fatal("config changed")
+	}
+}
+
+func TestDriftAdoptRotatePrecedence(t *testing.T) {
+	h := installedRevert(t)
+	d, _ := h.desired()
+	r := h.psoByGUID(d.PSOs[1].GUID)
+	r.Settings.Precedence = 5
+	h.adm.SetPSO(r.GUID, r)
+	code, out := h.driftAdopt("", "--yes", "-m", "x", r.Name, "precedence")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if b := string(h.configBytes()); !strings.Contains(b, "precedence: 5") {
+		t.Fatalf("config:\n%s", b)
+	}
+}
+
+func TestDriftAdoptRequiresReason(t *testing.T) {
+	h := installedRevert(t)
+	if code, _ := h.driftAdopt("", "--yes", "all"); code != 2 {
+		t.Fatalf("exit %d", code)
 	}
 }

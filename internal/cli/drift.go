@@ -131,22 +131,35 @@ func (e *env) openLatest(ctx context.Context, c *common) (*driftSource, error) {
 	return &driftSource{reg: reg, latest: latest, cfg: cfg, host: host, adm: adm}, nil
 }
 
-// compare lists the differences between the latest version and live state.
-func (s *driftSource) compare(ctx context.Context) ([]drift.Finding, []drift.CheckError, error) {
+// desired is the state the latest version describes.
+func (s *driftSource) desired(ctx context.Context) (drift.Desired, error) {
 	want, err := plan.DesiredState(ctx, s.cfg, s.adm, s.reg, s.host, s.latest.ID, s.latest.SHA256)
 	if err != nil {
-		return nil, nil, hintRegistry(err)
+		return drift.Desired{}, hintRegistry(err)
+	}
+	return want, nil
+}
+
+// compare lists the differences between the latest version and live state.
+func (s *driftSource) compare(ctx context.Context) ([]drift.Finding, []drift.CheckError, error) {
+	want, err := s.desired(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	f, ce := drift.Compare(ctx, want, s.adm, adminHostReader(s.host), true)
 	return f, ce, nil
 }
+
+const driftUsage = "usage: adhibp drift [revert -m <reason> [--yes]|adopt [<object> <attribute>…|all] -m <reason> [--yes] [--discard-edits]]"
 
 func runDrift(args []string, e *env) int {
 	var c common
 	var yes bool
 	fs := e.newFlags("drift")
 	c.add(fs, true)
-	fs.BoolVar(&yes, "yes", false, "drift revert: do not ask for confirmation")
+	var discard bool
+	fs.BoolVar(&yes, "yes", false, "drift revert, drift adopt: do not ask for confirmation")
+	fs.BoolVar(&discard, "discard-edits", false, "drift adopt: replace edits to adhibp.yaml that were not applied")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return 2
@@ -156,13 +169,12 @@ func runDrift(args []string, e *env) int {
 		case pos[0] == "revert" && len(pos) == 1:
 			return e.driftRevert(&c, yes)
 		case pos[0] == "adopt":
-			fmt.Fprintf(e.errOut, "drift %s: not available yet\n", pos[0])
-			return 2
+			return e.driftAdopt(&c, pos[1:], yes, discard)
 		}
-		return e.finish("drift", usagef("usage: adhibp drift [revert -m <reason> [--yes]|adopt]"))
+		return e.finish("drift", usagef(driftUsage))
 	}
-	if c.reason != "" || yes {
-		return e.finish("drift", usagef("usage: adhibp drift [revert -m <reason> [--yes]|adopt]: -m and --yes go with a subcommand"))
+	if c.reason != "" || yes || discard {
+		return e.finish("drift", usagef(driftUsage+": -m, --yes and --discard-edits go with a subcommand"))
 	}
 	ctx := context.Background()
 	src, err := e.openLatest(ctx, &c)
@@ -343,4 +355,279 @@ func printWarnings(w io.Writer, p *plan.Plan) {
 	for _, s := range ws {
 		fmt.Fprintf(w, "  ! %s\n", s)
 	}
+}
+
+// adoptPath maps a PSO finding to the config key that expresses it. It
+// returns "" and why when the config cannot: the rotate PSO takes every
+// setting but precedence from the baseline and audit.grace_days.
+func adoptPath(role, attr string) (path, why string) {
+	switch role {
+	case "baseline":
+		return "domains[0].policies.baseline." + attr, ""
+	case "rotate":
+		if attr == "precedence" {
+			return "domains[0].policies.rotate.precedence", ""
+		}
+		return "", "the rotate PSO takes " + attr + " from the baseline and audit.grace_days; adopt it on the baseline PSO or use adhibp drift revert"
+	}
+	return "", "the config cannot express it; use adhibp drift revert"
+}
+
+// adoptValue is the live value of a PSO setting in the config's own format.
+func adoptValue(attr string, s ad.PSOSettings) any {
+	switch attr {
+	case "min_length":
+		return s.MinLength
+	case "history":
+		return s.History
+	case "complexity":
+		return s.Complexity
+	case "max_age":
+		return drift.FormatDuration(s.MaxAge, "0")
+	case "min_age":
+		return drift.FormatDuration(s.MinAge, "0")
+	case "lockout.threshold":
+		return s.LockoutThreshold
+	case "lockout.duration":
+		return drift.FormatDuration(s.LockoutDuration, "0")
+	case "lockout.window":
+		return drift.FormatDuration(s.LockoutWindow, "0")
+	case "precedence":
+		return s.Precedence
+	}
+	return nil
+}
+
+// adoptItem is one finding chosen for adoption.
+type adoptItem struct {
+	label string // "<object> <attribute>"
+	attr  string
+	path  string
+	guid  ad.GUID
+}
+
+// pickAdopt resolves the items of the command line against the findings.
+// With "all", what cannot be adopted is returned as left (label, reason);
+// with named items, any such item is an error.
+func pickAdopt(args []string, findings []drift.Finding, want drift.Desired) (items []adoptItem, left []string, err error) {
+	type row struct {
+		item adoptItem
+		why  string
+	}
+	var rows []row
+	var adoptable []string
+	for _, f := range findings {
+		r := row{item: adoptItem{label: f.Object + " " + f.Attribute, attr: f.Attribute}}
+		r.why = "cannot be adopted (the config cannot express it); use adhibp drift revert"
+		if f.Kind == "pso" && f.Adoptable {
+			for i, w := range want.PSOs {
+				if w.Name != f.Object || i > 1 {
+					continue
+				}
+				role := []string{"baseline", "rotate"}[i]
+				path, why := adoptPath(role, f.Attribute)
+				if path == "" {
+					r.why = "cannot be adopted: " + why
+				} else {
+					r.item.path, r.item.guid, r.why = path, w.GUID, ""
+				}
+			}
+		}
+		if r.why == "" {
+			adoptable = append(adoptable, r.item.label)
+		}
+		rows = append(rows, r)
+	}
+	rest := strings.Join(args, " ")
+	if strings.TrimSpace(rest) == "" {
+		return nil, nil, usagef("drift adopt: name what to adopt (<object> <attribute>, as drift prints them) or all; adoptable: %s", strings.Join(adoptable, "; "))
+	}
+	all := rest == "all"
+	seen := map[string]bool{}
+	take := func(r row) error {
+		if r.why != "" {
+			if all {
+				left = append(left, r.item.label+": "+r.why)
+				return nil
+			}
+			return fmt.Errorf("%s %s", r.item.label, r.why)
+		}
+		if !seen[r.item.label] {
+			seen[r.item.label] = true
+			items = append(items, r.item)
+		}
+		return nil
+	}
+	if all {
+		for _, r := range rows {
+			if err := take(r); err != nil {
+				return nil, nil, err
+			}
+		}
+		return items, left, nil
+	}
+	for rest != "" {
+		best := -1
+		for i, r := range rows {
+			l := r.item.label
+			if (rest == l || strings.HasPrefix(rest, l+" ")) && (best < 0 || len(l) > len(rows[best].item.label)) {
+				best = i
+			}
+		}
+		if best < 0 {
+			l := "none"
+			if len(adoptable) > 0 {
+				l = strings.Join(adoptable, "; ")
+			}
+			return nil, nil, usagef("drift adopt: %q is not a difference found now; adoptable: %s", rest, l)
+		}
+		// A label shared by several findings (a PSO and its group): the
+		// adoptable one wins.
+		l := rows[best].item.label
+		pick := rows[best]
+		for _, r := range rows {
+			if r.item.label == l && r.why == "" {
+				pick = r
+			}
+		}
+		if err := take(pick); err != nil {
+			return nil, nil, err
+		}
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, l))
+	}
+	return items, nil, nil
+}
+
+// driftAdopt writes the live values of the chosen drifted PSO settings into
+// the config (starting from the latest applied version, not the file) and
+// applies it as a new version.
+func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
+	const cmd = "drift adopt"
+	reason, err := needReason(c.reason)
+	if err != nil {
+		return e.finish(cmd, err)
+	}
+	if len(args) == 0 {
+		return e.finish(cmd, usagef(driftUsage))
+	}
+	ctx := context.Background()
+	src, err := e.openLatest(ctx, c)
+	if err != nil {
+		return e.finish(cmd, err)
+	}
+	defer src.adm.Close()
+	v := src.latest
+	want, err := src.desired(ctx)
+	if err != nil {
+		return e.finish(cmd, err)
+	}
+	findings, _ := drift.Compare(ctx, want, src.adm, adminHostReader(src.host), true)
+	items, left, err := pickAdopt(args, findings, want)
+	if err != nil {
+		return e.finish(cmd, err)
+	}
+	for _, l := range left {
+		fmt.Fprintf(e.out, "not adopted: %s\n", l)
+	}
+	leftCode := 0
+	if len(left) > 0 {
+		leftCode = 1
+	}
+	if len(items) == 0 {
+		fmt.Fprintln(e.out, "nothing to adopt")
+		return leftCode
+	}
+
+	newRaw := v.Config
+	var attrs, labels []string
+	for _, it := range items {
+		p, err := src.adm.ReadPSOByGUID(ctx, it.guid)
+		if err != nil {
+			return e.finish(cmd, fmt.Errorf("read %s: %w", it.label, err))
+		}
+		if newRaw, err = config.SetPath(newRaw, it.path, adoptValue(it.attr, p.Settings)); err != nil {
+			return e.finish(cmd, fmt.Errorf("%s: %w; nothing written", it.label, err))
+		}
+		attrs = append(attrs, it.attr)
+		labels = append(labels, fmt.Sprintf("%s = %s", it.path, drift.FormatPSOValue(it.attr, p.Settings)))
+	}
+	cfg, err := config.Parse(newRaw)
+	if err != nil {
+		return e.finish(cmd, fmt.Errorf("the live values do not make a valid config (%s): %w; nothing written", strings.Join(labels, ", "), err))
+	}
+	hash := sha256Hex(newRaw)
+
+	path := c.configPath()
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		return e.finish(cmd, err)
+	}
+	if !discard && sha256Hex(saved) != v.SHA256 {
+		return e.finish(cmd, errors.New("adhibp.yaml has edits not yet applied (adhibp diff shows them); use --discard-edits to replace them"))
+	}
+	if err := writeBak(path+".bak", saved); err != nil {
+		return e.finish(cmd, fmt.Errorf("write backup: %w", err))
+	}
+	if err := writeInPlace(path, newRaw); err != nil {
+		if rerr := writeInPlace(path, saved); rerr != nil {
+			fmt.Fprintf(e.errOut, "could not restore adhibp.yaml: %v\n", rerr)
+		}
+		return e.finish(cmd, err)
+	}
+	restore := func(cause error) int {
+		if err := writeInPlace(path, saved); err != nil {
+			fmt.Fprintf(e.errOut, "adhibp.yaml could not be restored: %v\n", err)
+			fmt.Fprintln(e.errOut, "hint: the previous bytes are in "+path+".bak")
+			return e.finish(cmd, cause)
+		}
+		fmt.Fprintln(e.errOut, "adhibp.yaml restored; nothing applied")
+		if cause == nil {
+			return 1
+		}
+		return e.finish(cmd, cause)
+	}
+
+	opts := plan.Options{}
+	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, opts)
+	if err != nil {
+		return restore(hintRegistry(err))
+	}
+	fmt.Fprintf(e.out, "adopting: %s\n", strings.Join(labels, ", "))
+	if len(p.Changes) == 0 {
+		printWarnings(e.out, p)
+		fmt.Fprintln(e.out, "no object changes; the config is recorded as a new version")
+	} else if err := p.Render(e.out); err != nil {
+		return restore(err)
+	}
+	if !yes {
+		fmt.Fprint(e.out, "apply these changes? [y/N] ")
+		if !confirm(e.in) {
+			return restore(nil)
+		}
+	}
+	from := strconv.FormatInt(v.ID, 10)
+	if err := plan.ApplyWith(ctx, p, cfg, hash, src.adm, src.reg, src.host, opts); err != nil {
+		if !errors.As(err, new(*plan.ExecError)) {
+			return restore(hintRegistry(err))
+		}
+		// Changes may already have been made: the file is left as it is.
+		fmt.Fprintln(e.errOut, "adhibp.yaml holds the adopted values; some changes may have been made; run adhibp plan to see what remains")
+		e.adminAction("drift_adopt", reason, "outcome", "partial", "from_version", from, "adopted", strings.Join(attrs, ","))
+		return e.finish(cmd, hintRegistry(err))
+	}
+	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
+	newID, recErr := e.recordApplied(ctx, src.reg, applied{kind: "drift_adopt", reason: reason, raw: newRaw, sha: hash, p: p})
+	ver := ""
+	if newID > 0 {
+		ver = strconv.FormatInt(newID, 10)
+	}
+	desErr := e.desiredAfterApply(ctx, src.adm, src.reg, src.host, cfg, hash, newID, recErr)
+	e.adminAction("drift_adopt", reason, "config_version", ver, "from_version", from, "config_sha256", hash, "adopted", strings.Join(attrs, ","))
+	if recErr != nil {
+		return e.finish(cmd, recErr)
+	}
+	if desErr != nil {
+		return 1 // reported by desiredAfterApply
+	}
+	return leftCode
 }
