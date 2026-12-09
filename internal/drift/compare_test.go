@@ -118,7 +118,7 @@ func TestComparePSOSettingDrift(t *testing.T) {
 	f.SetPSO(psoGUID, ad.PSOInfo{GUID: psoGUID, Name: "PSO-Baseline", Settings: s, AppliesTo: []string{flaggedDN}})
 	got := one(t, f, d)
 	want := Finding{Object: "PSO-Baseline", Attribute: "min_length", Expected: "15", Found: "12",
-		Key: "PSO-Baseline|min_length", Kind: "pso", Adoptable: true, Hourly: true}
+		Key: "pso|PSO-Baseline|min_length", Kind: "pso", Adoptable: true, Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -220,7 +220,7 @@ func TestCompareGroupOwner(t *testing.T) {
 	f.SetSD(groupGUID, sdWith(userSID, aceMember))
 	got := one(t, f, d)
 	want := Finding{Object: "adhibp-flagged", Attribute: "owner", Expected: "a tier-0 owner (Domain Admins)", Found: userSID,
-		Key: "adhibp-flagged|owner", Kind: "group", Hourly: true}
+		Key: "group|adhibp-flagged|owner", Kind: "group", Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -242,7 +242,7 @@ func TestGuardFindsExplicitWriteMember(t *testing.T) {
 		f.SetSD(groupGUID, sdWith(daSID, aceMember, ace))
 		got := one(t, f, d)
 		want := Finding{Object: "adhibp-flagged", Attribute: "guard", Expected: "none", Found: ace.SDDL(),
-			Key: "adhibp-flagged|guard|" + ace.SDDL(), Kind: "group", Hourly: true}
+			Key: "group|adhibp-flagged|guard|" + ace.SDDL(), Kind: "group", Hourly: true}
 		if got != want {
 			t.Fatalf("%s: got %+v\nwant %+v", name, got, want)
 		}
@@ -251,9 +251,9 @@ func TestGuardFindsExplicitWriteMember(t *testing.T) {
 
 func TestGuardIgnoresHarmlessACE(t *testing.T) {
 	cases := map[string]ad.ACE{
-		"wp other attr": {Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent, ObjectType: ad.RightReplGetChanges, SID: userSID},
-		"read":          {Type: ad.AceAccessAllowed, Mask: ad.RightGenericRead, SID: userSID},
-		"deny":          {Type: ad.AceAccessDenied, Mask: fullControl, SID: userSID},
+		"control access": {Type: ad.AceAccessAllowedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent, ObjectType: ad.RightReplGetChanges, SID: userSID},
+		"read":           {Type: ad.AceAccessAllowed, Mask: ad.RightGenericRead, SID: userSID},
+		"deny":           {Type: ad.AceAccessDenied, Mask: fullControl, SID: userSID},
 	}
 	for name, ace := range cases {
 		f, d := fixture()
@@ -296,7 +296,7 @@ func TestCompareMissingWantedACE(t *testing.T) {
 	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet))
 	got := one(t, f, d)
 	want := Finding{Object: "domain head", Attribute: "ace", Expected: aceReplGetAll.SDDL(), Found: "missing",
-		Key: "domain head|ace|" + aceReplGetAll.SDDL(), Kind: "ace", Hourly: true}
+		Key: "ace|domain head|ace|" + aceReplGetAll.SDDL(), Kind: "ace", Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -318,7 +318,7 @@ func TestCompareExtraACEForGMSA(t *testing.T) {
 	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, extra))
 	got := one(t, f, d)
 	want := Finding{Object: "domain head", Attribute: "extra ace", Expected: "none", Found: extra.SDDL(),
-		Key: "domain head|extra ace|" + extra.SDDL(), Kind: "ace", Hourly: true}
+		Key: "ace|domain head|extra ace|" + extra.SDDL(), Kind: "ace", Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -351,7 +351,7 @@ func TestCompareGMSARetrievers(t *testing.T) {
 	f.SetGMSAState(gmsaGUID, ad.GMSAState{SAM: "adhibp-sync$", Retrievers: []string{other, hostSID}, Enabled: true})
 	got := one(t, f, d)
 	want := Finding{Object: "adhibp-sync$", Attribute: "retrievers", Expected: hostSID, Found: hostSID + ", " + other,
-		Key: "adhibp-sync$|retrievers", Kind: "gmsa", Hourly: true}
+		Key: "gmsa|adhibp-sync$|retrievers", Kind: "gmsa", Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -362,7 +362,7 @@ func TestCompareGMSANonExactDescriptor(t *testing.T) {
 	f.SetGMSAExact(gmsaGUID, false) // same SIDs, e.g. an added deny ACE or another mask
 	got := one(t, f, d)
 	want := Finding{Object: "adhibp-sync$", Attribute: "retrievers", Expected: hostSID, Found: "non-standard descriptor: " + hostSID,
-		Key: "adhibp-sync$|retrievers", Kind: "gmsa", Hourly: true}
+		Key: "gmsa|adhibp-sync$|retrievers", Kind: "gmsa", Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -393,7 +393,7 @@ func TestCompareObjectMissing(t *testing.T) {
 	d.Targets = append(d.Targets, TargetWant{GUID: ad.GUID{99}, Name: "adhibp-gone", ACEs: []string{aceMember.SDDL()}})
 	got := one(t, f, d)
 	want := Finding{Object: "adhibp-gone", Attribute: "exists", Expected: "present", Found: "missing",
-		Key: "adhibp-gone|exists", Kind: "group", Hourly: true}
+		Key: "group|adhibp-gone|exists", Kind: "group", Hourly: true}
 	if got != want {
 		t.Fatalf("got %+v\nwant %+v", got, want)
 	}
@@ -402,7 +402,7 @@ func TestCompareObjectMissing(t *testing.T) {
 	s.MinLength = 8
 	f.SetPSO(psoGUID, ad.PSOInfo{GUID: psoGUID, Name: "PSO-Baseline", Settings: s, AppliesTo: []string{flaggedDN}})
 	fs, errs := run(t, f, d)
-	if len(errs) != 0 || len(fs) != 2 || fs[0].Key != "PSO-Baseline|min_length" || fs[1].Key != "adhibp-gone|exists" {
+	if len(errs) != 0 || len(fs) != 2 || fs[0].Key != "group|adhibp-gone|exists" || fs[1].Key != "pso|PSO-Baseline|min_length" {
 		t.Fatalf("%+v %+v", fs, errs)
 	}
 }
@@ -514,14 +514,133 @@ func TestFormatPSOValue(t *testing.T) {
 	}
 }
 
-// An adhibp ACE inherited from a parent belongs to the parent (itself a
-// target when adhibp granted it), so it is not an extra ACE on the child.
+// An adhibp ACE inherited onto a target is adhibp's own nested grant when
+// it matches a wanted ACE of any target (here the PSO target's read ACE,
+// inherited onto the domain head for the sake of the test): not extra.
 func TestCompareInheritedAdhibpACENotExtra(t *testing.T) {
 	f, d := fixture()
-	inh := ad.ACE{Type: ad.AceAccessAllowed, Flags: ad.AceInherited | ad.AceContainerInherit, Mask: ad.RightGenericRead, SID: syncSID}
+	inh := acePSORead
+	inh.Flags |= ad.AceInherited
 	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, inh))
 	if fs, errs := run(t, f, d); len(fs) != 0 || len(errs) != 0 {
 		t.Fatalf("%+v %+v", fs, errs)
+	}
+}
+
+// A hand-added inheritable grant to an adhibp identity on a parent that is
+// not a target shows on the target it is inherited onto.
+func TestCompareInheritedForeignGrantIsExtra(t *testing.T) {
+	f, d := fixture()
+	inh := ad.ACE{Type: ad.AceAccessAllowed, Flags: ad.AceInherited | ad.AceContainerInherit, Mask: ad.RightGenericAll, SID: syncSID}
+	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, inh))
+	got := one(t, f, d)
+	if got.Attribute != "extra ace" || got.Found != inh.SDDL() || got.Key != "ace|domain head|extra ace|"+inh.SDDL() {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// An explicit adhibp ACE that is wanted on another target only is extra here.
+func TestCompareExplicitACEWantedElsewhereIsExtra(t *testing.T) {
+	f, d := fixture()
+	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, acePSORead))
+	got := one(t, f, d)
+	if got.Attribute != "extra ace" || got.Found != acePSORead.SDDL() {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestComparePSOReversible(t *testing.T) {
+	f, d := fixture()
+	s := baseline
+	s.Reversible = true
+	f.SetPSO(psoGUID, ad.PSOInfo{GUID: psoGUID, Name: "PSO-Baseline", Settings: s, AppliesTo: []string{flaggedDN}})
+	got := one(t, f, d)
+	want := Finding{Object: "PSO-Baseline", Attribute: "reversible", Expected: "false", Found: "true",
+		Key: "pso|PSO-Baseline|reversible", Kind: "pso", Hourly: true}
+	if got != want {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestCompareForeignDomainAdminsOwner(t *testing.T) {
+	for _, owner := range []string{"S-1-5-21-9-9-9-512", "S-1-5-21-9-9-9-519", "S-1-5-32-546", dom + "-500"} {
+		f, d := fixture()
+		f.SetSD(groupGUID, sdWith(owner, aceMember))
+		got := one(t, f, d)
+		if got.Attribute != "owner" || got.Found != owner {
+			t.Fatalf("%s: got %+v", owner, got)
+		}
+	}
+	// Without a Domain Admins SID no domain RID is privileged.
+	f, d := fixture()
+	d.DomainAdminsSID = ""
+	f.SetSD(groupGUID, sdWith(daSID, aceMember))
+	if got := one(t, f, d); got.Attribute != "owner" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestGuardForeignDomainTrustee(t *testing.T) {
+	f, d := fixture()
+	ace := ad.ACE{Type: ad.AceAccessAllowed, Mask: ad.RightWriteDAC, SID: "S-1-5-21-9-9-9-512"}
+	f.SetSD(groupGUID, sdWith(daSID, aceMember, ace))
+	if got := one(t, f, d); got.Attribute != "guard" || got.Found != ace.SDDL() {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestGuardObjectTypedWrites(t *testing.T) {
+	for name, g := range map[string]ad.GUID{
+		"membership property set": ad.MustGUID("bc0ac240-79a9-11d0-9020-00c04fc2d4cf"),
+		"unknown property":        ad.MustGUID("01234567-89ab-cdef-0123-456789abcdef"),
+	} {
+		for _, mask := range []uint32{ad.RightDSWriteProperty, ad.RightDSSelf} {
+			f, d := fixture()
+			ace := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: mask, ObjectFlags: ad.AceObjectTypePresent, ObjectType: g, SID: userSID}
+			f.SetSD(groupGUID, sdWith(daSID, aceMember, ace))
+			if got := one(t, f, d); got.Attribute != "guard" || got.Found != ace.SDDL() {
+				t.Fatalf("%s %#x: got %+v", name, mask, got)
+			}
+		}
+	}
+}
+
+func rawACE(flags byte) ad.ACE {
+	// ACCESS_ALLOWED_CALLBACK_ACE (0x09): kept verbatim by the parser.
+	b := []byte{0x09, flags, 0x14, 0x00, 0x00, 0x00, 0x04, 0x00, 1, 1, 0, 0, 0, 0, 0, 5, 0x0b, 0, 0, 0}
+	return ad.ACE{Type: 0x09, Flags: flags, Raw: b}
+}
+
+func TestGuardUnparsedACEFailsClosed(t *testing.T) {
+	f, d := fixture()
+	f.SetSD(groupGUID, sdWith(daSID, aceMember, rawACE(0)))
+	fs, errs := run(t, f, d)
+	if len(errs) != 0 || len(fs) != 2 {
+		t.Fatalf("%+v %+v", fs, errs)
+	}
+	want := "unparsed ACE type 0x09 09001400000004000101000000000005" + "0b000000"
+	if fs[0].Key != "ace|adhibp-flagged|extra ace|"+want || fs[1].Key != "group|adhibp-flagged|guard|"+want {
+		t.Fatalf("%+v", fs)
+	}
+	// Inherited or inherit-only unparsed ACEs are not the group's own.
+	for _, fl := range []byte{ad.AceInherited, ad.AceInheritOnly} {
+		f, d := fixture()
+		f.SetSD(groupGUID, sdWith(daSID, aceMember, rawACE(fl)))
+		fs, _ := run(t, f, d)
+		for _, x := range fs {
+			if x.Attribute == "guard" {
+				t.Fatalf("flags %#x: %+v", fl, x)
+			}
+		}
+	}
+}
+
+func TestTargetUnparsedACEIsExtra(t *testing.T) {
+	f, d := fixture()
+	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, rawACE(0)))
+	got := one(t, f, d)
+	if got.Attribute != "extra ace" || !strings.HasPrefix(got.Found, "unparsed ACE type 0x09 ") {
+		t.Fatalf("got %+v", got)
 	}
 }
 
@@ -529,7 +648,7 @@ func TestCompareTargetMissing(t *testing.T) {
 	f, d := fixture()
 	d.Targets = append(d.Targets, TargetWant{GUID: ad.GUID{50}, Name: "OU=Staff", ACEs: []string{acePSORead.SDDL()}})
 	got := one(t, f, d)
-	if got.Key != "OU=Staff|exists" || got.Kind != "ace" || got.Found != "missing" {
+	if got.Key != "ace|OU=Staff|exists" || got.Kind != "ace" || got.Found != "missing" {
 		t.Fatalf("got %+v", got)
 	}
 }

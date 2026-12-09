@@ -3,6 +3,7 @@ package drift
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,8 +14,8 @@ import (
 // Finding is one difference between the live state and the desired state.
 type Finding struct {
 	Object, Attribute, Expected, Found string
-	// Key is Object + "|" + Attribute, plus "|" + the ACE SDDL for ace,
-	// extra ace and guard rows: a stable id across checks.
+	// Key is Kind + "|" + Object + "|" + Attribute, plus "|" + the ACE
+	// SDDL for ace, extra ace and guard rows: a stable id across checks.
 	Key       string
 	Kind      string // pso | group | ace | gmsa | service | path | logon-right | eventsource
 	Adoptable bool   // only PSO setting rows and precedence
@@ -48,7 +49,13 @@ const (
 // only an administrator can read (host rows; every AD row is hourly).
 func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
 	c := &comparer{ctx: ctx, want: want, r: r, found: map[string]Finding{},
-		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{}}
+		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{},
+		wantedAny: map[string]bool{}, domainPrefix: domainPrefix(want.DomainAdminsSID)}
+	for _, t := range want.Targets {
+		for _, a := range t.ACEs {
+			c.wantedAny[strings.ToUpper(a)] = true
+		}
+	}
 	c.run()
 	_ = h         // host rows: Task 3
 	_ = adminRows // host rows: Task 3
@@ -76,6 +83,12 @@ type comparer struct {
 	seen    map[ad.GUID]bool // objects read at least once in this check
 	sds     map[ad.GUID]sdResult
 	stopped bool
+	// wantedAny holds every wanted ACE of every target (upper-cased SDDL):
+	// an inherited adhibp ACE matching one is adhibp's own nested grant.
+	wantedAny map[string]bool
+	// domainPrefix is the managed domain's SID without the RID ("" when
+	// Desired has no Domain Admins SID).
+	domainPrefix string
 }
 
 func (c *comparer) run() {
@@ -116,7 +129,7 @@ func (c *comparer) alive() bool {
 }
 
 func (c *comparer) add(f Finding) {
-	f.Key = f.Object + "|" + f.Attribute
+	f.Key = f.Kind + "|" + f.Object + "|" + f.Attribute
 	if f.Attribute == "ace" || f.Attribute == "extra ace" || f.Attribute == "guard" {
 		sddl := f.Found
 		if f.Attribute == "ace" {
@@ -183,6 +196,12 @@ func (c *comparer) pso(w PSOWant) {
 				Found: FormatPSOValue(f, p.Settings), Kind: "pso", Adoptable: true})
 		}
 	}
+	// Reversible encryption is never configurable: always compared, never
+	// adoptable.
+	if p.Settings.Reversible != w.Settings.Reversible {
+		c.add(Finding{Object: w.Name, Attribute: "reversible", Expected: FormatPSOValue("reversible", w.Settings),
+			Found: FormatPSOValue("reversible", p.Settings), Kind: "pso"})
+	}
 	if !sameSet(w.AppliesTo, p.AppliesTo) {
 		c.add(Finding{Object: w.Name, Attribute: "applies_to", Expected: list(w.AppliesTo, "; "),
 			Found: list(p.AppliesTo, "; "), Kind: "pso"})
@@ -219,41 +238,93 @@ func (c *comparer) group(w GroupWant) {
 		return
 	}
 	for _, e := range sd.DACL.ACEs {
-		if c.isGuardHole(e) {
-			c.add(Finding{Object: w.Name, Attribute: "guard", Expected: "none", Found: e.SDDL(), Kind: "group"})
+		if found := c.guardHole(e); found != "" {
+			c.add(Finding{Object: w.Name, Attribute: "guard", Expected: "none", Found: found, Kind: "group"})
 		}
 	}
 }
 
-// privileged reports whether sid is a tier-0 trustee: a privileged RID,
-// SYSTEM, Administrators or the domain's Domain Admins.
+// privileged reports whether sid is a tier-0 trustee: SYSTEM; the
+// built-in Administrators, Account, Server, Print or Backup Operators; the
+// managed domain's Domain Admins; or Domain Admins (512), Schema Admins
+// (518), Enterprise Admins (519) or Group Policy Creator Owners (520) of the
+// managed domain only. The same RIDs of another domain are not privileged,
+// so this does not use ad.IsPrivilegedSID (RID-only).
 func (c *comparer) privileged(sid string) bool {
-	return ad.IsPrivilegedSID(sid) || sid == "S-1-5-18" || sid == "S-1-5-32-544" ||
-		(c.want.DomainAdminsSID != "" && strings.EqualFold(sid, c.want.DomainAdminsSID))
-}
-
-// isGuardHole reports whether e is an explicit allow ACE that lets a
-// non-tier-0 trustee other than the adhibp identities change the group's
-// membership, DACL or owner. Inherited ACEs (domain-wide delegations) and
-// inherit-only ACEs (they grant nothing on the group itself) are ignored.
-func (c *comparer) isGuardHole(e ad.ACE) bool {
-	if e.Raw != nil || e.Flags&(ad.AceInherited|ad.AceInheritOnly) != 0 {
-		return false
-	}
-	if e.Type != ad.AceAccessAllowed && e.Type != ad.AceAccessAllowedObject {
-		return false
-	}
-	if c.privileged(e.SID) || c.isAdhibp(e.SID) {
-		return false
-	}
-	if e.Mask&(ad.RightWriteDAC|ad.RightWriteOwner|ad.RightGenericAll|ad.RightGenericWrite) != 0 {
+	switch strings.ToUpper(sid) {
+	case "S-1-5-18", "S-1-5-32-544", "S-1-5-32-548", "S-1-5-32-549", "S-1-5-32-550", "S-1-5-32-551":
 		return true
 	}
-	if e.Mask&(ad.RightDSWriteProperty|ad.RightDSSelf) != 0 {
-		noType := e.Type == ad.AceAccessAllowed || e.ObjectFlags&ad.AceObjectTypePresent == 0
-		return noType || e.ObjectType == ad.AttrMember
+	if c.want.DomainAdminsSID != "" && strings.EqualFold(sid, c.want.DomainAdminsSID) {
+		return true
+	}
+	if c.domainPrefix == "" {
+		return false
+	}
+	i := strings.LastIndex(sid, "-")
+	if i < 0 || !strings.EqualFold(sid[:i], c.domainPrefix) {
+		return false
+	}
+	switch sid[i+1:] {
+	case "512", "518", "519", "520":
+		return true
 	}
 	return false
+}
+
+// domainPrefix returns sid without its last sub-authority, or "" when sid
+// is not a domain account SID.
+func domainPrefix(sid string) string {
+	i := strings.LastIndex(sid, "-")
+	if i < 0 || !strings.HasPrefix(strings.ToUpper(sid), "S-1-5-21-") {
+		return ""
+	}
+	return sid[:i]
+}
+
+// attrMembership is the Membership property set (contains member).
+var attrMembership = ad.MustGUID("bc0ac240-79a9-11d0-9020-00c04fc2d4cf")
+
+// harmlessWriteTypes are object types whose WriteProperty/Self cannot
+// change membership or security. Deliberately empty: any other object type
+// (an unknown property, property set or validated write) is treated as a
+// membership write.
+var harmlessWriteTypes = map[ad.GUID]bool{}
+
+// unparsed renders an ACE this package does not decode, for display.
+func unparsed(e ad.ACE) string {
+	return fmt.Sprintf("unparsed ACE type %#02x %x", e.Type, e.Raw)
+}
+
+// guardHole returns the display of e when it is an explicit ACE that lets
+// a non-tier-0 trustee other than the adhibp identities change the group's
+// membership, DACL or owner, else "". Inherited ACEs (domain-wide
+// delegations) and inherit-only ACEs (they grant nothing on the group
+// itself) are ignored. An ACE this package cannot decode (callback types,
+// application data) fails closed: its trustee cannot be ruled out.
+func (c *comparer) guardHole(e ad.ACE) string {
+	if e.Flags&(ad.AceInherited|ad.AceInheritOnly) != 0 {
+		return ""
+	}
+	if e.Raw != nil {
+		return unparsed(e)
+	}
+	if e.Type != ad.AceAccessAllowed && e.Type != ad.AceAccessAllowedObject {
+		return ""
+	}
+	if c.privileged(e.SID) || c.isAdhibp(e.SID) {
+		return ""
+	}
+	if e.Mask&(ad.RightWriteDAC|ad.RightWriteOwner|ad.RightGenericAll|ad.RightGenericWrite) != 0 {
+		return e.SDDL()
+	}
+	if e.Mask&(ad.RightDSWriteProperty|ad.RightDSSelf) != 0 {
+		typed := e.Type == ad.AceAccessAllowedObject && e.ObjectFlags&ad.AceObjectTypePresent != 0
+		if !typed || e.ObjectType == ad.AttrMember || e.ObjectType == attrMembership || !harmlessWriteTypes[e.ObjectType] {
+			return e.SDDL()
+		}
+	}
+	return ""
 }
 
 func (c *comparer) isAdhibp(sid string) bool {
@@ -294,12 +365,19 @@ func (c *comparer) target(w TargetWant) {
 		}
 	}
 	for _, e := range live {
-		// Only explicit ACEs: an inherited one belongs to the object it is
-		// set on, which is itself a target when adhibp granted it.
-		if e.Raw != nil || e.Flags&ad.AceInherited != 0 || !c.isAdhibp(e.SID) || wanted[aceKey(e)] {
-			continue
+		switch {
+		case e.Raw != nil:
+			// Its trustee cannot be ruled out: fail closed on explicit ones.
+			if e.Flags&ad.AceInherited == 0 {
+				c.add(Finding{Object: w.Name, Attribute: "extra ace", Expected: "none", Found: unparsed(e), Kind: "ace"})
+			}
+		case !c.isAdhibp(e.SID):
+		case e.Flags&ad.AceInherited == 0 && wanted[aceKey(e)]:
+		case e.Flags&ad.AceInherited != 0 && c.wantedAny[aceKey(e)]:
+			// adhibp's own grant on another target, inherited here.
+		default:
+			c.add(Finding{Object: w.Name, Attribute: "extra ace", Expected: "none", Found: e.SDDL(), Kind: "ace"})
 		}
-		c.add(Finding{Object: w.Name, Attribute: "extra ace", Expected: "none", Found: e.SDDL(), Kind: "ace"})
 	}
 }
 

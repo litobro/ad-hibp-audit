@@ -55,11 +55,14 @@ func psoValue(field string, s ad.PSOSettings) (v any, ok bool) {
 		return s.LockoutWindow, true
 	case "precedence":
 		return s.Precedence, true
+	case "reversible":
+		return s.Reversible, true
 	}
 	return nil, false
 }
 
-// FormatPSOValue renders one PSO setting (a PSOFields name) for display.
+// FormatPSOValue renders one PSO setting (a PSOFields name, or
+// "reversible") for display.
 // It returns "" for an unknown field.
 func FormatPSOValue(field string, s ad.PSOSettings) string {
 	v, ok := psoValue(field, s)
