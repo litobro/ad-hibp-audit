@@ -171,3 +171,42 @@ func TestDriftAdoptDeclinedWritesNothing(t *testing.T) {
 		t.Fatal("adhibp.yaml written on decline")
 	}
 }
+
+// Review item: with the baseline PSO missing, adopting the rotate PSO's
+// precedence never writes policies.baseline; adopt refuses outright.
+func TestDriftAdoptRefusesWithMissingPSO(t *testing.T) {
+	h := installedRevert(t)
+	base := h.basePSO()
+	var rot ad.PSOInfo
+	ps, _ := h.adm.ListPSOs(context.Background())
+	for _, p := range ps {
+		if p.GUID != base.GUID {
+			rot = p
+		}
+	}
+	rot.Settings.Precedence = 7
+	h.adm.SetPSO(rot.GUID, rot)
+	h.adm.RemovePSO(base.GUID)
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "x", rot.Name, "precedence")
+	if code != 1 || !strings.Contains(h.err.String(), "a managed PSO is missing") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) || len(h.versions()) != 1 {
+		t.Fatal("adopt wrote the config or recorded a version")
+	}
+	if _, err := os.Stat(h.paths().Config() + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".bak written: %v", err)
+	}
+}
+
+// Review item: pickAdopt takes the role from the desired state, not the
+// PSO's position: a rotate PSO listed first is still the rotate policy.
+func TestPickAdoptUsesRole(t *testing.T) {
+	want := drift.Desired{PSOs: []drift.PSOWant{{Role: "rotate", Name: "PSO-Rotate"}}}
+	f := []drift.Finding{{Kind: "pso", Object: "PSO-Rotate", Attribute: "precedence", Adoptable: true}}
+	items, _, err := pickAdopt([]string{"PSO-Rotate", "precedence"}, f, want)
+	if err != nil || len(items) != 1 || items[0].path != "domains[0].policies.rotate.precedence" || items[0].inherited {
+		t.Fatalf("items %+v err %v", items, err)
+	}
+}

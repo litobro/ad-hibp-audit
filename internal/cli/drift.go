@@ -506,17 +506,19 @@ func pickAdopt(args []string, findings []drift.Finding, want drift.Desired) (ite
 		r := row{item: adoptItem{label: f.Object + " " + f.Attribute, object: f.Object, attr: f.Attribute}}
 		r.why = "cannot be adopted (the config cannot express it); use adhibp drift revert"
 		if f.Kind == "pso" && f.Adoptable {
-			for i, w := range want.PSOs {
-				if w.Name != f.Object || i > 1 {
+			for _, w := range want.PSOs {
+				// The role comes from the desired state, never from the
+				// PSO's position (a missing PSO shifts positions).
+				if w.Name != f.Object || (w.Role != "baseline" && w.Role != "rotate") {
 					continue
 				}
-				role := []string{"baseline", "rotate"}[i]
+				role := w.Role
 				path, why := adoptPath(role, f.Attribute)
 				if path == "" {
 					r.why = "cannot be adopted: " + why
 				} else {
 					r.item.path, r.item.guid, r.why = path, w.GUID, ""
-					r.item.inherited = i == 0 && f.Attribute != "precedence" && f.Attribute != "max_age" && f.Attribute != "min_age"
+					r.item.inherited = role == "baseline" && f.Attribute != "precedence" && f.Attribute != "max_age" && f.Attribute != "min_age"
 				}
 			}
 		}
@@ -604,9 +606,29 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	}
 	defer src.adm.Close()
 	v := src.latest
-	want, findings, _, err := src.compareWant(ctx)
+	want, findings, cerrs, err := src.compareWant(ctx)
 	if err != nil {
 		return e.finish(cmd, err)
+	}
+	// Adopting needs both PSOs known: refuse while one is missing or its
+	// state could not be derived or read.
+	var unsure []string
+	for _, ce := range cerrs {
+		if strings.HasPrefix(ce.Row, "pso ") || ce.Row == "plan" {
+			unsure = append(unsure, "could not check: "+ce.Row+": "+ce.Detail)
+		}
+	}
+	for _, f := range findings {
+		if f.Kind == "pso" && f.Attribute == "exists" {
+			unsure = append(unsure, fmt.Sprintf("pso %s exists: expected %s, found %s", f.Object, f.Expected, f.Found))
+		}
+	}
+	if len(unsure) > 0 {
+		for _, l := range unsure {
+			fmt.Fprintln(e.errOut, l)
+		}
+		fmt.Fprintln(e.errOut, "drift adopt: a managed PSO is missing or could not be checked; nothing written (fix it, or run adhibp drift revert or apply, first)")
+		return 1
 	}
 	items, left, err := pickAdopt(args, findings, want)
 	if err != nil {

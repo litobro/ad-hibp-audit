@@ -160,7 +160,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 				name = n
 			}
 		}
-		w := drift.PSOWant{GUID: g, Name: name, Settings: psoSettings(p), Fields: append([]string(nil), drift.PSOFields...)}
+		w := drift.PSOWant{Role: []string{"baseline", "rotate"}[i], GUID: g, Name: name, Settings: psoSettings(p), Fields: append([]string(nil), drift.PSOFields...)}
 		if gg, ok := groupGUID(p.Group); ok {
 			w.AppliesTo = []drift.GroupRef{{GUID: gg, Name: p.Group}}
 		} else if err := fail("pso "+name+" applies_to", fmt.Errorf("plan: desired state: group %s does not exist yet", p.Group)); err != nil {

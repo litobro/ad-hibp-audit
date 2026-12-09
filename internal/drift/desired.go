@@ -49,6 +49,9 @@ type Desired struct {
 // PSOWant is a managed PSO. Fields names the settings the config sets
 // (PSOFields names); precedence, name and applies-to are always compared.
 type PSOWant struct {
+	// Role is "baseline" or "rotate": which config policy the PSO is.
+	// Never inferred from the PSO's position in Desired.PSOs.
+	Role      string         `json:"role"`
 	GUID      ad.GUID        `json:"guid"`
 	Name      string         `json:"name"`
 	Settings  ad.PSOSettings `json:"settings"`
