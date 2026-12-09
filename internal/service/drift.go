@@ -56,7 +56,7 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 		}
 		s.logf("drift: desired.json: %v", err)
 		st.DesiredProblem = detail
-		s.driftAlert(&st, now, detail, "")
+		s.driftAlert(&st, now, detail)
 		return errors.Join(fmt.Errorf("drift: desired.json: %w", err), s.driftSave(st, now))
 	}
 	st.DesiredProblem = ""
@@ -64,7 +64,7 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 	r, closeDir, err := s.driftReader(ctx)
 	if err != nil {
 		s.logf("drift: %v", err)
-		s.driftAlert(&st, now, driftDirUnavailable, "")
+		s.driftAlert(&st, now, driftDirUnavailable)
 		return errors.Join(fmt.Errorf("drift: %w", err), s.driftSave(st, now))
 	}
 	defer closeDir()
@@ -81,11 +81,18 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 	next.Version = want.Version
 	ver := strconv.FormatInt(want.Version, 10)
 	for _, f := range raised {
-		emit(s, s.logf, events.EvDriftDetected, map[string]string{
+		// expected and found reach only plain-mode outputs (they can hold
+		// DNs, SIDs or account names); change, for code and number values
+		// only, survives every account_names mode.
+		fields := map[string]string{
 			"object": driftEventText(f.Object, 0), "attribute": driftEventText(f.Attribute, 0),
 			"expected": driftEventText(f.Expected, driftValueMax), "found": driftEventText(f.Found, driftValueMax),
 			"version": ver, "kind": f.Kind,
-		})
+		}
+		if drift.CodeValued(f.Attribute) {
+			fields["change"] = driftEventText(f.Expected+" → "+f.Found, driftValueMax)
+		}
+		emit(s, s.logf, events.EvDriftDetected, fields)
 	}
 	for _, f := range cleared {
 		emit(s, s.logf, events.EvDriftCleared, map[string]string{
@@ -102,10 +109,10 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 		failed = append(failed, e.Row)
 	}
 	if len(unreadable) > 0 {
-		s.driftAlert(&next, now, driftNotReadable, strings.Join(unreadable, ","))
+		s.driftAlertRows(&next, now, driftNotReadable, unreadable)
 	}
 	if len(failed) > 0 {
-		s.driftAlert(&next, now, driftCheckFailed, strings.Join(failed, ","))
+		s.driftAlertRows(&next, now, driftCheckFailed, failed)
 	}
 	if len(raised)+len(cleared) > 0 {
 		s.logf("drift: %d new, %d cleared, %d open", len(raised), len(cleared), len(next.Open))
@@ -146,35 +153,75 @@ func (s *SyncService) driftBase(now time.Time) drift.State {
 	st, err := drift.LoadState(s.Paths.DriftState())
 	if err != nil {
 		s.logf("drift: %v; starting from an empty state", err)
-		s.driftAlert(&st, now, driftStateUnreadable, "")
+		s.driftAlert(&st, now, driftStateUnreadable)
 	}
 	return st
 }
 
-// driftAlert emits a 1402 with detail unless that code alerted within the
-// last 24 hours (in st, or in this process if st could not be saved).
-func (s *SyncService) driftAlert(st *drift.State, now time.Time, detail, rows string) {
-	s.mu.Lock()
-	last, ok := s.driftAlerted[detail]
-	s.mu.Unlock()
-	if !st.AlertDue(detail, now) || (ok && now.Sub(last) < drift.AlertInterval) {
-		return
+// driftAlert emits a 1402 with detail. Without rows the alert key is the
+// detail code; with rows (not_readable, check_failed) each row is its own
+// key, so a newly failing row alerts at once whatever other rows alerted
+// before. Each key alerts at most once per 24 hours (tracked in st, and in
+// this process should st not be saved); the event lists the rows that are
+// due, and nothing is emitted when none is.
+func (s *SyncService) driftAlert(st *drift.State, now time.Time, detail string) {
+	s.driftAlertKeys(st, now, detail, nil)
+}
+
+// driftAlertRows is driftAlert with per-row keys; rows must not be empty.
+func (s *SyncService) driftAlertRows(st *drift.State, now time.Time, detail string, rows []string) {
+	s.driftAlertKeys(st, now, detail, rows)
+}
+
+func (s *SyncService) driftAlertKeys(st *drift.State, now time.Time, detail string, rows []string) {
+	keys := []string{detail}
+	if rows != nil {
+		keys = keys[:0]
+		for _, r := range rows {
+			keys = append(keys, detail+"|"+r)
+		}
 	}
 	if st.Alerted == nil {
 		st.Alerted = map[string]time.Time{}
 	}
-	st.Alerted[detail] = now
-	s.mu.Lock()
+	s.mu.Lock() // released before emitting: Emit takes s.mu
 	if s.driftAlerted == nil {
 		s.driftAlerted = map[string]time.Time{}
 	}
-	s.driftAlerted[detail] = now
+	pruneAlerted(st.Alerted, now)
+	pruneAlerted(s.driftAlerted, now)
+	var due []string
+	alert := false
+	for i, k := range keys {
+		last, ok := s.driftAlerted[k]
+		if !st.AlertDue(k, now) || (ok && now.Sub(last) < drift.AlertInterval) {
+			continue
+		}
+		st.Alerted[k], s.driftAlerted[k] = now, now
+		alert = true
+		if rows != nil {
+			due = append(due, rows[i])
+		}
+	}
 	s.mu.Unlock()
+	if !alert {
+		return
+	}
 	f := map[string]string{"detail": detail}
-	if rows != "" {
-		f["rows"] = driftEventText(rows, driftRowsMax)
+	if len(due) > 0 {
+		f["rows"] = driftEventText(strings.Join(due, ","), driftRowsMax)
 	}
 	emit(s, s.logf, events.EvDriftFailed, f)
+}
+
+// pruneAlerted drops alert keys older than the alert interval: they are due
+// again anyway, so drift.json does not grow with rows long fixed.
+func pruneAlerted(m map[string]time.Time, now time.Time) {
+	for k, t := range m {
+		if now.Sub(t) >= drift.AlertInterval {
+			delete(m, k)
+		}
+	}
 }
 
 // driftSave keeps st for the next check and writes drift.json. A failed
@@ -186,7 +233,7 @@ func (s *SyncService) driftSave(st drift.State, now time.Time) error {
 	s.mu.Unlock()
 	if err := st.Save(s.Paths.DriftState()); err != nil {
 		s.logf("drift: save state: %v", err)
-		s.driftAlert(&st, now, driftCheckFailed, "")
+		s.driftAlert(&st, now, driftCheckFailed)
 		return fmt.Errorf("drift: save state: %w", err)
 	}
 	return nil
@@ -249,12 +296,19 @@ func (s *SyncService) driftDigestLines() []string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	plain := s.Cfg.Outputs.AccountNames == "plain"
 	lines := []string{fmt.Sprintf("drift: %d open", len(st.Open))}
 	for _, k := range keys {
 		o := st.Open[k]
 		f := o.Finding
-		lines = append(lines, fmt.Sprintf("  %s %s %s: %s → %s (since %s)", f.Kind, f.Object, f.Attribute, f.Expected, f.Found,
-			o.FirstSeen.UTC().Format("2006-01-02")))
+		since := o.FirstSeen.UTC().Format("2006-01-02")
+		if !plain && !drift.CodeValued(f.Attribute) {
+			// Not a code or number: it may name a person (a DN in
+			// applies_to, an account, a SID); hidden like event names.
+			lines = append(lines, fmt.Sprintf("  %s %s %s (values hidden) (since %s)", f.Kind, f.Object, f.Attribute, since))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("  %s %s %s: %s → %s (since %s)", f.Kind, f.Object, f.Attribute, f.Expected, f.Found, since))
 	}
 	switch st.DesiredProblem {
 	case driftDesiredMissing:

@@ -367,3 +367,77 @@ func TestDigestListsOpenDrift(t *testing.T) {
 		t.Fatalf("drift lines:\n%s", got)
 	}
 }
+
+// Values that are not codes or numbers (a DN, a SID, an account) are in
+// expected/found only; change carries code and number values.
+func TestDriftEventChangeField(t *testing.T) {
+	e := newDriftEnv(t)
+	e.setMinLength(12)
+	e.dir.SetGMSAState(dGMSA, ad.GMSAState{SAM: "adhibp-sync$", Retrievers: []string{"S-1-5-21-1-2-3-9999"}, Enabled: true})
+	_ = e.run(t)
+	evs := e.bus.byID(events.EvDriftDetected)
+	if len(evs) != 2 {
+		t.Fatalf("1400s: %+v", evs)
+	}
+	for _, ev := range evs {
+		switch ev.Fields["attribute"] {
+		case "min_length":
+			if ev.Fields["change"] != "15 → 12" || ev.Fields["expected"] != "15" {
+				t.Fatalf("%+v", ev.Fields)
+			}
+		case "retrievers":
+			if _, ok := ev.Fields["change"]; ok || ev.Fields["found"] != "S-1-5-21-1-2-3-9999" {
+				t.Fatalf("%+v", ev.Fields)
+			}
+		default:
+			t.Fatalf("%+v", ev.Fields)
+		}
+	}
+}
+
+// Rows are throttled one by one: a newly unreadable row alerts at once even
+// though another row alerted an hour ago; an alerted row repeats only after
+// 24 h.
+func TestDriftJobNewRowAlertsAtOnce(t *testing.T) {
+	e := newDriftEnv(t)
+	e.dir.Hide(dGMSA, "msDS-GroupMSAMembership") // row A
+	_ = e.run(t)
+	e.dir.Hide(dPSO, "msDS-MinimumPasswordLength") // row B, an hour later
+	_ = e.run(t)
+	_ = e.run(t)
+	f := e.bus.byID(events.EvDriftFailed)
+	if len(f) != 2 || f[0].Fields["rows"] != "gmsa adhibp-sync$ state" || f[1].Fields["rows"] != "pso PSO-Baseline settings" {
+		t.Fatalf("1402s: %+v", f)
+	}
+	for i := 0; i < 21; i++ { // up to 24 h after A
+		_ = e.run(t)
+	}
+	if n := len(e.bus.byID(events.EvDriftFailed)); n != 2 {
+		t.Fatalf("repeat within 24 h: %d", n)
+	}
+	_ = e.run(t) // A due again, B not yet
+	if f := e.bus.byID(events.EvDriftFailed); len(f) != 3 || f[2].Fields["rows"] != "gmsa adhibp-sync$ state" {
+		t.Fatalf("after 24 h: %+v", f)
+	}
+}
+
+// With account_names hashed or none, the digest hides values that are not
+// codes or numbers.
+func TestDigestHidesValuesWhenNamesHidden(t *testing.T) {
+	for _, mode := range []string{"plain", "hashed", "none"} {
+		e := newDriftEnv(t)
+		e.svc.Cfg.Outputs.AccountNames = mode
+		e.setMinLength(12)
+		e.dir.SetGMSAState(dGMSA, ad.GMSAState{SAM: "adhibp-sync$", Retrievers: []string{"S-1-5-21-1-2-3-9999"}, Enabled: true})
+		_ = e.run(t)
+		_ = e.svc.digestJob(context.Background())
+		got := strings.Join(e.bus.digests[0].Drift, "\n")
+		if !strings.Contains(got, "  pso PSO-Baseline min_length: 15 → 12 (since 2026-12-04)") {
+			t.Fatalf("%s: %s", mode, got)
+		}
+		hidden := strings.Contains(got, "  gmsa adhibp-sync$ retrievers (values hidden) (since 2026-12-04)")
+		if leaked := strings.Contains(got, "9999"); (mode == "plain") != leaked || (mode != "plain") != hidden {
+			t.Fatalf("%s: %s", mode, got)
+		}
+	}
+}

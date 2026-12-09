@@ -341,3 +341,9 @@ func TestLayoutSyncDirListsDriftState(t *testing.T) {
 		t.Fatalf("state\\sync contents: %+v", layout(root)[i])
 	}
 }
+
+func TestLedgerLossDriftState(t *testing.T) {
+	if got := ledgerLoss(`C:\ProgramData\adhibp\state\sync\drift.json`); got != "the open drift findings; each is raised again as 1400 at the next check" {
+		t.Fatalf("%q", got)
+	}
+}

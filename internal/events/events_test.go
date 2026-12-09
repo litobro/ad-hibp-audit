@@ -236,17 +236,27 @@ func TestAuditTrailFieldsSurviveNameHiding(t *testing.T) {
 	}
 }
 
-// Drift events name managed objects, never accounts: their fields survive
-// the hashed and none name modes.
+// Drift events name managed objects; their values may not (a DN in
+// applies_to, a SID, an account): expected and found survive only in plain
+// mode, change (code and number values only) survives every mode.
 func TestDriftEventsSurviveNameHiding(t *testing.T) {
 	f := map[string]string{"object": "PSO-Baseline", "attribute": "min_length", "expected": "15", "found": "12",
-		"version": "7", "kind": "pso"}
+		"change": "15 → 12", "version": "7", "kind": "pso"}
+	if got := ApplyNames(mk(t, EvDriftDetected, f), "plain", nil); got.Fields["expected"] != "15" || got.Fields["found"] != "12" {
+		t.Errorf("plain: %v", got.Fields)
+	}
 	for _, mode := range []string{"hashed", "none"} {
 		got := ApplyNames(mk(t, EvDriftDetected, f), mode, []byte("k"))
-		for k, v := range f {
-			if got.Fields[k] != v {
+		for _, k := range []string{"object", "attribute", "change", "version", "kind"} {
+			if got.Fields[k] != f[k] {
 				t.Errorf("%s: 1400 field %s = %q", mode, k, got.Fields[k])
 			}
+		}
+		if _, ok := got.Fields["expected"]; ok {
+			t.Errorf("%s: expected kept", mode)
+		}
+		if _, ok := got.Fields["found"]; ok {
+			t.Errorf("%s: found kept", mode)
 		}
 		c := ApplyNames(mk(t, EvDriftCleared, map[string]string{"object": "o", "attribute": "a", "kind": "group"}), mode, []byte("k"))
 		if c.Fields["object"] != "o" || c.Fields["attribute"] != "a" || c.Fields["kind"] != "group" {

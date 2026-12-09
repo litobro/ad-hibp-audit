@@ -194,7 +194,9 @@ var safeFields = map[string]bool{
 	// and SHA-256s of config and exe files. None names an account.
 	"sha256": true, "version": true, "config_version": true, "config_sha256": true, "from_version": true,
 	// Drift (1400-1402): objects are managed groups, PSOs, gMSAs, paths and
-	// services, trustees appear as SIDs; none names an account. rows lists
-	// the drift rows a check could not read.
-	"object": true, "attribute": true, "expected": true, "found": true, "kind": true, "rows": true,
+	// services; none names an account. rows lists the drift rows a check
+	// could not read. change is "<expected> → <found>" for attributes whose
+	// values are codes or numbers only. expected and found are NOT listed:
+	// they can hold DNs, SIDs or account names (applies_to, owner, ACEs).
+	"object": true, "attribute": true, "change": true, "kind": true, "rows": true,
 }

@@ -498,6 +498,8 @@ func ledgerLoss(path string) string {
 		return "the relay position: events already relayed are sent again or skipped"
 	case "smtp.secret":
 		return "the SMTP password: alert email stops until it is set again"
+	case "drift.json":
+		return "the open drift findings; each is raised again as 1400 at the next check"
 	}
 	return "service data"
 }

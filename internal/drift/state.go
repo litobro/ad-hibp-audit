@@ -25,7 +25,8 @@ type Open struct {
 }
 
 // State is the sync service's drift record (state\sync\drift.json): the
-// open findings by Finding.Key, when each 1402 detail code last alerted,
+// open findings by Finding.Key, when each 1402 alert key last alerted (the
+// detail code, or detail|row for not_readable and check_failed rows),
 // the desired version of the last completed check, and the desired.json
 // problem (desired_missing or desired_unreadable) of the last check, if any.
 type State struct {
@@ -89,7 +90,7 @@ func (s State) Save(path string) error {
 		werr = cerr
 	}
 	if werr == nil {
-		werr = os.Rename(tmp, path)
+		werr = renameRetry(tmp, path)
 	}
 	if werr != nil {
 		_ = os.Remove(tmp)
@@ -98,8 +99,47 @@ func (s State) Save(path string) error {
 	return nil
 }
 
-// AlertDue reports whether a 1402 with this detail code may be emitted at
-// now: never before, or at least AlertInterval ago.
+// Rename retries for Save: a reader (the digest, an administrator) may hold
+// drift.json open for a moment. The portable code retries any rename error.
+const (
+	renameRetries    = 10
+	renameRetryDelay = 200 * time.Millisecond
+)
+
+// Seams for tests.
+var (
+	stateRename = os.Rename
+	stateSleep  = time.Sleep
+)
+
+func renameRetry(from, to string) error {
+	err := stateRename(from, to)
+	for i := 0; i < renameRetries && err != nil; i++ {
+		stateSleep(renameRetryDelay)
+		err = stateRename(from, to)
+	}
+	return err
+}
+
+// codeValued are the attributes whose expected and found values are codes
+// or numbers (PSO settings, flags, types, presence), never a DN, SID or
+// account name.
+var codeValued = map[string]bool{
+	"min_length": true, "history": true, "complexity": true, "max_age": true, "min_age": true,
+	"lockout.threshold": true, "lockout.duration": true, "lockout.window": true, "precedence": true,
+	"reversible": true, "enabled": true, "group_type": true, "start_type": true, "exists": true,
+	"reparse point": true,
+}
+
+// CodeValued reports whether a finding's values are codes or numbers only,
+// so they may be shown where names are hidden. Every other attribute's
+// values (applies_to, owner, guard, ace, retrievers, spns, account,
+// command, acl, sddl, name) can carry names and DNs.
+func CodeValued(attribute string) bool { return codeValued[attribute] }
+
+// AlertDue reports whether the 1402 alert key (a detail code, or
+// detail|row for per-row codes) may alert at now: never before, or at
+// least AlertInterval ago.
 func (s State) AlertDue(detail string, now time.Time) bool {
 	last, ok := s.Alerted[detail]
 	return !ok || now.Sub(last) >= AlertInterval

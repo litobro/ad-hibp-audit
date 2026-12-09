@@ -1,6 +1,7 @@
 package drift
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -134,5 +135,36 @@ func TestStateAlertDue(t *testing.T) {
 	}
 	if !s.AlertDue("not_readable", t0.Add(24*time.Hour)) {
 		t.Fatal("not due after 24 h")
+	}
+}
+
+// A rename refused while a reader holds drift.json is retried (10 times,
+// 200 ms apart) instead of failing the save.
+func TestStateSaveRetriesRename(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "drift.json")
+	oldRename, oldSleep := stateRename, stateSleep
+	t.Cleanup(func() { stateRename, stateSleep = oldRename, oldSleep })
+	var slept []time.Duration
+	stateSleep = func(d time.Duration) { slept = append(slept, d) }
+	fails := 3
+	stateRename = func(a, b string) error {
+		if fails > 0 {
+			fails--
+			return errors.New("sharing violation")
+		}
+		return os.Rename(a, b)
+	}
+	if err := NewState().Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if len(slept) != 3 || slept[0] != 200*time.Millisecond {
+		t.Fatalf("slept %v", slept)
+	}
+	fails = 100
+	if err := NewState().Save(p); err == nil {
+		t.Fatal("no error after the retries")
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(p)); len(ents) != 1 {
+		t.Fatalf("leftover temp files: %v", ents)
 	}
 }
