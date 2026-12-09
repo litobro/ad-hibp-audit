@@ -395,11 +395,14 @@ type fakeReads struct {
 	groups map[GUID]GroupAttrs
 	gmsas  map[GUID]GMSAState
 	hidden map[GUID]map[string]bool
+	// inexact marks gMSAs whose membership descriptor reads as not in the
+	// standard form (GMSAState.RetrieversExact false). Default: exact.
+	inexact map[GUID]bool
 }
 
 func newFakeReads() fakeReads {
 	return fakeReads{psos: map[GUID]PSOInfo{}, sds: map[GUID]*SecurityDescriptor{}, groups: map[GUID]GroupAttrs{},
-		gmsas: map[GUID]GMSAState{}, hidden: map[GUID]map[string]bool{}}
+		gmsas: map[GUID]GMSAState{}, hidden: map[GUID]map[string]bool{}, inexact: map[GUID]bool{}}
 }
 
 // hiddenOf returns the first of attrs hidden on g, or "".
@@ -440,6 +443,18 @@ func (f *Fake) SetGroupAttrs(g GUID, a GroupAttrs) { f.mu.Lock(); f.rd.groups[g]
 
 // SetGMSAState stores the state that ReadGMSAState returns for g.
 func (f *Fake) SetGMSAState(g GUID, s GMSAState) { f.mu.Lock(); f.rd.gmsas[g] = s; f.mu.Unlock() }
+
+// SetGMSAExact sets what ReadGMSAState reports as RetrieversExact for g
+// (true unless set false here).
+func (f *Fake) SetGMSAExact(g GUID, exact bool) {
+	f.mu.Lock()
+	if exact {
+		delete(f.rd.inexact, g)
+	} else {
+		f.rd.inexact[g] = true
+	}
+	f.mu.Unlock()
+}
 
 // Hide makes reads of g report attr (an LDAP attribute name) as not readable.
 func (f *Fake) Hide(g GUID, attr string) { f.mu.Lock(); f.rd.hide(g, attr); f.mu.Unlock() }
@@ -496,5 +511,6 @@ func (f *Fake) ReadGMSAState(_ context.Context, g GUID) (GMSAState, error) {
 	}
 	s.Retrievers = append([]string(nil), s.Retrievers...)
 	s.SPNs = append([]string(nil), s.SPNs...)
+	s.RetrieversExact = !f.rd.inexact[g]
 	return s, nil
 }

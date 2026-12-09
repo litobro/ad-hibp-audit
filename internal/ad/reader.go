@@ -35,8 +35,12 @@ type GroupAttrs struct {
 type GMSAState struct {
 	DN, SAM    string
 	Retrievers []string // SIDs allowed by msDS-GroupMSAMembership
-	Enabled    bool     // userAccountControl ACCOUNTDISABLE clear
-	SPNs       []string
+	// RetrieversExact is false when msDS-GroupMSAMembership is not exactly
+	// the form GMSAMembershipSD writes (see GMSARetrievers), even if the
+	// SIDs match: a deny ACE, another mask, ACE flags or another owner.
+	RetrieversExact bool
+	Enabled         bool // userAccountControl ACCOUNTDISABLE clear
+	SPNs            []string
 }
 
 // ObjectReader reads managed objects by objectGUID. Each method returns
@@ -107,11 +111,11 @@ func parseGMSAState(e *ldap.Entry) (GMSAState, error) {
 	if err != nil {
 		return GMSAState{}, fmt.Errorf("ad: %s userAccountControl %q", e.DN, e.GetAttributeValue("userAccountControl"))
 	}
-	r, _, err := GMSARetrievers(e.GetRawAttributeValue("msDS-GroupMSAMembership"))
+	r, exact, err := GMSARetrievers(e.GetRawAttributeValue("msDS-GroupMSAMembership"))
 	if err != nil {
 		return GMSAState{}, fmt.Errorf("ad: %s msDS-GroupMSAMembership: %w", e.DN, err)
 	}
-	return GMSAState{DN: e.DN, SAM: e.GetAttributeValue("sAMAccountName"), Retrievers: r,
+	return GMSAState{DN: e.DN, SAM: e.GetAttributeValue("sAMAccountName"), Retrievers: r, RetrieversExact: exact,
 		Enabled: uac&uacAccountDisabled == 0, SPNs: e.GetAttributeValues("servicePrincipalName")}, nil
 }
 

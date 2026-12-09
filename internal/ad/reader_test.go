@@ -194,3 +194,56 @@ var (
 	_ ObjectReader = (*Fake)(nil)
 	_ ObjectReader = (*FakeAdmin)(nil)
 )
+
+func TestParseGMSAStateRetrieversExact(t *testing.T) {
+	mk := func(sd *SecurityDescriptor) *ldap.Entry {
+		return ldap.NewEntry("CN=svc,DC=corp,DC=contoso,DC=com", map[string][]string{
+			"sAMAccountName": {"svc$"}, "userAccountControl": {"4096"},
+			"msDS-GroupMSAMembership": {mustSD(t, sd)},
+		})
+	}
+	ace := ACE{Type: AceAccessAllowed, Mask: gmsaRetrieveMask, SID: "S-1-5-21-1-2-3-1100"}
+	st, err := parseGMSAState(mk(&SecurityDescriptor{Owner: sidBuiltinAdmins, DACL: &ACL{Revision: aclRevision, ACEs: []ACE{ace}}}))
+	if err != nil || !st.RetrieversExact {
+		t.Fatalf("exact: %+v, %v", st, err)
+	}
+	odd := ace
+	odd.Mask = 0x10000000
+	st, err = parseGMSAState(mk(&SecurityDescriptor{Owner: sidBuiltinAdmins, DACL: &ACL{Revision: aclRevision, ACEs: []ACE{odd}}}))
+	if err != nil || st.RetrieversExact || !slices.Equal(st.Retrievers, []string{ace.SID}) {
+		t.Fatalf("inexact: %+v, %v", st, err)
+	}
+}
+
+func TestFakeGMSAExactDefaultAndSetter(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake()
+	g := GUID{7}
+	f.SetGMSAState(g, GMSAState{DN: "CN=s", Enabled: true})
+	if s, _ := f.ReadGMSAState(ctx, g); !s.RetrieversExact {
+		t.Fatal("Fake default not exact")
+	}
+	f.SetGMSAExact(g, false)
+	if s, _ := f.ReadGMSAState(ctx, g); s.RetrieversExact {
+		t.Fatal("Fake SetGMSAExact(false) ignored")
+	}
+	f.SetGMSAExact(g, true)
+	if s, _ := f.ReadGMSAState(ctx, g); !s.RetrieversExact {
+		t.Fatal("Fake SetGMSAExact(true) ignored")
+	}
+
+	a := NewFakeAdmin("DC=corp,DC=contoso,DC=com")
+	info := a.AddGMSA("svc", []string{"S-1-5-21-1-2-3-1100"})
+	if s, _ := a.ReadGMSAState(ctx, info.GUID); !s.RetrieversExact {
+		t.Fatal("FakeAdmin default not exact")
+	}
+	a.SetGMSAExact(info.GUID, false)
+	if s, _ := a.ReadGMSAState(ctx, info.GUID); s.RetrieversExact {
+		t.Fatal("FakeAdmin SetGMSAExact(false) ignored")
+	}
+	a.SetGMSAExact(info.GUID, true)
+	a.SetGMSAInexact(info.SAM)
+	if s, _ := a.ReadGMSAState(ctx, info.GUID); s.RetrieversExact {
+		t.Fatal("FakeAdmin SetGMSAInexact ignored")
+	}
+}

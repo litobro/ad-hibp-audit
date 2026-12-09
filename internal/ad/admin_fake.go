@@ -556,7 +556,8 @@ func (f *FakeAdmin) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error
 	var st *GMSAState
 	for _, x := range f.gmsas {
 		if x.GUID == g {
-			st = &GMSAState{DN: x.DN, SAM: x.SAM, Retrievers: slices.Clone(x.Retrievers), Enabled: true}
+			st = &GMSAState{DN: x.DN, SAM: x.SAM, Retrievers: slices.Clone(x.Retrievers), Enabled: true,
+				RetrieversExact: !f.inexact[strings.ToLower(x.SAM)]}
 			if e := f.gmsaX[g]; e != nil {
 				st.Enabled, st.SPNs = !e.disabled, slices.Clone(e.spns)
 			}
@@ -569,6 +570,11 @@ func (f *FakeAdmin) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error
 	if a := f.hiddenAttr(g, "msDS-GroupMSAMembership", "userAccountControl"); a != "" {
 		return GMSAState{}, notReadable(a, st.DN)
 	}
+	f.Fake.mu.Lock()
+	if f.Fake.rd.inexact[g] {
+		st.RetrieversExact = false
+	}
+	f.Fake.mu.Unlock()
 	return *st, nil
 }
 
