@@ -651,6 +651,31 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	if !discard && sha256Hex(saved) != v.SHA256 {
 		return e.finish(cmd, errors.New("adhibp.yaml has edits not yet applied (adhibp diff shows them); use --discard-edits to replace them"))
 	}
+
+	// The plan is built from the config in memory; adhibp.yaml and its .bak
+	// are written only once the changes are confirmed.
+	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, plan.Options{})
+	if err != nil {
+		return e.finish(cmd, hintRegistry(err))
+	}
+	fmt.Fprintf(e.out, "adopting: %s\n", strings.Join(labels, ", "))
+	if len(p.Changes) == 0 {
+		printWarnings(e.out, p)
+		fmt.Fprintln(e.out, "no object changes; the config is recorded as a new version")
+	} else if err := p.Render(e.out); err != nil {
+		return e.finish(cmd, err)
+	}
+	for _, l := range alsoChanges(p, items) {
+		fmt.Fprintln(e.out, l)
+	}
+	if !yes {
+		fmt.Fprint(e.out, "apply these changes? [y/N] ")
+		if !confirm(e.in) {
+			fmt.Fprintln(e.errOut, "nothing applied; adhibp.yaml not changed")
+			return 1
+		}
+	}
+
 	if err := writeBak(path+".bak", saved); err != nil {
 		return e.finish(cmd, fmt.Errorf("write backup: %w", err))
 	}
@@ -667,31 +692,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 			return e.finish(cmd, cause)
 		}
 		fmt.Fprintln(e.errOut, "adhibp.yaml restored; nothing applied")
-		if cause == nil {
-			return 1
-		}
 		return e.finish(cmd, cause)
-	}
-
-	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, plan.Options{})
-	if err != nil {
-		return restore(hintRegistry(err))
-	}
-	fmt.Fprintf(e.out, "adopting: %s\n", strings.Join(labels, ", "))
-	if len(p.Changes) == 0 {
-		printWarnings(e.out, p)
-		fmt.Fprintln(e.out, "no object changes; the config is recorded as a new version")
-	} else if err := p.Render(e.out); err != nil {
-		return restore(err)
-	}
-	for _, l := range alsoChanges(p, items) {
-		fmt.Fprintln(e.out, l)
-	}
-	if !yes {
-		fmt.Fprint(e.out, "apply these changes? [y/N] ")
-		if !confirm(e.in) {
-			return restore(nil)
-		}
 	}
 	from := strconv.FormatInt(v.ID, 10)
 	if err := plan.ApplyWith(ctx, p, cfg, hash, src.adm, src.reg, src.host, plan.Options{}); err != nil {

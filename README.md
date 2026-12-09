@@ -490,9 +490,10 @@ change outside the adopted objects. What the config cannot express (an extra
 ACE, a changed owner, a rename) cannot be adopted; use `revert`. Unapplied
 edits to `adhibp.yaml` stop the command unless you pass `--discard-edits`.
 It exits 1 when `all` leaves items not adopted, when you decline, and when
-the apply succeeds but `desired.json` cannot be written. The previous file
-is kept as `adhibp.yaml.bak` and restored if the apply is
-declined or fails before anything changes.
+the apply succeeds but `desired.json` cannot be written. `adhibp.yaml` is
+written only after you confirm (a declined adopt leaves it and any `.bak`
+untouched); the previous file is then kept as `adhibp.yaml.bak` and restored
+if the apply fails before anything changes.
 
 **Revoking ACEs `plan` no longer wants.** `plan` lists `revoke ace` changes
 for ACEs that grant a right to the sync or audit gMSA and that the config does

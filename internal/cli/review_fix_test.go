@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -149,5 +150,24 @@ func TestDriftPlanErrorExit3(t *testing.T) {
 	code, out := h.drift()
 	if code != 3 || !strings.Contains(out, "could not check: plan: ") {
 		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+}
+
+// Minor: a declined drift adopt never writes adhibp.yaml or its .bak.
+func TestDriftAdoptDeclinedWritesNothing(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12 })
+	before := h.configBytes()
+	st, _ := os.Stat(h.paths().Config())
+	code, out := h.driftAdopt("n\n", "-m", "x", p.Name, "min_length")
+	if code != 1 || !strings.Contains(out, "[y/N]") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if _, err := os.Stat(h.paths().Config() + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("adhibp.yaml.bak written on decline: %v", err)
+	}
+	st2, _ := os.Stat(h.paths().Config())
+	if string(h.configBytes()) != string(before) || !st2.ModTime().Equal(st.ModTime()) {
+		t.Fatal("adhibp.yaml written on decline")
 	}
 }
