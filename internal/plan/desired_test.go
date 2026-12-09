@@ -74,7 +74,8 @@ func TestDesiredStateFromConfig(t *testing.T) {
 			}
 		}
 		gdn, _ := e.ad.FindGroup(ctx, c.name)
-		if !slices.Equal(p.AppliesTo, []string{gdn}) {
+		gg, _ := e.ad.GUIDOf(ctx, gdn)
+		if !slices.Equal(p.AppliesTo, []drift.GroupRef{{GUID: gg, Name: c.name}}) {
 			t.Errorf("PSO %s applies to %v, want %s", c.name, p.AppliesTo, gdn)
 		}
 	}

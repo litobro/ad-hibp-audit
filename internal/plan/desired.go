@@ -80,8 +80,12 @@ func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		if n, ok := regName[g]; ok {
 			name = n
 		}
+		gg, ok := df.groupGUID[strings.ToLower(p.Group)]
+		if !ok {
+			return drift.Desired{}, fmt.Errorf("plan: desired state: group %s does not exist yet", p.Group)
+		}
 		out.PSOs = append(out.PSOs, drift.PSOWant{GUID: g, Name: name, Settings: psoSettings(p),
-			Fields: append([]string(nil), drift.PSOFields...), AppliesTo: []string{m.groupDN[strings.ToLower(p.Group)]}})
+			Fields: append([]string(nil), drift.PSOFields...), AppliesTo: []drift.GroupRef{{GUID: gg, Name: p.Group}}})
 	}
 
 	for _, name := range m.Groups {

@@ -2,9 +2,11 @@ package ad
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/go-ldap/ldap/v3"
 )
@@ -162,12 +164,62 @@ func (d *ldapDir) byGUID(ctx context.Context, g GUID, attrs []string, extra ...l
 	return d.one(ctx, guidDN(g), ldap.ScopeBaseObject, "(objectClass=*)", attrs, extra...)
 }
 
+// extendedDNOID is LDAP_SERVER_EXTENDED_DN_OID: DN-valued attributes come
+// back as "<GUID=hex>;<SID=hex>;dn" (hex format, the default without a
+// control value), so a link is resolved to its objectGUID in the same read.
+const extendedDNOID = "1.2.840.113556.1.4.529"
+
+func extendedDNControl() ldap.Control {
+	return &ldap.ControlString{ControlType: extendedDNOID, Criticality: true}
+}
+
+// parseExtendedDN splits an extended DN ("<GUID=hex>;<SID=hex>;dn") into
+// the objectGUID and the plain DN. A value without a GUID part returns
+// the zero GUID and the value as given.
+func parseExtendedDN(v string) (GUID, string, error) {
+	var g GUID
+	for strings.HasPrefix(v, "<") {
+		end := strings.Index(v, ">")
+		if end < 0 {
+			return GUID{}, "", fmt.Errorf("ad: bad extended DN %q", v)
+		}
+		part := v[1:end]
+		v = strings.TrimPrefix(v[end+1:], ";")
+		if h, ok := strings.CutPrefix(part, "GUID="); ok {
+			b, err := hex.DecodeString(h)
+			if err != nil {
+				return GUID{}, "", fmt.Errorf("ad: bad extended DN GUID %q", h)
+			}
+			if g, err = guidFromBytes(b); err != nil {
+				return GUID{}, "", err
+			}
+		}
+	}
+	return g, v, nil
+}
+
 func (d *ldapDir) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) {
-	e, err := d.byGUID(ctx, g, psoReadAttrs)
+	e, err := d.byGUID(ctx, g, psoReadAttrs, extendedDNControl())
 	if err != nil {
 		return PSOInfo{}, err
 	}
-	return parsePSOEntry(e)
+	if _, dn, err := parseExtendedDN(e.DN); err == nil {
+		e.DN = dn
+	}
+	p, err := parsePSOEntry(e)
+	if err != nil {
+		return PSOInfo{}, err
+	}
+	p.AppliesTo, p.AppliesToGUIDs = nil, nil
+	for _, v := range e.GetAttributeValues("msDS-PSOAppliesTo") {
+		ag, dn, err := parseExtendedDN(v)
+		if err != nil {
+			return PSOInfo{}, err
+		}
+		p.AppliesTo = append(p.AppliesTo, dn)
+		p.AppliesToGUIDs = append(p.AppliesToGUIDs, ag)
+	}
+	return p, nil
 }
 
 func (d *ldapDir) Visible(ctx context.Context, g GUID) error {

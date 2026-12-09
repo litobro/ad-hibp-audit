@@ -68,7 +68,7 @@ func mustGMSA(h *harness, sam string) ad.GMSAInfo {
 func TestDriftRevertKeepsUnparsedGroupACE(t *testing.T) {
 	h := installedRevert(t)
 	want, _ := h.desired()
-	rotate := want.PSOs[1].AppliesTo[0]
+	rotate, _ := h.adm.ResolveGUID(context.Background(), want.PSOs[1].AppliesTo[0].GUID)
 	raw := ad.ACE{Type: 0x0c, Raw: []byte{0x0c, 0, 0x0c, 0, 1, 2, 3, 4, 5, 6, 7, 8}}
 	h.addACE(rotate, raw)
 	code, out := h.driftRevert("", "--yes", "-m", "undo")

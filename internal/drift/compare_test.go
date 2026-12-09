@@ -72,7 +72,7 @@ func fixture() (*ad.Fake, Desired) {
 		SyncSID: syncSID, AuditSID: auditSID, DomainAdminsSID: daSID,
 		PSOs: []PSOWant{{GUID: psoGUID, Name: "PSO-Baseline", Settings: baseline,
 			Fields:    []string{"min_length", "history", "complexity", "max_age", "min_age", "lockout.threshold", "lockout.duration", "lockout.window"},
-			AppliesTo: []string{flaggedDN}}},
+			AppliesTo: []GroupRef{{GUID: groupGUID, Name: "adhibp-flagged"}}}},
 		Groups: []GroupWant{{GUID: groupGUID, Name: "adhibp-flagged", GroupType: -2147483646}},
 		Targets: []TargetWant{
 			{GUID: headGUID, Name: "domain head", ACEs: []string{aceReplGet.SDDL(), aceReplGetAll.SDDL()}},
@@ -160,7 +160,7 @@ func TestComparePSOAppliesTo(t *testing.T) {
 		AppliesTo: []string{strings.ToUpper(flaggedDN), other}})
 	got := one(t, f, d)
 	if got.Attribute != "applies_to" || got.Adoptable || got.Kind != "pso" ||
-		got.Expected != flaggedDN || got.Found != strings.ToUpper(flaggedDN)+"; "+other {
+		got.Expected != "adhibp-flagged" || got.Found != "adhibp-flagged; "+other {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -461,7 +461,7 @@ func TestDesiredRoundTrip(t *testing.T) {
 	if string(b) != string(b2) {
 		t.Fatal("Marshal not deterministic")
 	}
-	if !strings.Contains(string(b), "\n  \"format\": 1,") {
+	if !strings.Contains(string(b), "\n  \"format\": 2,") {
 		t.Fatalf("not indented JSON:\n%s", b)
 	}
 	if i, j := strings.Index(string(b), `"adhibp-flagged"`), strings.Index(string(b), `"domain head"`); i < 0 || j < 0 {
@@ -487,12 +487,15 @@ func TestDesiredRoundTrip(t *testing.T) {
 		t.Fatalf("fields lost: %+v", got)
 	}
 
-	bad := strings.Replace(string(b), `"format": 1`, `"format": 2`, 1)
-	if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Read(p); err == nil || !strings.Contains(err.Error(), "format") {
-		t.Fatalf("format 2 accepted: %v", err)
+	// Format 1 (applies-to as DNs) and any other format are refused.
+	for _, f := range []string{`"format": 1`, `"format": 3`} {
+		bad := strings.Replace(string(b), `"format": 2`, f, 1)
+		if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Read(p); err == nil || !strings.Contains(err.Error(), "format") {
+			t.Fatalf("%s accepted: %v", f, err)
+		}
 	}
 	if _, err := Read(filepath.Join(t.TempDir(), "none.json")); err == nil {
 		t.Fatal("missing file accepted")

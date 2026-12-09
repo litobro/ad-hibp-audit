@@ -557,7 +557,44 @@ func (f *FakeAdmin) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) 
 	if a := f.hiddenAttr(g, psoAttrNames...); a != "" {
 		return PSOInfo{}, notReadable(a, found.DN)
 	}
+	found.AppliesToGUIDs = nil
+	for _, dn := range found.AppliesTo {
+		ag, _ := f.GUIDOf(ctx, dn)
+		found.AppliesToGUIDs = append(found.AppliesToGUIDs, ag)
+	}
 	return *found, nil
+}
+
+// MoveGroup moves a group to newParent, as AD does: same objectGUID, new
+// DN, and every PSO linked to it (msDS-PSOAppliesTo) follows the move.
+// It returns the new DN.
+func (f *FakeAdmin) MoveGroup(dn, newParent string) string {
+	f.Fake.mu.Lock()
+	gr := f.Fake.groups[CanonicalDN(dn)]
+	first, _, _ := strings.Cut(gr.dn, ",")
+	newDN := first + "," + newParent
+	delete(f.Fake.groups, CanonicalDN(dn))
+	gr.dn = newDN
+	f.Fake.groups[CanonicalDN(newDN)] = gr
+	if a, ok := f.Fake.rd.groups[gr.guid]; ok {
+		a.DN = newDN
+		f.Fake.rd.groups[gr.guid] = a
+	}
+	f.Fake.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if sd, ok := f.sds[CanonicalDN(dn)]; ok {
+		delete(f.sds, CanonicalDN(dn))
+		f.sds[CanonicalDN(newDN)] = sd
+	}
+	for _, p := range f.psos {
+		for i, a := range p.AppliesTo {
+			if CanonicalDN(a) == CanonicalDN(dn) {
+				p.AppliesTo[i] = newDN
+			}
+		}
+	}
+	return newDN
 }
 
 // Visible also knows gMSAs, PSOs and OUs.

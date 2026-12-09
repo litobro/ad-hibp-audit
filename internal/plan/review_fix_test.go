@@ -138,3 +138,19 @@ func TestPlanGrantsPSCListContents(t *testing.T) {
 		t.Fatalf("revokes:\n%s", render(p))
 	}
 }
+
+// I4: a managed group moved to another OU keeps its objectGUID, and the PSO
+// link follows it: no applies_to drift, and plan stays empty.
+func TestMovedGroupIsNotAppliesToDrift(t *testing.T) {
+	e := installed(t)
+	d := e.desired(t)
+	other := "OU=Groups," + domainDN
+	e.ad.AddOU(other)
+	e.ad.MoveGroup("CN=PSO-Rotate,"+usersCN, other)
+	if f, errs := drift.Compare(context.Background(), d, ad.AdminReader(e.ad), nil, true); len(f) != 0 || len(errs) != 0 {
+		t.Fatalf("drift after a group move: %+v %+v", f, errs)
+	}
+	if p := e.build(t); len(p.Changes) != 0 {
+		t.Fatalf("plan after a group move:\n%s", render(p))
+	}
+}

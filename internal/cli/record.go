@@ -10,7 +10,6 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
-	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/version"
@@ -135,8 +134,9 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 // writeDesired writes state\desired.json for the hourly drift check after a
 // successful apply (design 6.2). version is the id recordApplied returned;
 // 0 means nothing was recorded (the config matches the latest version), and
-// then desired.json is rewritten only if it is missing, unreadable or names
-// another version.
+// desired.json is written for the latest version. It is always rewritten:
+// it is cheap, and an apply that recorded nothing may still have changed
+// what it holds (a moved group, a new build's format).
 func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, version int64) error {
 	path := plan.DesiredPath(host.Root())
 	if version == 0 {
@@ -145,13 +145,6 @@ func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyReg
 			return fmt.Errorf("no recorded config version: %w", err)
 		}
 		version, sha = latest.ID, latest.SHA256
-		read := e.readDesired
-		if read == nil {
-			read = drift.Read
-		}
-		if cur, err := read(path); err == nil && cur.Version == version {
-			return nil
-		}
 	}
 	d, err := plan.DesiredState(ctx, cfg, adm, reg, host, version, sha)
 	if err != nil {

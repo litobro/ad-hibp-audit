@@ -58,18 +58,26 @@ func TestApplyWritesDesired(t *testing.T) {
 	}
 }
 
-func TestIdenticalApplyRewritesMissingDesired(t *testing.T) {
+func TestIdenticalApplyRewritesDesired(t *testing.T) {
 	h := installed(t)
 	want := h.versions()[0].ID
 	p := plan.DesiredPath(h.host.Root())
 
-	// Present, at the latest version: left alone.
+	// Present, at the latest version, but its content out of date (here:
+	// no PSOs): an apply with an unchanged config rewrites it anyway.
+	d, fp := h.desired()
+	d.PSOs = nil
+	fp.Data, _ = json.Marshal(d)
+	h.host.Paths[p] = fp
 	n := h.desiredWrites()
 	if code := h.apply("again"); code != 0 {
 		t.Fatalf("apply: exit %d: %s", code, h.err.String())
 	}
-	if h.desiredWrites() != n || len(h.versions()) != 1 {
-		t.Fatalf("identical apply rewrote desired.json or recorded a version")
+	if h.desiredWrites() != n+1 || len(h.versions()) != 1 {
+		t.Fatalf("identical apply: %d desired writes (want %d), %d versions", h.desiredWrites(), n+1, len(h.versions()))
+	}
+	if d, _ := h.desired(); d.Version != want || len(d.PSOs) != 2 {
+		t.Fatalf("desired not rewritten: version %d, %d PSOs", d.Version, len(d.PSOs))
 	}
 
 	// Missing: rewritten.

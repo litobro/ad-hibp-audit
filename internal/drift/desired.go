@@ -14,7 +14,10 @@ import (
 )
 
 // FormatVersion is the desired.json format this build reads and writes.
-const FormatVersion = 1
+// Format 2 holds PSOWant.AppliesTo as objectGUIDs; format 1 (DNs) is
+// refused, so the hourly check reports desired_unreadable until the next
+// apply rewrites the file.
+const FormatVersion = 2
 
 // Desired is the compared state of the last applied version, written by
 // apply as state\desired.json and read by the hourly drift job.
@@ -50,7 +53,13 @@ type PSOWant struct {
 	Name      string         `json:"name"`
 	Settings  ad.PSOSettings `json:"settings"`
 	Fields    []string       `json:"fields"`
-	AppliesTo []string       `json:"applies_to"` // DNs
+	AppliesTo []GroupRef     `json:"applies_to"`
+}
+
+// GroupRef is a group by objectGUID, with its name for display.
+type GroupRef struct {
+	GUID ad.GUID `json:"guid"`
+	Name string  `json:"name"`
 }
 
 // GroupWant is a managed group.
@@ -137,7 +146,8 @@ func (d Desired) Marshal() ([]byte, error) {
 	d.PSOs = slices.Clone(d.PSOs)
 	for i := range d.PSOs {
 		d.PSOs[i].Fields = sorted(d.PSOs[i].Fields)
-		d.PSOs[i].AppliesTo = sorted(d.PSOs[i].AppliesTo)
+		d.PSOs[i].AppliesTo = slices.Clone(d.PSOs[i].AppliesTo)
+		slices.SortFunc(d.PSOs[i].AppliesTo, func(a, b GroupRef) int { return byName(a.Name, b.Name, a.GUID, b.GUID) })
 	}
 	slices.SortFunc(d.PSOs, func(a, b PSOWant) int { return byName(a.Name, b.Name, a.GUID, b.GUID) })
 	d.Groups = slices.Clone(d.Groups)

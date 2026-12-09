@@ -220,9 +220,33 @@ func (c *comparer) pso(w PSOWant) {
 		c.add(Finding{Object: w.Name, Attribute: "reversible", Expected: FormatPSOValue("reversible", w.Settings),
 			Found: FormatPSOValue("reversible", p.Settings), Kind: "pso"})
 	}
-	if !sameSet(w.AppliesTo, p.AppliesTo) {
-		c.add(Finding{Object: w.Name, Attribute: "applies_to", Expected: list(w.AppliesTo, "; "),
-			Found: list(p.AppliesTo, "; "), Kind: "pso"})
+	// Compared by objectGUID: a moved or renamed group is the same link.
+	wantG := map[ad.GUID]string{}
+	var expected, found []string
+	for _, a := range w.AppliesTo {
+		wantG[a.GUID] = a.Name
+		expected = append(expected, a.Name)
+	}
+	liveG := map[ad.GUID]bool{}
+	same := len(p.AppliesToGUIDs) == len(p.AppliesTo)
+	for i, dn := range p.AppliesTo {
+		var g ad.GUID
+		if i < len(p.AppliesToGUIDs) {
+			g = p.AppliesToGUIDs[i]
+		}
+		name, ok := wantG[g]
+		if !ok || g == (ad.GUID{}) {
+			same, name = false, dn
+		}
+		liveG[g] = true
+		found = append(found, name)
+	}
+	for g := range wantG {
+		same = same && liveG[g]
+	}
+	if !same {
+		c.add(Finding{Object: w.Name, Attribute: "applies_to", Expected: list(expected, "; "),
+			Found: list(found, "; "), Kind: "pso"})
 	}
 }
 

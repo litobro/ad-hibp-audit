@@ -142,6 +142,9 @@ type PSOInfo struct {
 	DN, Name  string
 	Settings  PSOSettings
 	AppliesTo []string
+	// AppliesToGUIDs are the objectGUIDs of AppliesTo, in the same order.
+	// Only ReadPSOByGUID fills them (a zero GUID: not resolved).
+	AppliesToGUIDs []GUID
 }
 
 // Well-known schema and extended-right GUIDs.

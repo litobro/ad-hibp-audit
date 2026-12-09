@@ -470,7 +470,34 @@ func (f *Fake) ReadPSOByGUID(_ context.Context, g GUID) (PSOInfo, error) {
 		return PSOInfo{}, notReadable(a, p.DN)
 	}
 	p.AppliesTo = append([]string(nil), p.AppliesTo...)
+	p.AppliesToGUIDs = nil
+	for _, dn := range p.AppliesTo {
+		p.AppliesToGUIDs = append(p.AppliesToGUIDs, f.guidOfLocked(dn))
+	}
 	return p, nil
+}
+
+// guidOfLocked resolves dn among every object of the fake, the zero GUID
+// when none has it. The caller holds f.mu.
+func (f *Fake) guidOfLocked(dn string) GUID {
+	k := CanonicalDN(dn)
+	for _, u := range f.users {
+		if CanonicalDN(u.DN) == k {
+			return u.GUID
+		}
+	}
+	if gr, ok := f.groups[k]; ok {
+		return gr.guid
+	}
+	if g, ok := f.ous[k]; ok {
+		return g
+	}
+	for g, a := range f.rd.groups {
+		if CanonicalDN(a.DN) == k {
+			return g
+		}
+	}
+	return GUID{}
 }
 
 // hiddenObject is the Hide attribute that makes an object invisible to

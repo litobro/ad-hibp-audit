@@ -511,7 +511,8 @@ the release 2 rules to objects that already exist, so it may contain changes
 v2.1.x never proposed. Review each one before `adhibp apply`:
 
 - `grant ace` on each of the two managed PSOs: the sync gMSA's read grant,
-  which the hourly drift check needs.
+  and `grant ace Password Settings Container [DA]`: its List Contents grant
+  there. The hourly drift check needs both.
 - `revoke ace` for an ACE naming the sync or audit gMSA that the config does
   not call for, for example a historical Unexpire-Password grant on the
   domain head (`[DA]`). Confirm nothing else relies on it.
@@ -522,6 +523,15 @@ v2.1.x never proposed. Review each one before `adhibp apply`:
 Until the first `apply` on an upgraded host there is no `state\desired.json`,
 so the hourly drift job raises one 1402 `desired_missing` per day and checks
 nothing.
+
+**Upgrading between release 2 builds: run `adhibp apply` once.** A build
+may change the `desired.json` format (format 2 names the groups a PSO
+applies to by objectGUID, so a moved group is not drift). The hourly job
+refuses a file of another format and raises 1402 `desired_unreadable` once
+a day, checking nothing, until the next `apply` rewrites it. `apply`
+rewrites `desired.json` every time it succeeds, even when the config is
+unchanged and no version is recorded, so `adhibp apply -m "upgrade"` after
+the upgrade is enough.
 
 **Password Settings Container visibility.** The sync identity reads each
 managed PSO by its objectGUID; `apply` grants it List Contents on the
