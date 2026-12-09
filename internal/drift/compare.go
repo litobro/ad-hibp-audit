@@ -50,11 +50,15 @@ const (
 func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
 	c := &comparer{ctx: ctx, want: want, r: r, found: map[string]Finding{},
 		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{}, invisible: map[ad.GUID]bool{},
-		wantedAny: map[string]bool{}}
+		wantedAny: map[string]map[ad.GUID]bool{}}
 	for _, t := range want.Targets {
 		for _, a := range t.ACEs {
 			if inheritableSDDL(a) {
-				c.wantedAny[strings.ToUpper(a)] = true
+				k := strings.ToUpper(a)
+				if c.wantedAny[k] == nil {
+					c.wantedAny[k] = map[ad.GUID]bool{}
+				}
+				c.wantedAny[k][t.GUID] = true
 			}
 		}
 	}
@@ -89,11 +93,12 @@ type comparer struct {
 	// see (a PSO when the Password Settings Container is not visible).
 	invisible map[ad.GUID]bool
 	stopped   bool
-	// wantedAny holds every inheritable (CI and IO) wanted ACE of every
-	// target (upper-cased SDDL): an inherited adhibp ACE matching one is
-	// adhibp's own grant inherited from another target. A non-inheritable
-	// wanted ACE never arrives by inheritance, so it is not here.
-	wantedAny map[string]bool
+	// wantedAny maps every inheritable (CI and IO) wanted ACE (upper-cased
+	// SDDL) to the targets that want it: an inherited adhibp ACE matching
+	// one wanted on another target is adhibp's own grant inherited from
+	// there. A non-inheritable wanted ACE never arrives by inheritance, so
+	// it is not here.
+	wantedAny map[string]map[ad.GUID]bool
 }
 
 func (c *comparer) run() {
@@ -406,8 +411,18 @@ func (c *comparer) isAdhibp(sid string) bool {
 	return isSID(sid, c.want.SyncSID) || isSID(sid, c.want.AuditSID)
 }
 
-// aceKey is the SDDL of e with the inherited marker cleared, upper-cased:
-// a wanted ACE is present whether it is explicit or inherited.
+// wantedElsewhere reports whether the inheritable ACE key is wanted on a
+// target other than g.
+func (c *comparer) wantedElsewhere(key string, g ad.GUID) bool {
+	for t := range c.wantedAny[key] {
+		if t != g {
+			return true
+		}
+	}
+	return false
+}
+
+// aceKey is the SDDL of e with the inherited marker cleared, upper-cased.
 func aceKey(e ad.ACE) string {
 	e.Flags &^= ad.AceInherited
 	return strings.ToUpper(e.SDDL())
@@ -425,9 +440,11 @@ func (c *comparer) target(w TargetWant) {
 	if sd.DACL != nil {
 		live = sd.DACL.ACEs
 	}
+	// A wanted ACE is present only as an explicit ACE: an inherited copy
+	// does not stand in for it (it comes from elsewhere and goes with it).
 	have := map[string]bool{}
 	for _, e := range live {
-		if e.Raw == nil {
+		if e.Raw == nil && e.Flags&ad.AceInherited == 0 {
 			have[aceKey(e)] = true
 		}
 	}
@@ -446,9 +463,8 @@ func (c *comparer) target(w TargetWant) {
 				c.add(Finding{Object: w.Name, Attribute: "extra ace", Expected: "none", Found: unparsed(e), Kind: "ace"})
 			}
 		case !c.isAdhibp(e.SID):
-		case wanted[aceKey(e)]:
-			// Wanted here, explicit or inherited.
-		case e.Flags&ad.AceInherited != 0 && c.wantedAny[aceKey(e)]:
+		case e.Flags&ad.AceInherited == 0 && wanted[aceKey(e)]:
+		case e.Flags&ad.AceInherited != 0 && c.wantedElsewhere(aceKey(e), w.GUID):
 			// adhibp's own grant on another target, inherited here.
 		default:
 			c.add(Finding{Object: w.Name, Attribute: "extra ace", Expected: "none", Found: e.SDDL(), Kind: "ace"})

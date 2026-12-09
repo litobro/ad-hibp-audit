@@ -1133,17 +1133,16 @@ func (df *differ) aces() error {
 	return nil
 }
 
-// hasExact reports whether sd holds want exactly, explicit or inherited
-// (the inherited marker is ignored). A broader ACE does not count: it is
-// revoked, and want granted in its place, so the DACL ends as the config
-// says (and as drift compares it).
+// hasExact reports whether sd holds want exactly as an explicit ACE. An
+// inherited copy does not count (drift requires the explicit grant on each
+// target), nor does a broader ACE: it is revoked, and want granted in its
+// place, so the DACL ends as the config says (and as drift compares it).
 func hasExact(sd *ad.SecurityDescriptor, want ad.ACE) bool {
 	if sd.DACL == nil {
 		return false
 	}
 	for _, a := range sd.DACL.ACEs {
-		if a.Raw == nil {
-			a.Flags &^= ad.AceInherited
+		if a.Raw == nil && a.Flags&ad.AceInherited == 0 {
 			if a.Equal(want) {
 				return true
 			}

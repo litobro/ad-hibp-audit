@@ -302,16 +302,6 @@ func TestCompareMissingWantedACE(t *testing.T) {
 	}
 }
 
-func TestCompareWantedACEInherited(t *testing.T) {
-	f, d := fixture()
-	inh := aceReplGet
-	inh.Flags |= ad.AceInherited
-	f.SetSD(headGUID, sdWith("S-1-5-32-544", inh, aceReplGetAll))
-	if fs, errs := run(t, f, d); len(fs) != 0 || len(errs) != 0 {
-		t.Fatalf("%+v %+v", fs, errs)
-	}
-}
-
 func TestCompareExtraACEForGMSA(t *testing.T) {
 	f, d := fixture()
 	extra := ad.ACE{Type: ad.AceAccessAllowed, Mask: ad.RightGenericAll, SID: auditSID}
@@ -712,5 +702,44 @@ func TestComparePSONotFoundNeedsVisibleContainer(t *testing.T) {
 	got := one(t, f2, d2)
 	if got.Key != "pso|PSO-Rotate|exists" || got.Found != "missing" {
 		t.Fatalf("container visible: %+v", got)
+	}
+}
+
+// Review item: on the same target a wanted ACE is satisfied only by an
+// explicit ACE: an identical inherited copy (from a parent grant) does not
+// stand in for a removed explicit grant.
+func TestCompareInheritedCopyDoesNotSatisfyWanted(t *testing.T) {
+	f, d := fixture()
+	inh := aceReplGet
+	inh.Flags |= ad.AceInherited
+	f.SetSD(headGUID, sdWith("S-1-5-32-544", inh, aceReplGetAll))
+	fs, errs := run(t, f, d)
+	if len(errs) != 0 || len(fs) != 2 {
+		t.Fatalf("%+v %+v", fs, errs)
+	}
+	var missing, extra bool
+	for _, g := range fs {
+		missing = missing || (g.Attribute == "ace" && g.Found == "missing" && g.Expected == aceReplGet.SDDL())
+		extra = extra || (g.Attribute == "extra ace" && g.Found == inh.SDDL())
+	}
+	if !missing || !extra {
+		t.Fatalf("want ace missing and extra ace: %+v", fs)
+	}
+}
+
+// Review item: an inheritable wanted ACE inherited onto the target that
+// itself wants it (and no other target does) is extra, and the explicit one
+// missing.
+func TestCompareInheritableWantedOnlyHereInheritedIsExtra(t *testing.T) {
+	f, d := fixture()
+	ouGUID := ad.GUID{30}
+	pwd := acePwdLastSet()
+	inh := pwd
+	inh.Flags |= ad.AceInherited
+	f.SetSD(ouGUID, sdWith(daSID, inh))
+	d.Targets = append(d.Targets, TargetWant{GUID: ouGUID, Name: "OU=Staff", ACEs: []string{pwd.SDDL()}})
+	fs, _ := run(t, f, d)
+	if len(fs) != 2 {
+		t.Fatalf("%+v", fs)
 	}
 }
