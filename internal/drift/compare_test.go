@@ -522,11 +522,40 @@ func TestFormatPSOValue(t *testing.T) {
 // inherited onto the domain head for the sake of the test): not extra.
 func TestCompareInheritedAdhibpACENotExtra(t *testing.T) {
 	f, d := fixture()
-	inh := acePSORead
+	// An inheritable wanted ACE (pwdLastSet write inherited to users, CI+IO)
+	// on an include OU, inherited onto a child that is also a target.
+	ouGUID, childGUID := ad.GUID{30}, ad.GUID{31}
+	pwd := acePwdLastSet()
+	f.SetSD(ouGUID, sdWith(daSID, pwd))
+	inh := pwd
 	inh.Flags |= ad.AceInherited
-	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, inh))
+	f.SetSD(childGUID, sdWith(daSID, inh))
+	d.Targets = append(d.Targets, TargetWant{GUID: ouGUID, Name: "OU=Staff", ACEs: []string{pwd.SDDL()}},
+		TargetWant{GUID: childGUID, Name: "OU=Sub,OU=Staff"})
 	if fs, errs := run(t, f, d); len(fs) != 0 || len(errs) != 0 {
 		t.Fatalf("%+v %+v", fs, errs)
+	}
+}
+
+// acePwdLastSet is the audit gMSA's pwdLastSet write, inherit-only to users.
+func acePwdLastSet() ad.ACE {
+	return ad.ACE{Type: ad.AceAccessAllowedObject, Flags: ad.AceContainerInherit | ad.AceInheritOnly, Mask: ad.RightDSWriteProperty,
+		ObjectFlags: ad.AceObjectTypePresent | ad.AceInheritedObjectTypePresent, ObjectType: ad.AttrPwdLastSet,
+		InheritedObjectType: ad.ClassUser, SID: auditSID}
+}
+
+// Minor: an inherited ACE whose ID-cleared form matches a wanted ACE that
+// is not inheritable (an explicit grant on another target: here the sync
+// member write of a shadow group) is extra: a parent grant with CI+NP for
+// the gMSA must not hide behind it.
+func TestCompareInheritedNonInheritableWantedIsExtra(t *testing.T) {
+	f, d := fixture()
+	inh := aceMember
+	inh.Flags |= ad.AceInherited
+	f.SetSD(headGUID, sdWith("S-1-5-32-544", aceReplGet, aceReplGetAll, inh))
+	got := one(t, f, d)
+	if got.Attribute != "extra ace" || got.Object != "domain head" || got.Found != inh.SDDL() {
+		t.Fatalf("got %+v", got)
 	}
 }
 

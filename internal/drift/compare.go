@@ -53,7 +53,9 @@ func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader,
 		wantedAny: map[string]bool{}}
 	for _, t := range want.Targets {
 		for _, a := range t.ACEs {
-			c.wantedAny[strings.ToUpper(a)] = true
+			if inheritableSDDL(a) {
+				c.wantedAny[strings.ToUpper(a)] = true
+			}
 		}
 	}
 	c.run()
@@ -87,8 +89,10 @@ type comparer struct {
 	// see (a PSO when the Password Settings Container is not visible).
 	invisible map[ad.GUID]bool
 	stopped   bool
-	// wantedAny holds every wanted ACE of every target (upper-cased SDDL):
-	// an inherited adhibp ACE matching one is adhibp's own nested grant.
+	// wantedAny holds every inheritable (CI and IO) wanted ACE of every
+	// target (upper-cased SDDL): an inherited adhibp ACE matching one is
+	// adhibp's own grant inherited from another target. A non-inheritable
+	// wanted ACE never arrives by inheritance, so it is not here.
 	wantedAny map[string]bool
 }
 
@@ -117,6 +121,21 @@ func (c *comparer) run() {
 
 // alive reports whether the check may continue; a cancelled context ends it
 // with one CheckError.
+// inheritableSDDL reports whether an ACE string "(type;flags;...)" has
+// both the CI and IO flags.
+func inheritableSDDL(s string) bool {
+	parts := strings.Split(strings.TrimPrefix(s, "("), ";")
+	if len(parts) < 2 {
+		return false
+	}
+	var ci, io bool
+	for f := strings.ToUpper(parts[1]); len(f) >= 2; f = f[2:] {
+		ci = ci || f[:2] == "CI"
+		io = io || f[:2] == "IO"
+	}
+	return ci && io
+}
+
 func (c *comparer) alive() bool {
 	if c.stopped {
 		return false
@@ -427,7 +446,8 @@ func (c *comparer) target(w TargetWant) {
 				c.add(Finding{Object: w.Name, Attribute: "extra ace", Expected: "none", Found: unparsed(e), Kind: "ace"})
 			}
 		case !c.isAdhibp(e.SID):
-		case e.Flags&ad.AceInherited == 0 && wanted[aceKey(e)]:
+		case wanted[aceKey(e)]:
+			// Wanted here, explicit or inherited.
 		case e.Flags&ad.AceInherited != 0 && c.wantedAny[aceKey(e)]:
 			// adhibp's own grant on another target, inherited here.
 		default:
