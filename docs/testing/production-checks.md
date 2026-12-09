@@ -577,8 +577,8 @@ Use throwaway reason text without user names.
    `drift_adopt`, and there is no 1400 at the next hourly job.
 6. Add an extra ACE for the audit gMSA on a test OU. `adhibp plan` shows a
    `revoke ace` change; `adhibp apply` removes it.
-7. Run `adhibp plan --emit-ps1` (or `apply --emit-ps1 out.ps1`) **once on
-   Windows** against a test OU that holds a broader ACE for the audit gMSA
+7. Run `adhibp apply --emit-ps1 out.ps1 -m "check 8"` (it writes the script
+   instead of applying) **once on Windows** against a test OU that holds a broader ACE for the audit gMSA
    than the one the config wants. Run the script and check the result: the
    exact ACE is present, the broader one is gone, and no other trustee's ACE
    changed.
