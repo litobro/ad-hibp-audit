@@ -12,7 +12,6 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
-	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/version"
 )
@@ -139,7 +138,7 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 // then desired.json is rewritten only if it is missing, unreadable or names
 // another version.
 func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, version int64) error {
-	path := service.Paths{Root: host.Root()}.Desired()
+	path := plan.DesiredPath(host.Root())
 	if version == 0 {
 		latest, err := reg.LatestVersion()
 		if err != nil {

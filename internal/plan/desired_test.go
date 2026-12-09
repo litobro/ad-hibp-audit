@@ -319,3 +319,14 @@ func TestPlanAfterDesiredWriteIsEmpty(t *testing.T) {
 		t.Fatal("changed desired.json ACL not planned")
 	}
 }
+
+// layout and the CLI's writer name desired.json through one function, so
+// the registered path always matches the layout entry, whatever the root.
+func TestDesiredPathMatchesLayout(t *testing.T) {
+	for _, root := range []string{`C:\ProgramData\adhibp`, `C:\odd\\root\`, `D:/mixed\sep`} {
+		p := DesiredPath(root)
+		if slices.IndexFunc(layout(root), func(s PathSpec) bool { return s.Path == p }) < 0 {
+			t.Fatalf("root %q: %q not in layout", root, p)
+		}
+	}
+}

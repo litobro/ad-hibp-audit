@@ -100,7 +100,9 @@ func (c *comparer) service(h HostReader, w ServiceWant, adminRows bool) {
 	if got.Command != w.Command {
 		c.addHost(Finding{Object: w.Name, Attribute: "command", Expected: w.Command, Found: got.Command, Kind: "service"}, true)
 	}
-	if !adminRows {
+	// An empty wanted SDDL means the service keeps its default DACL:
+	// nothing to compare.
+	if !adminRows || w.SDDL == "" {
 		return
 	}
 	if got.SDDL == "" {

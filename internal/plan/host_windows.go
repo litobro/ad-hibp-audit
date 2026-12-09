@@ -332,7 +332,15 @@ func (h *winHost) WriteFileAtomic(path, sddl string, b []byte) error {
 		_ = windows.DeleteFile(tp)
 		return err
 	}
-	if err := windows.MoveFileEx(tp, pp, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	move := func() error {
+		return windows.MoveFileEx(tp, pp, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	}
+	// A reader (the sync service reading desired.json) may hold path open
+	// for a moment: retry the rename on a sharing violation or access denied.
+	transient := func(err error) bool {
+		return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+	}
+	if err := retryMove(move, transient, time.Sleep); err != nil {
 		_ = windows.DeleteFile(tp)
 		return fmt.Errorf("replace %s: %w", path, err)
 	}

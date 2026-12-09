@@ -165,3 +165,20 @@ func TestComparePathReparsePoint(t *testing.T) {
 		t.Fatalf("%v %v", f, e)
 	}
 }
+
+// A service whose desired SDDL is empty keeps its default DACL: there is
+// nothing to compare, so the row is skipped (no finding, no not-readable).
+func TestCompareServiceNoWantedSDDLSkipped(t *testing.T) {
+	want := hostWant()
+	want.Services[0].SDDL = ""
+	h := hostFake()
+	for _, got := range []string{"", "D:(A;;GA;;;WD)"} {
+		s := h.Services["svc"]
+		s.SDDL = got
+		h.Services["svc"] = s
+		f, e := Compare(context.Background(), want, ad.NewFake(), h, true)
+		if len(f) != 0 || len(e) != 0 {
+			t.Fatalf("live %q: %v %v", got, f, e)
+		}
+	}
+}

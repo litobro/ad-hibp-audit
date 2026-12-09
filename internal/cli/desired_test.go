@@ -13,7 +13,7 @@ import (
 // desired parses the desired.json the fake host holds.
 func (h *harness) desired() (drift.Desired, plan.FakePath) {
 	h.t.Helper()
-	fp, ok := h.host.Paths[h.paths().Desired()]
+	fp, ok := h.host.Paths[plan.DesiredPath(h.host.Root())]
 	if !ok {
 		h.t.Fatalf("desired.json not written; stderr %s", h.err.String())
 	}
@@ -27,7 +27,7 @@ func (h *harness) desired() (drift.Desired, plan.FakePath) {
 func (h *harness) desiredWrites() int {
 	n := 0
 	for _, c := range h.host.Calls {
-		if c == "write:"+h.paths().Desired() {
+		if c == "write:"+plan.DesiredPath(h.host.Root()) {
 			n++
 		}
 	}
@@ -61,7 +61,7 @@ func TestApplyWritesDesired(t *testing.T) {
 func TestIdenticalApplyRewritesMissingDesired(t *testing.T) {
 	h := installed(t)
 	want := h.versions()[0].ID
-	p := h.paths().Desired()
+	p := plan.DesiredPath(h.host.Root())
 
 	// Present, at the latest version: left alone.
 	n := h.desiredWrites()
@@ -124,5 +124,14 @@ func TestDesiredWriteFailureExits1AfterApply(t *testing.T) {
 	}
 	if d, _ := h.desired(); d.Version != h.versions()[0].ID {
 		t.Fatalf("desired version %d", d.Version)
+	}
+}
+
+// apply writes desired.json at the path the layout names (plan.DesiredPath),
+// not a separately joined one, so plan finds and checks the same file.
+func TestApplyWritesDesiredAtLayoutPath(t *testing.T) {
+	h := installed(t)
+	if _, ok := h.host.Paths[plan.DesiredPath(h.host.Root())]; !ok {
+		t.Fatalf("desired.json not at %q", plan.DesiredPath(h.host.Root()))
 	}
 }
