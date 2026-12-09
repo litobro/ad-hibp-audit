@@ -22,7 +22,8 @@ import (
 func Drift(args []string, out, errOut io.Writer) int { return runDrift(args, defaultEnv(out, errOut)) }
 
 // driftExit maps the counts to the exit code: 0 none, 1 differences, 3 only
-// check errors.
+// check errors. (2 is a usage error and 4 a drift that could not run at
+// all: driftCannotRun.)
 func driftExit(diffs, checkErrs int) int {
 	switch {
 	case diffs > 0:
@@ -32,6 +33,10 @@ func driftExit(diffs, checkErrs int) int {
 	}
 	return 0
 }
+
+// driftCannotRun is the exit code of `adhibp drift` when it could not run
+// (no history, no connection, a desired state that cannot be derived).
+const driftCannotRun = 4
 
 // desiredLine says what state\desired.json holds relative to the latest
 // applied version. It is informational: drift never reads it for the compare.
@@ -91,13 +96,15 @@ func (e *env) openLatest(ctx context.Context, c *common) (*driftSource, error) {
 	return &driftSource{reg: reg, latest: latest, cfg: cfg, host: host, adm: adm}, nil
 }
 
-// desired is the state the latest version describes.
-func (s *driftSource) desired(ctx context.Context) (drift.Desired, error) {
-	want, err := plan.DesiredState(ctx, s.cfg, s.adm, s.reg, s.host, s.latest.ID, s.latest.SHA256)
+// desired is the state the latest version describes, built even when
+// managed objects are missing or renamed; what cannot be derived comes back
+// as check errors.
+func (s *driftSource) desired(ctx context.Context) (drift.Desired, []drift.CheckError, error) {
+	want, cerrs, err := plan.DesiredStateAdmin(ctx, s.cfg, s.adm, s.reg, s.host, s.latest.ID, s.latest.SHA256)
 	if err != nil {
-		return drift.Desired{}, hintRegistry(err)
+		return drift.Desired{}, nil, hintRegistry(err)
 	}
-	return want, nil
+	return want, cerrs, nil
 }
 
 // compare lists the differences between the latest version and live state.
@@ -108,11 +115,12 @@ func (s *driftSource) compare(ctx context.Context) ([]drift.Finding, []drift.Che
 
 // compareWant is compare that also returns the desired state compared.
 func (s *driftSource) compareWant(ctx context.Context) (drift.Desired, []drift.Finding, []drift.CheckError, error) {
-	want, err := s.desired(ctx)
+	want, cerrs, err := s.desired(ctx)
 	if err != nil {
 		return drift.Desired{}, nil, nil, err
 	}
 	f, ce := drift.Compare(ctx, want, ad.AdminReader(s.adm), plan.AdminHostReader(s.host), true)
+	ce = append(cerrs, ce...)
 	return want, f, ce, nil
 }
 
@@ -170,12 +178,12 @@ func runDrift(args []string, e *env) int {
 	ctx := context.Background()
 	src, err := e.openLatest(ctx, &c)
 	if err != nil {
-		return e.finish("drift", err)
+		return e.cannotRun("drift", err)
 	}
 	defer src.adm.Close()
 	findings, errs, err := src.compare(ctx)
 	if err != nil {
-		return e.finish("drift", err)
+		return e.cannotRun("drift", err)
 	}
 	latest := src.latest
 
@@ -195,6 +203,14 @@ func runDrift(args []string, e *env) int {
 		fmt.Fprintf(e.out, "could not check: %s: %s\n", ce.Row, ce.Detail)
 	}
 	return driftExit(len(findings), len(errs))
+}
+
+// cannotRun prints err and returns driftCannotRun (2 for a usage error).
+func (e *env) cannotRun(cmd string, err error) int {
+	if code := e.finish(cmd, err); code == 2 {
+		return code
+	}
+	return driftCannotRun
 }
 
 // revertHints turns the findings left after a revert (or found when
@@ -588,11 +604,10 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	}
 	defer src.adm.Close()
 	v := src.latest
-	want, err := src.desired(ctx)
+	want, findings, _, err := src.compareWant(ctx)
 	if err != nil {
 		return e.finish(cmd, err)
 	}
-	findings, _ := drift.Compare(ctx, want, ad.AdminReader(src.adm), plan.AdminHostReader(src.host), true)
 	items, left, err := pickAdopt(args, findings, want)
 	if err != nil {
 		return e.finish(cmd, err)

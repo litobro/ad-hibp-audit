@@ -154,3 +154,18 @@ func TestMovedGroupIsNotAppliesToDrift(t *testing.T) {
 		t.Fatalf("plan after a group move:\n%s", render(p))
 	}
 }
+
+// I3: DesiredStateAdmin reports a plan-level refusal as a check error
+// instead of failing, and DesiredState still fails.
+func TestDesiredStateAdminPlanErrorIsCheckError(t *testing.T) {
+	e := installed(t)
+	e.ad.AddPSO("Other", ad.PSOSettings{Precedence: 20}) // ties with baseline
+	ctx := context.Background()
+	if _, err := DesiredState(ctx, e.cfg, e.ad, e.reg, e.host, 1, "x"); err == nil {
+		t.Fatal("DesiredState accepted a precedence tie")
+	}
+	_, cerrs, err := DesiredStateAdmin(ctx, e.cfg, e.ad, e.reg, e.host, 1, "x")
+	if err != nil || len(cerrs) != 1 || cerrs[0].Row != "plan" || !strings.Contains(cerrs[0].Detail, "precedence") {
+		t.Fatalf("err %v, check errors %+v", err, cerrs)
+	}
+}

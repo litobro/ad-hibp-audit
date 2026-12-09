@@ -64,6 +64,10 @@ type Options struct {
 	// Admins and remove ace. Without it they are warnings, so a normal apply
 	// never removes someone's delegation silently.
 	RevertGuards bool
+	// desired (DesiredStateAdmin) lets the differ carry on past a group
+	// renamed since apply: it keeps the registry objectGUID for the config
+	// name, so drift reports the rename instead of failing.
+	desired bool
 }
 
 // Change is one step. Op carries what apply and --emit-ps1 need.
@@ -173,7 +177,9 @@ func runDiffer(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry
 	}
 	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: m.groupDN, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
 	if err := df.run(); err != nil {
-		return nil, err
+		// df is returned with the error: after ErrLedgerReset every step
+		// has run, and DesiredStateAdmin uses what it resolved.
+		return df, err
 	}
 	return df, nil
 }
@@ -745,6 +751,12 @@ func (df *differ) group(name string, create bool) error {
 	}
 	if reg != nil {
 		if old, err := df.d.ResolveGUID(df.ctx, reg.GUID); err == nil {
+			if df.opts.desired {
+				// Renamed: the registry object is the one drift compares.
+				df.groupDN[strings.ToLower(name)] = old
+				df.groupGUID[strings.ToLower(name)] = reg.GUID
+				return nil
+			}
 			return fmt.Errorf("plan: group %s (objectGUID %s) is now %s: update the config to its new name", name, reg.GUID, old)
 		}
 		df.warn("group %s (objectGUID %s, recorded in apply.db) no longer exists: it will be created again", name, reg.GUID)

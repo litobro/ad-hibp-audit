@@ -565,6 +565,53 @@ func (f *FakeAdmin) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) 
 	return *found, nil
 }
 
+// RemovePSO deletes the PSO with objectGUID g, as if deleted by hand.
+func (f *FakeAdmin) RemovePSO(g GUID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, p := range f.psos {
+		if p.GUID == g {
+			delete(f.psos, k)
+		}
+	}
+}
+
+// RenameGroup renames a group (CN and sAMAccountName) in place: same
+// objectGUID and SID, new DN; linked PSOs follow. It returns the new DN.
+func (f *FakeAdmin) RenameGroup(dn, newName string) string {
+	f.Fake.mu.Lock()
+	gr := f.Fake.groups[CanonicalDN(dn)]
+	_, rest, _ := strings.Cut(gr.dn, ",")
+	oldName := cnOfDN(gr.dn)
+	newDN := "CN=" + newName + "," + rest
+	delete(f.Fake.groups, CanonicalDN(dn))
+	gr.dn = newDN
+	f.Fake.groups[CanonicalDN(newDN)] = gr
+	if a, ok := f.Fake.rd.groups[gr.guid]; ok {
+		a.DN, a.Name = newDN, newName
+		f.Fake.rd.groups[gr.guid] = a
+	}
+	f.Fake.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if sid, ok := f.sids[strings.ToLower(oldName)]; ok {
+		delete(f.sids, strings.ToLower(oldName))
+		f.sids[strings.ToLower(newName)] = sid
+	}
+	if sd, ok := f.sds[CanonicalDN(dn)]; ok {
+		delete(f.sds, CanonicalDN(dn))
+		f.sds[CanonicalDN(newDN)] = sd
+	}
+	for _, p := range f.psos {
+		for i, a := range p.AppliesTo {
+			if CanonicalDN(a) == CanonicalDN(dn) {
+				p.AppliesTo[i] = newDN
+			}
+		}
+	}
+	return newDN
+}
+
 // MoveGroup moves a group to newParent, as AD does: same objectGUID, new
 // DN, and every PSO linked to it (msDS-PSOAppliesTo) follows the move.
 // It returns the new DN.

@@ -180,7 +180,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `diff [N [M]]` | Shows the config key changes between versions N and M, between N and the config file on disk, or (no arguments) between the latest version and the file on disk. |
 | `show N` | Prints the config as it was in version N. |
 | `rollback N -m <reason> [--discard-edits] [--yes]` | Returns the config to version N: shows the plan, asks to confirm, then applies it and records a new version of kind `rollback`. `--discard-edits` replaces edits to `adhibp.yaml` that were not applied; without it, such edits stop the rollback. |
-| `drift` | Compares live state with the last applied version and lists the differences (see "Drift detection"). Exit 0 none, 1 differences, 2 usage error, 3 only check errors (rows it could not read). |
+| `drift` | Compares live state with the last applied version and lists the differences (see "Drift detection"). Exit 0 none, 1 differences, 2 usage error, 3 only check errors (rows it could not read or derive), 4 it could not run (no applied version, no directory). |
 | `drift revert -m <reason> [--yes]` | Plans the last applied version against live state, shows the plan and the current differences, asks to confirm and applies, fixing only what drifted. Records a new version of kind `drift_revert`. |
 | `drift adopt <object> <attribute>... \| all -m <reason> [--yes] [--discard-edits]` | Writes the live values of the named drifted PSO settings into the config and applies that as a new version of kind `drift_adopt`. |
 | `version` | Prints the version, commit and build date. |
@@ -449,8 +449,18 @@ then one line per difference: `<kind> <object> <attribute>: expected <x>,
 found <y>`, followed by `[adoptable]` (a PSO setting `drift adopt` can take)
 and/or `(not watched hourly)`; then `N differences (version V)`; then
 `could not check: <row>: <detail>` for each row it could not read. Values are
-shown in full whatever `account_names` says. Exit 0 none, 1 differences or
-no applied version yet, 3 only check errors, 2 usage error.
+shown in full whatever `account_names` says. A managed object deleted since
+apply is an `exists` difference and a renamed group a `name` difference (both
+found by the objectGUID in `apply.db`); a problem that would stop `plan` (a
+ledger reset needed, a precedence tie) is a `could not check: plan: ...` line,
+not an abort. Exit 0 none, 1 differences, 2 usage error, 3 only check errors,
+4 the check could not run at all (no applied version yet, history
+unavailable, no connection to a DC).
+
+`drift revert` refuses (exit 1, nothing applied) when its plan holds a change
+that no current difference on the same object calls for (for example a
+service description edited by hand, which drift does not compare): it lists
+those changes; review them with `plan` and make them with `apply`.
 
 **`adhibp drift revert -m <reason> [--yes]`** plans the last applied version
 against live state, prints the plan (including removal of extra gMSA ACEs and

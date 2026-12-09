@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -105,5 +106,48 @@ func TestDriftRevertRefusesUnmatchedChange(t *testing.T) {
 	}
 	if len(h.versions()) != 1 {
 		t.Fatal("refused revert recorded a version")
+	}
+}
+
+// I3: a managed PSO deleted by hand is an exists difference, not an abort.
+func TestDriftDeletedPSO(t *testing.T) {
+	h := installedDrift(t)
+	p := h.firstPSO()
+	h.adm.RemovePSO(p.GUID)
+	code, out := h.drift()
+	if code != 1 || !strings.Contains(out, "pso "+p.Name+" exists: expected present, found missing") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+}
+
+// I3: a managed group renamed by hand is a name difference on the old name.
+func TestDriftRenamedGroup(t *testing.T) {
+	h := installedDrift(t)
+	h.adm.RenameGroup("CN=PSO-Rotate,CN=Users,"+testDomainDN, "PSO-Rotate-Old")
+	code, out := h.drift()
+	if code != 1 || !strings.Contains(out, "group PSO-Rotate name: expected PSO-Rotate, found PSO-Rotate-Old") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+}
+
+// I3: drift that cannot run (no connection) exits 4, not 1.
+func TestDriftConnectFailureExit4(t *testing.T) {
+	h := installedDrift(t)
+	h.e.openAdmin = func(context.Context, string, string) (ad.Admin, error) {
+		return nil, errors.New("no DC answered")
+	}
+	code, out := h.drift()
+	if code != 4 || !strings.Contains(h.err.String(), "no DC answered") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+}
+
+// I3: a plan-level refusal is a check error (exit 3), not an abort.
+func TestDriftPlanErrorExit3(t *testing.T) {
+	h := installedDrift(t)
+	h.adm.AddPSO("Other", ad.PSOSettings{Precedence: 20})
+	code, out := h.drift()
+	if code != 3 || !strings.Contains(out, "could not check: plan: ") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
 	}
 }

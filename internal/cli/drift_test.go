@@ -134,7 +134,7 @@ func TestDriftNoHistory(t *testing.T) {
 	h := newHarness(t)
 	h.writeConfig(nil)
 	code, _ := h.drift()
-	if code != 1 || !strings.Contains(h.err.String(), "no applied config version yet; run adhibp apply") {
+	if code != 4 || !strings.Contains(h.err.String(), "no applied config version yet; run adhibp apply") {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
 }
