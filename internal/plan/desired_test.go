@@ -186,9 +186,22 @@ func TestDesiredStateFromConfig(t *testing.T) {
 		t.Fatalf("logon rights %v, event source %q", d.LogonRights, d.EventSource)
 	}
 
-	// The live directory, just applied, matches it.
+	// The live directory and host, just applied, match it: the host rows
+	// too, read as the administrator's drift command reads them.
 	if f, errs := drift.Compare(ctx, d, e.ad, nil, false); len(f) != 0 || len(errs) != 0 {
 		t.Fatalf("drift right after apply: %+v %+v", f, errs)
+	}
+	// On a real install adhibp.yaml exists before apply, and apply writes
+	// desired.json.
+	e.host.Paths[root+`\adhibp.yaml`] = FakePath{}
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteDesired(e.host, e.reg, root+`\state\desired.json`, d); err != nil {
+		t.Fatal(err)
+	}
+	if f, errs := drift.Compare(ctx, d, ad.AdminReader(e.ad), AdminHostReader(e.host), true); len(f) != 0 || len(errs) != 0 {
+		t.Fatalf("drift with host rows right after apply: %+v %+v", f, errs)
 	}
 	if _, err := d.Marshal(); err != nil {
 		t.Fatal(err)
