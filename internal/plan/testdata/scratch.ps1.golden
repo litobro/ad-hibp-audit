@@ -26,25 +26,51 @@ function Resolve-AdhibpSddl([string]$Template) {
     $s
 }
 
-function Add-AdhibpAce([string]$Path, [string]$Sam, [string]$Rights, [guid]$ObjectType, [bool]$InheritUsers) {
+# Adds exactly this allow ACE unless the DACL already holds it exactly
+# (explicit or inherited), as adhibp apply does. A broader ACE does not
+# count: the plan revokes it after this grant. The ACE is inserted into the
+# raw DACL (after the explicit deny entries), not through AddAccessRule,
+# which would merge it into a broader rule for the same trustee.
+function Add-AdhibpAce([string]$Path, [string]$Sam, [int]$Mask, [guid]$ObjectType, [bool]$InheritUsers) {
     $sid = New-Object System.Security.Principal.SecurityIdentifier (Get-AdhibpSid $Sam)
-    $r = [System.DirectoryServices.ActiveDirectoryRights]$Rights
+    $user = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'
+    $flags = [System.Security.AccessControl.AceFlags]::None
+    $oflags = [System.Security.AccessControl.ObjectAceFlags]::None
+    if ($ObjectType -ne [guid]::Empty) { $oflags = $oflags -bor [System.Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent }
     if ($InheritUsers) {
-        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'Descendents', [guid]'bf967aba-0de6-11d0-a285-00aa003049e2')
-    } else {
-        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'None')
+        $flags = [System.Security.AccessControl.AceFlags]::ContainerInherit -bor [System.Security.AccessControl.AceFlags]::InheritOnly
+        $oflags = $oflags -bor [System.Security.AccessControl.ObjectAceFlags]::InheritedObjectAceTypePresent
     }
     $acl = Get-Acl -Path "AD:\$Path"
     # A NULL DACL grants everyone everything; adding one entry would change
     # its meaning entirely. Refuse, as apply does.
     $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
     if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
-    foreach ($e in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-        if ($e.IdentityReference -eq $sid -and $e.AccessControlType -eq 'Allow' -and $e.ObjectType -eq $rule.ObjectType -and
-            $e.InheritedObjectType -eq $rule.InheritedObjectType -and $e.InheritanceType -eq $rule.InheritanceType -and
-            ($e.ActiveDirectoryRights -band $r) -eq $r) { return }
+    $dacl = $raw.DiscretionaryAcl
+    $pos = 0
+    for ($i = 0; $i -lt $dacl.Count; $i++) {
+        $a = $dacl[$i]
+        if (-not ($a -is [System.Security.AccessControl.QualifiedAce])) { continue }
+        $explicit = -not ($a.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited)
+        if ($explicit -and $a.AceQualifier -eq 'AccessDenied') { $pos = $i + 1 }
+        if ($a.AceQualifier -ne 'AccessAllowed' -or $a.SecurityIdentifier -ne $sid -or $a.AccessMask -ne $Mask) { continue }
+        if (([int]$a.AceFlags -band -bnot 0x10) -ne [int]$flags) { continue }
+        if ($a -is [System.Security.AccessControl.ObjectAce]) {
+            if ($a.ObjectAceFlags -ne $oflags) { continue }
+            if (($oflags -band 1) -and $a.ObjectAceType -ne $ObjectType) { continue }
+            if (($oflags -band 2) -and $a.InheritedObjectAceType -ne $user) { continue }
+        } elseif ($oflags -ne 0) { continue }
+        return
     }
-    $acl.AddAccessRule($rule)
+    if ($oflags -eq 0) {
+        $ace = [System.Security.AccessControl.CommonAce]::new($flags, 'AccessAllowed', $Mask, $sid, $false, $null)
+    } else {
+        $ace = [System.Security.AccessControl.ObjectAce]::new($flags, 'AccessAllowed', $Mask, $sid, $oflags, $ObjectType, $user, $false, $null)
+    }
+    $dacl.InsertAce($pos, $ace)
+    $b = New-Object byte[] $raw.BinaryLength
+    $raw.GetBinaryForm($b, 0)
+    $acl.SetSecurityDescriptorBinaryForm($b, [System.Security.AccessControl.AccessControlSections]::Access)
     Set-Acl -Path "AD:\$Path" -AclObject $acl
 }
 
@@ -321,28 +347,28 @@ Set-AdhibpPso -DN (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZX
 }
 
 # --- 28. grant ace domain head [DA]
-Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
+Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Mask 256 -ObjectType '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
 # --- 29. grant ace domain head [DA]
-Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
+Add-AdhibpAce -Path (D 'REM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Mask 256 -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' -InheritUsers $false
 
 # --- 30. grant ace group PSO-Baseline
-Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
+Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVVzZXJzLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Mask 32 -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
 # --- 31. grant ace group PSO-Rotate
-Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
+Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1Vc2VycyxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Mask 32 -ObjectType 'bf9679c0-0de6-11d0-a285-00aa003049e2' -InheritUsers $false
 
 # --- 32. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
-Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'WriteProperty' -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
+Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Mask 32 -ObjectType 'bf967a0a-0de6-11d0-a285-00aa003049e2' -InheritUsers $true
 
 # --- 33. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
-Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '00299570-246d-11d0-a768-00aa006e0529' -InheritUsers $true
+Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Mask 256 -ObjectType '00299570-246d-11d0-a768-00aa006e0529' -InheritUsers $true
 
 # --- 34. grant ace PSO PSO-Baseline
-Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRhaW5lcixDTj1TeXN0ZW0sREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'GenericRead' -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
+Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRhaW5lcixDTj1TeXN0ZW0sREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Mask 131220 -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
 
 # --- 35. grant ace PSO PSO-Rotate
-Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZXIsQ049U3lzdGVtLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'GenericRead' -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
+Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZXIsQ049U3lzdGVtLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Mask 131220 -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
 
 # --- 36. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {

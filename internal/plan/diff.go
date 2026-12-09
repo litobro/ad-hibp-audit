@@ -100,6 +100,7 @@ const (
 	opGMSAEnable     = "gmsa-enable"
 	opClearSPN       = "clear-spn"
 	opSetOwner       = "set-owner"
+	opForgetACE      = "forget-ace"
 )
 
 // Op is the machine-readable part of a change. Principals are named by
@@ -309,7 +310,7 @@ func (df *differ) run() error {
 			return err
 		}
 	}
-	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.revokes, df.aces, df.guards, df.eventSource, df.logonRights, df.services}
+	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.revokes, df.guards, df.eventSource, df.logonRights, df.services}
 	for _, s := range steps {
 		if err := s(); err != nil {
 			return err
@@ -1401,27 +1402,41 @@ func (df *differ) describeService(s ServiceSpec) string {
 func dnKey(dn string) string { return strings.ToLower(strings.Join(splitDN(dn), ",")) }
 
 // revokeTarget is an object whose DACL plan reads for adhibp ACEs the
-// config no longer calls for.
+// config no longer calls for. GUID is zero only for an object found by DN
+// alone (a legacy KindACE row without a GUID).
 type revokeTarget struct {
 	DN, Name string
+	GUID     ad.GUID
 }
 
 // revokeTargets lists, sorted by DN, the objects whose DACLs plan reads for
 // ACEs to revoke (design 6.4): the domain head; every registry group, PSO
-// and OU; every include OU of the current config; and every target DN in a
-// KindACE registry name (so an include OU that was removed from the config
-// is still checked). A registry object or target that no longer exists is
-// skipped with a warning.
-func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin) ([]revokeTarget, error) {
+// and OU; every include OU of the current config; and the object of every
+// KindACE registry row, resolved by its objectGUID so a moved or renamed
+// OU is still checked (so an include OU that was removed from the config is
+// still checked). A registry group, PSO or OU that no longer exists is
+// skipped with a warning; a KindACE row whose object no longer exists is
+// returned in gone, for plan to forget.
+func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin) (out []revokeTarget, gone []state.Object, err error) {
 	seen := map[string]bool{}
-	var out []revokeTarget
-	add := func(dn, name string) {
+	add := func(dn, name string, g ad.GUID) {
 		if k := dnKey(dn); !seen[k] {
 			seen[k] = true
-			out = append(out, revokeTarget{DN: dn, Name: name})
+			out = append(out, revokeTarget{DN: dn, Name: name, GUID: g})
 		}
 	}
-	add(m.DomainDN, "domain head")
+	guid := func(dn string) (ad.GUID, error) {
+		g, err := d.GUIDOf(ctx, dn)
+		if err != nil {
+			return ad.GUID{}, fmt.Errorf("plan: %s: %w", dn, err)
+		}
+		return g, nil
+	}
+	head, err := guid(m.DomainDN)
+	if err != nil {
+		return nil, nil, err
+	}
+	add(m.DomainDN, "domain head", head)
 	for _, o := range reg {
 		var name string
 		switch o.Kind {
@@ -1440,51 +1455,81 @@ func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("plan: resolve %s %s: %w", o.Kind, o.Name, err)
+			return nil, nil, fmt.Errorf("plan: resolve %s %s: %w", o.Kind, o.Name, err)
 		}
-		add(dn, name)
+		add(dn, name, o.GUID)
 	}
 	for _, ou := range m.IncludeOUs {
-		add(ou, ou)
+		g, err := guid(ou)
+		if err != nil {
+			return nil, nil, err
+		}
+		add(ou, ou, g)
 	}
 	for _, o := range reg {
 		if o.Kind != KindACE {
 			continue
 		}
-		_, dn, _, ok := parseACEName(o.Name)
-		if !ok {
-			m.warn("registered ACE %q cannot be parsed: its target is not checked for revocation", o.Name)
+		if o.GUID == (ad.GUID{}) {
+			// No GUID recorded: fall back to the DN in the row's name.
+			_, dn, _, ok := parseACEName(o.Name)
+			if !ok {
+				m.warn("registered ACE %q has no objectGUID and cannot be parsed: its target is not checked for revocation", o.Name)
+				continue
+			}
+			if seen[dnKey(dn)] {
+				continue
+			}
+			if _, err := d.GUIDOf(ctx, dn); errors.Is(err, ad.ErrNotFound) {
+				gone = append(gone, o)
+				continue
+			} else if err != nil {
+				return nil, nil, fmt.Errorf("plan: %s: %w", dn, err)
+			}
+			add(dn, dn, ad.GUID{})
 			continue
 		}
-		if seen[dnKey(dn)] {
+		dn, err := d.ResolveGUID(ctx, o.GUID)
+		if errors.Is(err, ad.ErrNotFound) {
+			gone = append(gone, o)
 			continue
 		}
-		if _, err := d.GUIDOf(ctx, dn); errors.Is(err, ad.ErrNotFound) {
-			m.warn("%s, recorded in apply.db as holding an adhibp ACE, no longer exists: it is not checked for revocation", dn)
-			continue
-		} else if err != nil {
-			return nil, fmt.Errorf("plan: %s: %w", dn, err)
+		if err != nil {
+			return nil, nil, fmt.Errorf("plan: resolve the object of ACE %q: %w", o.Name, err)
 		}
-		add(dn, dn)
+		add(dn, dn, o.GUID)
 	}
 	sort.Slice(out, func(i, j int) bool { return dnKey(out[i].DN) < dnKey(out[j].DN) })
-	return out, nil
+	return out, gone, nil
 }
 
-// revokes plans a revoke ace change for every explicit allow ACE on a
-// revoke target whose trustee is the sync or audit gMSA and which is not
-// exactly a WantedACEs entry for that target. Because the gMSAs are
-// adhibp's, every such ACE is treated as adhibp's, recorded or not.
+// revokes plans, after the grants:
+//   - a revoke ace change for every explicit allow ACE on a revoke target
+//     whose trustee is the sync or audit gMSA and which is not exactly a
+//     WantedACEs entry for that target. Because the gMSAs are adhibp's,
+//     every such ACE is treated as adhibp's, recorded or not. Grants run
+//     first, so a broader ACE is replaced, never lost: the exact one is
+//     written before the broader one is removed.
+//   - for an explicit deny ACE naming a gMSA, a warning, or with
+//     Options.RevertGuards a remove ace change.
+//   - a forget ace change (registry only) for each KindACE row whose object
+//     no longer exists.
+//
 // Inherited ACEs are never revoked on the child (they are revoked at their
 // source, which is a target when adhibp put them there), ACEs of other
 // trustees are never touched, and ACEs this package cannot decode cannot be
 // attributed (drift reports them).
 func (df *differ) revokes() error {
-	ts, err := revokeTargets(df.ctx, df.m, df.objs, df.d)
+	ts, gone, err := revokeTargets(df.ctx, df.m, df.objs, df.d)
 	if err != nil {
 		return err
 	}
 	df.targets = ts
+	for _, o := range gone {
+		df.add(Change{Kind: "ace", Action: "forget", Target: o.Name,
+			Detail: fmt.Sprintf("its object (objectGUID %s) no longer exists: forget the registry row (no directory change)", o.GUID),
+			Op:     &Op{Type: opForgetACE, Name: o.Name}})
+	}
 	sams := map[string]string{} // upper SID → sAMAccountName
 	for _, id := range df.m.Identities {
 		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
@@ -1514,39 +1559,63 @@ func (df *differ) revokes() error {
 			df.warn("%s has a NULL DACL (it grants everyone full control): fix it by hand", t.DN)
 			continue
 		}
+		da := dnKey(t.DN) == dnKey(df.m.DomainDN)
 		var done []ad.ACE
 	next:
 		for _, e := range sd.DACL.ACEs {
 			sam, ours := sams[strings.ToUpper(e.SID)]
-			if e.Raw != nil || !ours || e.Flags&ad.AceInherited != 0 ||
-				(e.Type != ad.AceAccessAllowed && e.Type != ad.AceAccessAllowedObject) {
+			if e.Raw != nil || !ours || e.Flags&ad.AceInherited != 0 {
 				continue
 			}
-			for _, w := range slices.Concat(wanted[dnKey(t.DN)], done) {
+			for _, w := range done {
+				if e.Equal(w) {
+					continue next
+				}
+			}
+			switch e.Type {
+			case ad.AceAccessDenied, ad.AceAccessDeniedObject:
+				done = append(done, e)
+				if df.opts.RevertGuards {
+					entry := e
+					df.add(Change{Kind: "ace", Action: "remove", Target: t.Name, NeedsDA: da,
+						Detail: fmt.Sprintf("explicit deny for %s %s", sam, e.SDDL()),
+						Op:     &Op{Type: opRemoveACE, DN: t.DN, Entry: &entry}})
+				} else {
+					df.warn("%s: explicit deny for %s (%s); adhibp drift revert removes it", t.Name, sam, e.SDDL())
+				}
+				continue
+			case ad.AceAccessAllowed, ad.AceAccessAllowedObject:
+			default:
+				continue
+			}
+			for _, w := range wanted[dnKey(t.DN)] {
 				if e.Equal(w) {
 					continue next
 				}
 			}
 			done = append(done, e)
 			entry := e
-			df.add(Change{Kind: "ace", Action: "revoke", Target: t.Name, NeedsDA: dnKey(t.DN) == dnKey(df.m.DomainDN),
+			df.add(Change{Kind: "ace", Action: "revoke", Target: t.Name, NeedsDA: da,
 				Detail: fmt.Sprintf("from %s %s (not called for by the config)", sam, e.SDDL()),
-				Op:     &Op{Type: opRevokeACE, DN: t.DN, Account: sam, Name: df.aceRow(t.DN, sam, e), Entry: &entry}})
+				Op:     &Op{Type: opRevokeACE, DN: t.DN, Account: sam, Name: df.aceRow(t, sam, e), Entry: &entry}})
 		}
 	}
 	return nil
 }
 
 // aceRow returns the name of the KindACE registry row that records e on
-// dn for sam, or "" if none does.
-func (df *differ) aceRow(dn, sam string, e ad.ACE) string {
+// target t for sam, or "" if none does. A row matches by objectGUID (or,
+// without one, by the DN in its name), trustee and a catalog right that
+// builds exactly e.
+func (df *differ) aceRow(t revokeTarget, sam string, e ad.ACE) string {
 	for _, o := range df.objs {
 		if o.Kind != KindACE {
 			continue
 		}
 		right, target, trustee, ok := parseACEName(o.Name)
 		spec, known := rightCatalog[right]
-		if ok && known && dnKey(target) == dnKey(dn) && strings.EqualFold(trustee, sam) && spec.ace(e.SID).Equal(e) {
+		same := (t.GUID != (ad.GUID{}) && o.GUID == t.GUID) || (ok && dnKey(target) == dnKey(t.DN))
+		if ok && known && same && strings.EqualFold(trustee, sam) && spec.ace(e.SID).Equal(e) {
 			return o.Name
 		}
 	}

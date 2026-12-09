@@ -641,11 +641,11 @@ func TestEmitPS1Idempotent(t *testing.T) {
 	b64 := func(v string) string { return "(D '" + base64.StdEncoding.EncodeToString([]byte(v)) + "')" }
 	for _, want := range []string{
 		"Set-ADServiceAccount -Identity $n -PrincipalsAllowedToRetrieveManagedPassword @(" + b64("PWAUDIT01$") + ", " + b64("gmsa-hibp-aud$") + ")",
-		"Add-AdhibpAce -Path " + b64(domainDN) + " -Sam " + b64("gmsa-hibp-aud$") + " -Rights 'ExtendedRight' -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'",
+		"Add-AdhibpAce -Path " + b64(domainDN) + " -Sam " + b64("gmsa-hibp-aud$") + " -Mask 256 -ObjectType '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'",
 		"'msDS-MaximumPasswordAge' = [long]-12096000000000",
 		"[AdhibpLsa]::Grant((Get-AdhibpSid " + b64("gmsa-hibp-sync$") + "), 'SeServiceLogonRight')",
 		"-Sddl " + b64(auditServiceSDDL),
-		"$e.InheritanceType -eq $rule.InheritanceType",                                 // ACE helper checks before adding
+		"$a.AccessMask -ne $Mask) { continue }",                                        // ACE helper checks for the exact ACE before adding
 		"if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw", // existing paths: reparse refused
 		"($TrustedOwners -notcontains $owner) -and -not $ForceAdopt",                   // and owner checked
 		"[System.IO.FileMode]::CreateNew",                                              // files created with their ACL

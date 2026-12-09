@@ -303,6 +303,13 @@ func (x *executor) run(c Change) error {
 	case opSetOwner:
 		return d.SetOwner(ctx, op.DN, op.SID)
 
+	case opForgetACE:
+		u, ok := x.reg.(Unregisterer)
+		if !ok {
+			return fmt.Errorf("the registry cannot forget %q", op.Name)
+		}
+		return u.Unregister(KindACE, op.Name)
+
 	case opGMSAEnable:
 		return d.SetEnabled(ctx, op.DN, true)
 

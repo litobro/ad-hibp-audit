@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/state"
@@ -241,8 +242,10 @@ func TestPlanRevokeOnRemovedIncludeOU(t *testing.T) {
 	if !pwd {
 		t.Fatalf("pwdLastSet revoke missing or without its registry row: %+v", onStaff)
 	}
-	if find(p, "ace", "grant", people) == nil {
-		t.Fatalf("new include OU not granted:\n%s", render(p))
+	g := index(p, func(c Change) bool { return c.Action == "grant" && c.Target == people })
+	r := index(p, func(c Change) bool { return c.Action == "revoke" && c.Op.DN == staffOU })
+	if g < 0 || r < 0 || g > r {
+		t.Fatalf("new include OU not granted before the old one is revoked (grant %d, revoke %d):\n%s", g, r, render(p))
 	}
 	if err := e.apply(t, p); err != nil {
 		t.Fatal(err)
@@ -252,22 +255,145 @@ func TestPlanRevokeOnRemovedIncludeOU(t *testing.T) {
 	}
 }
 
-func TestPlanRevokeSkipsMissingTarget(t *testing.T) {
+func TestPlanForgetsACERowOfDeletedObject(t *testing.T) {
 	e := installed(t)
 	gone := "OU=Gone," + domainDN
 	g := e.ad.AddOU(gone)
-	e.reg.Register(KindACE, "write pwdLastSet on descendant users on "+gone+" for "+auditSAM, g, false)
+	row := "write pwdLastSet on descendant users on " + gone + " for " + auditSAM
+	e.reg.Register(KindACE, row, g, false)
 	e.ad.RemoveOU(gone)
 	p := e.build(t)
-	if len(p.Changes) != 0 {
-		t.Fatalf("changes:\n%s", render(p))
+	c := find(p, "ace", "forget", row)
+	if c == nil || len(p.Changes) != 1 || c.NeedsDA || c.Op.Type != opForgetACE {
+		t.Fatalf("plan:\n%s", render(p))
 	}
-	var warned bool
 	for _, w := range p.Warnings {
-		warned = warned || strings.Contains(w, gone)
+		if strings.Contains(w, gone) {
+			t.Errorf("warned instead of forgetting: %s", w)
+		}
 	}
-	if !warned {
-		t.Fatalf("no warning for the missing revoke target: %v", p.Warnings)
+	calls := len(e.ad.AdminCalls)
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.ad.AdminCalls) != calls {
+		t.Fatalf("forget wrote to the directory: %v", e.ad.AdminCalls[calls:])
+	}
+	objs, _ := e.reg.Registry()
+	for _, o := range objs {
+		if o.Name == row {
+			t.Fatal("row kept")
+		}
+	}
+	if p := e.build(t); len(p.Changes) != 0 || len(p.Warnings) != 1 {
+		t.Fatalf("plan after forget:\n%s", render(p))
+	}
+}
+
+func TestPlanRevokeOnMovedOU(t *testing.T) {
+	e := installed(t)
+	moved := "OU=Archive," + domainDN
+	g := e.ad.AddOU(moved)
+	aud := e.sidOf(t, auditSAM)
+	pwd := ad.ACE{Type: ad.AceAccessAllowedObject, Flags: ad.AceContainerInherit | ad.AceInheritOnly, Mask: ad.RightDSWriteProperty,
+		ObjectFlags: ad.AceObjectTypePresent | ad.AceInheritedObjectTypePresent, ObjectType: ad.AttrPwdLastSet,
+		InheritedObjectType: ad.ClassUser, SID: aud}
+	e.addACE(t, moved, pwd)
+	// The row names the OU's old DN; its objectGUID still finds it.
+	row := "write pwdLastSet on descendant users on OU=Former,DC=corp,DC=contoso,DC=com for " + auditSAM
+	e.reg.Register(KindACE, row, g, false)
+	p := e.build(t)
+	rv := changesOf(p, "ace", "revoke")
+	if len(rv) != 1 || rv[0].Op.DN != moved || rv[0].Op.Name != row {
+		t.Fatalf("plan:\n%s", render(p))
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.build(t); len(p.Changes) != 0 {
+		t.Fatalf("plan after apply:\n%s", render(p))
+	}
+}
+
+func index(p *Plan, pred func(Change) bool) int {
+	for i, c := range p.Changes {
+		if pred(c) {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestGrantsRunBeforeRevokes(t *testing.T) {
+	e := installed(t)
+	aud := e.sidOf(t, auditSAM)
+	exact := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.RightReplGetChanges, SID: aud}
+	broader := exact
+	broader.Mask |= ad.RightDSReadProperty
+	sd, _ := e.ad.ReadSD(context.Background(), domainDN)
+	for i, a := range sd.DACL.ACEs {
+		if a.Equal(exact) {
+			sd.DACL.ACEs[i] = broader
+		}
+	}
+	e.ad.SetSD(domainDN, sd)
+	p := e.build(t)
+	g := index(p, func(c Change) bool {
+		return c.Action == "grant" && c.Target == "domain head" && c.Op.ACE.Right == "DS-Replication-Get-Changes"
+	})
+	r := index(p, func(c Change) bool { return c.Action == "revoke" && c.Target == "domain head" })
+	if g < 0 || r < 0 || g > r || len(p.Changes) != 2 {
+		t.Fatalf("grant %d, revoke %d:\n%s", g, r, render(p))
+	}
+	// An apply interrupted after the grant leaves the right held.
+	x := &executor{ctx: context.Background(), d: e.ad, reg: e.reg, host: e.host, syncSAM: syncSAM, auditSAM: auditSAM, now: time.Now}
+	if err := x.run(p.Changes[g]); err != nil {
+		t.Fatal(err)
+	}
+	if sd, _ := e.ad.ReadSD(context.Background(), domainDN); !hasExact(sd, exact) {
+		t.Fatal("exact ACE missing after the grant")
+	}
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatal(err)
+	}
+	sd, _ = e.ad.ReadSD(context.Background(), domainDN)
+	if !hasExact(sd, exact) || sd.HasACE(broader) {
+		t.Fatalf("after apply: %+v", sd.DACL.ACEs)
+	}
+	if p := e.build(t); len(p.Changes) != 0 {
+		t.Fatalf("plan after apply:\n%s", render(p))
+	}
+}
+
+func TestPlanDenyForGMSA(t *testing.T) {
+	e := installed(t)
+	aud := e.sidOf(t, auditSAM)
+	deny := ad.ACE{Type: ad.AceAccessDeniedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.RightReplGetChangesAll, SID: aud}
+	e.addACE(t, domainDN, deny)
+	p := e.build(t)
+	if len(p.Changes) != 0 {
+		t.Fatalf("a normal plan changed a deny:\n%s", render(p))
+	}
+	want := "domain head: explicit deny for " + auditSAM + " (" + deny.SDDL() + "); adhibp drift revert removes it"
+	if !slices.Contains(p.Warnings, want) {
+		t.Fatalf("warnings %q lack %q", p.Warnings, want)
+	}
+	o := Options{RevertGuards: true}
+	p = e.buildWith(t, o)
+	c := find(p, "ace", "remove", "domain head")
+	if c == nil || len(p.Changes) != 1 || !c.NeedsDA || c.Op.Type != opRemoveACE || !c.Op.Entry.Equal(deny) {
+		t.Fatalf("plan:\n%s", render(p))
+	}
+	if err := ApplyWith(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host, o); err != nil {
+		t.Fatal(err)
+	}
+	if sd, _ := e.ad.ReadSD(context.Background(), domainDN); slices.ContainsFunc(sd.DACL.ACEs, deny.Equal) {
+		t.Fatal("deny kept")
+	}
+	if p := e.buildWith(t, o); len(p.Changes) != 0 {
+		t.Fatalf("plan after apply:\n%s", render(p))
 	}
 }
 
@@ -445,7 +571,7 @@ func TestEmitPS1NewOps(t *testing.T) {
 	}
 	// The PSO read grant renders too.
 	var s bytes.Buffer
-	if err := EmitPS1(newEnv(t).build(t), &s); err != nil || !strings.Contains(s.String(), "'GenericRead'") {
+	if err := EmitPS1(newEnv(t).build(t), &s); err != nil || !strings.Contains(s.String(), "-Mask 131220 ") {
 		t.Fatalf("scratch script: %v", err)
 	}
 }
