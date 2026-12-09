@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -99,17 +100,7 @@ func sddlOf(b []byte) string {
 	return (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&b[0])).String()
 }
 
-func (h *winHost) NormalizeSDDL(s string) (string, error) {
-	sd, err := windows.SecurityDescriptorFromString(s)
-	if err != nil {
-		return "", err
-	}
-	n, err := normalizeSD(sdBytes(sd), strings.HasPrefix(s, "O:"))
-	if err != nil {
-		return "", err
-	}
-	return sddlOf(n), nil
-}
+func (h *winHost) NormalizeSDDL(s string) (string, error) { return drift.NormalizeSDDL(s) }
 
 // openNoFollow opens path without following a reparse point (a symlink or
 // junction is opened itself). BACKUP_SEMANTICS allows directories.
@@ -360,19 +351,7 @@ func (h *winHost) MoveAside(path, suffix string) error {
 	return nil
 }
 
-func startTypeOf(c mgr.Config) StartType {
-	switch {
-	case c.StartType == mgr.StartAutomatic && c.DelayedAutoStart:
-		return StartAutoDelayed
-	case c.StartType == mgr.StartAutomatic:
-		return "auto"
-	case c.StartType == mgr.StartManual:
-		return StartDemand
-	case c.StartType == mgr.StartDisabled:
-		return "disabled"
-	}
-	return StartType(fmt.Sprintf("type %d", c.StartType))
-}
+func startTypeOf(c mgr.Config) StartType { return StartType(drift.StartTypeOf(c)) }
 
 func (h *winHost) Service(name string) (ServiceSpec, bool, error) {
 	m, err := mgr.Connect()

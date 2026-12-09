@@ -57,8 +57,9 @@ func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader,
 		}
 	}
 	c.run()
-	_ = h         // host rows: Task 3
-	_ = adminRows // host rows: Task 3
+	if h != nil {
+		c.hostRows(h, adminRows)
+	}
 	out := make([]Finding, 0, len(c.found))
 	for _, f := range c.found {
 		out = append(out, f)
