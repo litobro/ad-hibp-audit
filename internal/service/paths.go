@@ -33,6 +33,14 @@ func (p Paths) AuditDir() string { return filepath.Join(p.Root, "state", "audit"
 func (p Paths) StateDB() string  { return filepath.Join(p.SyncDir(), "state.db") }
 func (p Paths) AuditDB() string  { return filepath.Join(p.AuditDir(), "audit.db") }
 
+// Desired is the desired state apply writes for the hourly drift check
+// (Administrators write, the sync gMSA reads).
+func (p Paths) Desired() string { return filepath.Join(p.Root, "state", "desired.json") }
+
+// DriftState is the sync service's record of the drift findings it has
+// reported.
+func (p Paths) DriftState() string { return filepath.Join(p.SyncDir(), "drift.json") }
+
 // Override is the one-shot permission to run the audit outside its window.
 func (p Paths) Override() string { return filepath.Join(p.AuditDir(), "override.json") }
 

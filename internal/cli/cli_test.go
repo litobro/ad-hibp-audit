@@ -18,6 +18,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
@@ -73,7 +74,21 @@ func newHarness(t *testing.T) *harness {
 		openAdmin: func(context.Context, string, string) (ad.Admin, error) {
 			return h.adm, nil
 		},
-		newHost:    func(string) (plan.Host, error) { return h.host, nil },
+		newHost: func(string) (plan.Host, error) { return h.host, nil },
+		readDesired: func(path string) (drift.Desired, error) {
+			fp, ok := h.host.Paths[path]
+			if !ok {
+				return drift.Desired{}, os.ErrNotExist
+			}
+			var d drift.Desired
+			if err := json.Unmarshal(fp.Data, &d); err != nil {
+				return d, err
+			}
+			if d.Format != drift.FormatVersion {
+				return d, errors.New("other format")
+			}
+			return d, nil
+		},
 		checkLDAPS: func(context.Context, string) error { return nil },
 		joined:     func() (string, error) { return "corp.contoso.com", nil },
 		readSecret: func(string) (string, error) { return "s3cret-pass", nil },

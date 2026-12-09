@@ -148,14 +148,11 @@ func BuildWith(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Adm
 }
 
 func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host, opts Options) (*Plan, *model, error) {
-	m, err := buildModel(ctx, cfg, d, host)
+	df, err := runDiffer(ctx, cfg, d, reg, host, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: m.groupDN, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
-	if err := df.run(); err != nil {
-		return nil, nil, err
-	}
+	m := df.m
 	fp, err := fingerprint(ctx, d, df.objs, df.targets)
 	if err != nil {
 		return nil, nil, err
@@ -164,6 +161,21 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 		RevertGuards: opts.RevertGuards, Changes: df.changes,
 		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
 		Warnings: append(m.warnings, df.warnings...), ExpiryWarnings: df.expiry}, m, nil
+}
+
+// runDiffer derives the model and compares it with the directory and the
+// host: the differ holds the changes and what plan resolved on the way
+// (SIDs, group DNs and GUIDs, managed PSOs, revoke targets).
+func runDiffer(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, opts Options) (*differ, error) {
+	m, err := buildModel(ctx, cfg, d, host)
+	if err != nil {
+		return nil, err
+	}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: m.groupDN, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
+	if err := df.run(); err != nil {
+		return nil, err
+	}
+	return df, nil
 }
 
 // readDACL reads an object's security descriptor and refuses a NULL DACL

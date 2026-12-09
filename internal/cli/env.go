@@ -13,6 +13,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/cli/wizard"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
@@ -78,6 +79,8 @@ type env struct {
 	// keepSecurity copies the DACL of one file (including whether it is
 	// protected from inheritance) onto another (upgrade restores).
 	keepSecurity func(from, to string) error
+	// readDesired reads state\desired.json (drift.Read when nil).
+	readDesired func(path string) (drift.Desired, error)
 }
 
 // defaultEnv wires the production implementations.
@@ -106,6 +109,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 		renameFile:   os.Rename,
 		copyFile:     copyFileSync,
 		keepSecurity: copySecurity,
+		readDesired:  drift.Read,
 	}
 	e.emit = e.deliverEvent
 	return e

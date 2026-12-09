@@ -19,6 +19,16 @@ func TestServiceLogPaths(t *testing.T) {
 	}
 }
 
+func TestDriftPaths(t *testing.T) {
+	p := Paths{Root: "root"}
+	if got := p.Desired(); got != filepath.Join("root", "state", "desired.json") {
+		t.Fatalf("Desired() = %q", got)
+	}
+	if got := p.DriftState(); got != filepath.Join("root", "state", "sync", "drift.json") {
+		t.Fatalf("DriftState() = %q", got)
+	}
+}
+
 func TestRotatingLogWritesUTCLinesAndMirrors(t *testing.T) {
 	dir := t.TempDir()
 	var mirror bytes.Buffer

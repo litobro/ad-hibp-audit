@@ -97,10 +97,13 @@ func (f *FakeAdmin) RemoveOU(dn string) {
 // AddGroupNamed creates a group (CN = sAMAccountName = name) under parent
 // and gives it a SID.
 func (f *FakeAdmin) AddGroupNamed(name, parent string) GUID {
-	g := f.Fake.AddGroup("CN=" + name + "," + parent)
+	dn := "CN=" + name + "," + parent
+	g := f.Fake.AddGroup(dn)
 	f.mu.Lock()
 	f.newSID(name)
 	f.mu.Unlock()
+	// A global security group, as CreateGroup makes it.
+	f.Fake.SetGroupAttrs(g, GroupAttrs{DN: dn, Name: name, GroupType: groupTypeGlobalSecurity})
 	return g
 }
 
