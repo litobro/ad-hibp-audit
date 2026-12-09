@@ -22,6 +22,7 @@ type Fake struct {
 	denyUnexp   map[GUID]bool
 	managedPw   map[string][]byte
 	pdc         string
+	rd          fakeReads
 	nextGroupID byte
 	// Calls records state-changing operations, e.g. "add:<dn>:<n>".
 	Calls []string
@@ -41,7 +42,7 @@ func NewFake() *Fake {
 	return &Fake{
 		users: map[GUID]*User{}, groups: map[string]*fakeGroup{}, ous: map[string]GUID{},
 		failAfter: -1, denyPwd: map[GUID]bool{}, denyUnexp: map[GUID]bool{}, managedPw: map[string][]byte{},
-		pdc: "dc1.corp.contoso.com",
+		pdc: "dc1.corp.contoso.com", rd: newFakeReads(),
 	}
 }
 
@@ -384,3 +385,116 @@ func (f *Fake) PDC(context.Context) (string, error) {
 }
 
 func (f *Fake) Close() error { return nil }
+
+// fakeReads is the state behind the ObjectReader methods of Fake: objects
+// keyed by GUID, plus attributes a test has hidden to simulate an
+// unreadable attribute. The caller holds the owning mutex.
+type fakeReads struct {
+	psos   map[GUID]PSOInfo
+	sds    map[GUID]*SecurityDescriptor
+	groups map[GUID]GroupAttrs
+	gmsas  map[GUID]GMSAState
+	hidden map[GUID]map[string]bool
+}
+
+func newFakeReads() fakeReads {
+	return fakeReads{psos: map[GUID]PSOInfo{}, sds: map[GUID]*SecurityDescriptor{}, groups: map[GUID]GroupAttrs{},
+		gmsas: map[GUID]GMSAState{}, hidden: map[GUID]map[string]bool{}}
+}
+
+// hiddenOf returns the first of attrs hidden on g, or "".
+func (r *fakeReads) hiddenOf(g GUID, attrs ...string) string {
+	for _, a := range attrs {
+		if r.hidden[g][a] {
+			return a
+		}
+	}
+	return ""
+}
+
+func (r *fakeReads) hide(g GUID, attr string) {
+	if r.hidden[g] == nil {
+		r.hidden[g] = map[string]bool{}
+	}
+	r.hidden[g][attr] = true
+}
+
+func cloneSD(sd *SecurityDescriptor) (*SecurityDescriptor, error) {
+	b, err := sd.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return ParseSD(b)
+}
+
+var _ ObjectReader = (*Fake)(nil)
+
+// SetPSO stores the PSO that ReadPSOByGUID returns for g.
+func (f *Fake) SetPSO(g GUID, p PSOInfo) { f.mu.Lock(); f.rd.psos[g] = p; f.mu.Unlock() }
+
+// SetSD stores the descriptor that ReadSDByGUID returns for g.
+func (f *Fake) SetSD(g GUID, sd *SecurityDescriptor) { f.mu.Lock(); f.rd.sds[g] = sd; f.mu.Unlock() }
+
+// SetGroupAttrs stores the attributes that ReadGroupAttrs returns for g.
+func (f *Fake) SetGroupAttrs(g GUID, a GroupAttrs) { f.mu.Lock(); f.rd.groups[g] = a; f.mu.Unlock() }
+
+// SetGMSAState stores the state that ReadGMSAState returns for g.
+func (f *Fake) SetGMSAState(g GUID, s GMSAState) { f.mu.Lock(); f.rd.gmsas[g] = s; f.mu.Unlock() }
+
+// Hide makes reads of g report attr (an LDAP attribute name) as not readable.
+func (f *Fake) Hide(g GUID, attr string) { f.mu.Lock(); f.rd.hide(g, attr); f.mu.Unlock() }
+
+func (f *Fake) ReadPSOByGUID(_ context.Context, g GUID) (PSOInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.rd.psos[g]
+	if !ok {
+		return PSOInfo{}, ErrNotFound
+	}
+	if a := f.rd.hiddenOf(g, psoAttrNames...); a != "" {
+		return PSOInfo{}, notReadable(a, p.DN)
+	}
+	p.AppliesTo = append([]string(nil), p.AppliesTo...)
+	return p, nil
+}
+
+func (f *Fake) ReadSDByGUID(_ context.Context, g GUID) (*SecurityDescriptor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sd, ok := f.rd.sds[g]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if a := f.rd.hiddenOf(g, "nTSecurityDescriptor"); a != "" {
+		return nil, notReadable(a, g.String())
+	}
+	return cloneSD(sd)
+}
+
+func (f *Fake) ReadGroupAttrs(_ context.Context, g GUID) (GroupAttrs, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.rd.groups[g]
+	if !ok {
+		return GroupAttrs{}, ErrNotFound
+	}
+	if h := f.rd.hiddenOf(g, "sAMAccountName", "groupType"); h != "" {
+		return GroupAttrs{}, notReadable(h, a.DN)
+	}
+	return a, nil
+}
+
+func (f *Fake) ReadGMSAState(_ context.Context, g GUID) (GMSAState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.rd.gmsas[g]
+	if !ok {
+		return GMSAState{}, ErrNotFound
+	}
+	if h := f.rd.hiddenOf(g, "msDS-GroupMSAMembership", "userAccountControl"); h != "" {
+		return GMSAState{}, notReadable(h, s.DN)
+	}
+	s.Retrievers = append([]string(nil), s.Retrievers...)
+	s.SPNs = append([]string(nil), s.SPNs...)
+	return s, nil
+}

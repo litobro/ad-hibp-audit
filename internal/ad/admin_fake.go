@@ -2,6 +2,7 @@ package ad
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -31,6 +32,7 @@ type FakeAdmin struct {
 	failOn    map[string]error
 	adminCnt  map[string]bool // lower group DN
 	inexact   map[string]bool // lower gMSA sAMAccountName
+	gmsaX     map[GUID]*gmsaExtra
 	// ServerName is what Server returns.
 	ServerName string
 	// AdminCalls records writes, e.g. "create-group:CN=X,...".
@@ -49,7 +51,7 @@ func NewFakeAdmin(domainDN string) *FakeAdmin {
 	f := &FakeAdmin{Fake: NewFake(), domainDN: domainDN, sids: map[string]string{}, gmsas: map[string]*GMSAInfo{},
 		psos: map[string]*PSOInfo{}, ous: map[string]fakeOU{}, sds: map[string]*SecurityDescriptor{},
 		protected: map[string]bool{}, changed: map[GUID]int{}, nextRID: 1100, failOn: map[string]error{},
-		adminCnt: map[string]bool{}, inexact: map[string]bool{}, ServerName: "dc1.corp.contoso.com"}
+		adminCnt: map[string]bool{}, inexact: map[string]bool{}, gmsaX: map[GUID]*gmsaExtra{}, ServerName: "dc1.corp.contoso.com"}
 	f.AddOU(domainDN) // the domain head
 	return f
 }
@@ -459,4 +461,186 @@ func (f *FakeAdmin) guidOf(dn string) (GUID, error) {
 	}
 	f.mu.Unlock()
 	return f.Fake.GUIDOf(context.Background(), dn)
+}
+
+// gmsaExtra is the gMSA state Admin writes change beyond GMSAInfo.
+type gmsaExtra struct {
+	disabled bool
+	spns     []string
+}
+
+var _ ObjectReader = (*FakeAdmin)(nil)
+
+// SetPSO stores p as the PSO with GUID g (replacing a PSO with that GUID).
+func (f *FakeAdmin) SetPSO(g GUID, p PSOInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, x := range f.psos {
+		if x.GUID == g {
+			delete(f.psos, k)
+		}
+	}
+	p.GUID = g
+	c := p
+	f.psos[strings.ToLower(p.DN)] = &c
+}
+
+// SetSDByGUID stores the descriptor ReadSDByGUID returns for g, when the
+// object has no SD stored by DN (SetSD).
+func (f *FakeAdmin) SetSDByGUID(g GUID, sd *SecurityDescriptor) { f.Fake.SetSD(g, sd) }
+
+// SetGMSAState sets a gMSA's retrievers, enabled flag and SPNs. For a GUID
+// that is not a gMSA of this fake it stores the state for ReadGMSAState only.
+func (f *FakeAdmin) SetGMSAState(g GUID, s GMSAState) {
+	f.mu.Lock()
+	for _, x := range f.gmsas {
+		if x.GUID == g {
+			x.Retrievers = slices.Clone(s.Retrievers)
+			f.gmsaX[g] = &gmsaExtra{disabled: !s.Enabled, spns: slices.Clone(s.SPNs)}
+			f.mu.Unlock()
+			return
+		}
+	}
+	f.mu.Unlock()
+	f.Fake.SetGMSAState(g, s)
+}
+
+func (f *FakeAdmin) hiddenAttr(g GUID, attrs ...string) string {
+	f.Fake.mu.Lock()
+	defer f.Fake.mu.Unlock()
+	return f.Fake.rd.hiddenOf(g, attrs...)
+}
+
+func (f *FakeAdmin) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) {
+	f.mu.Lock()
+	var found *PSOInfo
+	for _, p := range f.psos {
+		if p.GUID == g {
+			c := *p
+			c.AppliesTo = slices.Clone(p.AppliesTo)
+			found = &c
+		}
+	}
+	f.mu.Unlock()
+	if found == nil {
+		return f.Fake.ReadPSOByGUID(ctx, g)
+	}
+	if a := f.hiddenAttr(g, psoAttrNames...); a != "" {
+		return PSOInfo{}, notReadable(a, found.DN)
+	}
+	return *found, nil
+}
+
+func (f *FakeAdmin) ReadSDByGUID(ctx context.Context, g GUID) (*SecurityDescriptor, error) {
+	dn, err := f.ResolveGUID(ctx, g)
+	if err != nil {
+		if sd, err2 := f.Fake.ReadSDByGUID(ctx, g); err2 == nil || !errors.Is(err2, ErrNotFound) {
+			return sd, err2
+		}
+		return nil, err
+	}
+	if a := f.hiddenAttr(g, "nTSecurityDescriptor"); a != "" {
+		return nil, notReadable(a, dn)
+	}
+	sd, err := f.ReadSD(ctx, dn)
+	if err != nil {
+		return nil, err
+	}
+	sd.SACL = nil
+	sd.Group = ""
+	return sd, nil
+}
+
+func (f *FakeAdmin) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error) {
+	f.mu.Lock()
+	var st *GMSAState
+	for _, x := range f.gmsas {
+		if x.GUID == g {
+			st = &GMSAState{DN: x.DN, SAM: x.SAM, Retrievers: slices.Clone(x.Retrievers), Enabled: true}
+			if e := f.gmsaX[g]; e != nil {
+				st.Enabled, st.SPNs = !e.disabled, slices.Clone(e.spns)
+			}
+		}
+	}
+	f.mu.Unlock()
+	if st == nil {
+		return f.Fake.ReadGMSAState(ctx, g)
+	}
+	if a := f.hiddenAttr(g, "msDS-GroupMSAMembership", "userAccountControl"); a != "" {
+		return GMSAState{}, notReadable(a, st.DN)
+	}
+	return *st, nil
+}
+
+// gmsaByDN returns the gMSA with this DN; the caller holds f.mu.
+func (f *FakeAdmin) gmsaByDN(dn string) *GMSAInfo {
+	for _, g := range f.gmsas {
+		if strings.EqualFold(g.DN, dn) {
+			return g
+		}
+	}
+	return nil
+}
+
+func (f *FakeAdmin) SetOwner(ctx context.Context, dn, sid string) error {
+	g, err := f.guidOf(dn)
+	if err != nil {
+		return err
+	}
+	sd, err := f.ReadSD(ctx, dn)
+	if err != nil {
+		return err
+	}
+	sd.Owner = sid
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.fail("SetOwner"); err != nil {
+		return err
+	}
+	f.sds[strings.ToLower(dn)] = sd
+	f.changed[g]++
+	f.AdminCalls = append(f.AdminCalls, "set-owner:"+dn)
+	return nil
+}
+
+func (f *FakeAdmin) SetEnabled(_ context.Context, dn string, enabled bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.fail("SetEnabled"); err != nil {
+		return err
+	}
+	g := f.gmsaByDN(dn)
+	if g == nil {
+		return ErrNotFound
+	}
+	x := f.gmsaX[g.GUID]
+	if x == nil {
+		x = &gmsaExtra{}
+		f.gmsaX[g.GUID] = x
+	}
+	x.disabled = !enabled
+	f.changed[g.GUID]++
+	f.AdminCalls = append(f.AdminCalls, fmt.Sprintf("set-enabled:%s:%t", dn, enabled))
+	return nil
+}
+
+func (f *FakeAdmin) ClearSPNs(_ context.Context, dn string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.fail("ClearSPNs"); err != nil {
+		return err
+	}
+	g := f.gmsaByDN(dn)
+	if g == nil {
+		return ErrNotFound
+	}
+	x := f.gmsaX[g.GUID]
+	if x == nil {
+		x = &gmsaExtra{}
+		f.gmsaX[g.GUID] = x
+	}
+	x.spns = nil
+	f.changed[g.GUID]++
+	f.AdminCalls = append(f.AdminCalls, "clear-spns:"+dn)
+	return nil
 }

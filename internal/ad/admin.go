@@ -52,6 +52,13 @@ type Admin interface {
 	// ProtectedUnder lists the DNs of OUs, containers and users at or under
 	// baseDN whose DACL blocks inheritance.
 	ProtectedUnder(ctx context.Context, baseDN string) ([]string, error)
+	// SetOwner replaces the owner of dn's security descriptor.
+	SetOwner(ctx context.Context, dn, sid string) error
+	// SetEnabled clears (true) or sets (false) the ACCOUNTDISABLE bit of
+	// userAccountControl, leaving the other bits alone.
+	SetEnabled(ctx context.Context, dn string, enabled bool) error
+	// ClearSPNs removes every servicePrincipalName of dn.
+	ClearSPNs(ctx context.Context, dn string) error
 	// WhenChanged returns the object's whenChanged (generalized time) as
 	// stored on the bound DC.
 	WhenChanged(ctx context.Context, g GUID) (string, error)
