@@ -449,8 +449,8 @@ then one line per difference: `<kind> <object> <attribute>: expected <x>,
 found <y>`, followed by `[adoptable]` (a PSO setting `drift adopt` can take)
 and/or `(not watched hourly)`; then `N differences (version V)`; then
 `could not check: <row>: <detail>` for each row it could not read. Values are
-shown in full whatever `account_names` says. Exit 0 none, 1 differences, 3
-only check errors, 2 usage error.
+shown in full whatever `account_names` says. Exit 0 none, 1 differences or
+no applied version yet, 3 only check errors, 2 usage error.
 
 **`adhibp drift revert -m <reason> [--yes]`** plans the last applied version
 against live state, prints the plan (including removal of extra gMSA ACEs and
@@ -458,7 +458,7 @@ deny ACEs naming a gMSA, and guard fixes) and the current differences, and
 applies after confirmation. It records a new version of kind `drift_revert`
 with the same config and rewrites `desired.json`. It then **re-checks**:
 whatever still differs is printed as `not reverted: ...` and the exit code is
-1 if anything is left, else 0. Revert cannot fix a renamed PSO or group
+1 if anything is left or if you decline the confirmation, else 0. Revert cannot fix a renamed PSO or group
 (`rename ... back by hand`), an unparsed ACE (`remove ... by hand`), extra
 entries in a PSO's applies-to list (`remove the extra applies-to entries ...
 by hand`), or inherited ACEs (removed at their source). It never reads or
@@ -479,7 +479,9 @@ rotate PSO inherits changes the rotate PSO too: the plan then shows an
 change outside the adopted objects. What the config cannot express (an extra
 ACE, a changed owner, a rename) cannot be adopted; use `revert`. Unapplied
 edits to `adhibp.yaml` stop the command unless you pass `--discard-edits`.
-The previous file is kept as `adhibp.yaml.bak` and restored if the apply is
+It exits 1 when `all` leaves items not adopted, when you decline, and when
+the apply succeeds but `desired.json` cannot be written. The previous file
+is kept as `adhibp.yaml.bak` and restored if the apply is
 declined or fails before anything changes.
 
 **Revoking ACEs `plan` no longer wants.** `plan` lists `revoke ace` changes
@@ -591,7 +593,7 @@ and paths go to the console only, never to an event.
 (`pso`, `group`, `ace`, `gmsa`, `service`, `path`, `logon-right`,
 `eventsource`), `version` (the applied config version compared against) and,
 for code and number values only (PSO settings, `enabled`, `group_type`,
-`start_type`, `exists`, `reparse point`), `change` (`expected -> found`).
+`start_type`, `exists`, `reparse point`), `change` (`expected → found`).
 `expected` and `found` are present only when `outputs.account_names` is
 `plain`, because they can hold DNs, SIDs and account names; runs of 32 or
 more hex characters (an unparsed ACE) are shown as `<hex>` and values are cut
@@ -616,7 +618,7 @@ findings. A missing `desired.json` or no directory never clears an open
 finding.
 
 The digest repeats open drift while it lasts: a line `drift: N open`, then one
-line per finding (`<kind> <object> <attribute>: <expected> -> <found> (since
+line per finding (`<kind> <object> <attribute>: <expected> → <found> (since
 <date>)`). Where `account_names` is not `plain`, findings that are not code or
 number values show `(values hidden)` instead. A line also says when
 `desired.json` was missing or unreadable at the last check.
