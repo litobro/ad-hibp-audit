@@ -13,6 +13,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
@@ -968,24 +969,15 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 	return pick.GUID, nil
 }
 
-func fmtDur(d time.Duration, zero string) string {
-	switch {
-	case d == 0:
-		return zero
-	case d%(24*time.Hour) == 0:
-		return fmt.Sprintf("%dd", d/(24*time.Hour))
-	case d%time.Hour == 0:
-		return fmt.Sprintf("%dh", d/time.Hour)
-	case d%time.Minute == 0:
-		return fmt.Sprintf("%dm", d/time.Minute)
-	}
-	return d.String()
-}
+// fmtDur renders a duration for display; drift uses the same formatter so
+// plan and drift never disagree.
+func fmtDur(d time.Duration, zero string) string { return drift.FormatDuration(d, zero) }
 
 func describePSO(s ad.PSOSettings) string {
-	return fmt.Sprintf("precedence %d, min length %d, complexity %t, history %d, max age %s, min age %s, lockout %d / %s / %s, reversible false",
-		s.Precedence, s.MinLength, s.Complexity, s.History, fmtDur(s.MaxAge, "never"), fmtDur(s.MinAge, "0"),
-		s.LockoutThreshold, fmtDur(s.LockoutDuration, "until unlocked"), fmtDur(s.LockoutWindow, "0"))
+	v := func(f string) string { return drift.FormatPSOValue(f, s) }
+	return fmt.Sprintf("precedence %s, min length %s, complexity %s, history %s, max age %s, min age %s, lockout %s / %s / %s, reversible false",
+		v("precedence"), v("min_length"), v("complexity"), v("history"), v("max_age"), v("min_age"),
+		v("lockout.threshold"), v("lockout.duration"), v("lockout.window"))
 }
 
 func psoDiff(cur, want ad.PSOSettings) []string {
@@ -1000,9 +992,9 @@ func psoDiff(cur, want ad.PSOSettings) []string {
 			out = append(out, fmt.Sprintf("%s %t → %t", attr, a, b))
 		}
 	}
-	dur := func(attr string, a, b time.Duration, zero string) {
+	dur := func(attr, field string, a, b time.Duration) {
 		if a != b {
-			out = append(out, fmt.Sprintf("%s %s → %s", attr, fmtDur(a, zero), fmtDur(b, zero)))
+			out = append(out, fmt.Sprintf("%s %s → %s", attr, drift.FormatPSOValue(field, cur), drift.FormatPSOValue(field, want)))
 		}
 	}
 	num("msDS-PasswordSettingsPrecedence", cur.Precedence, want.Precedence)
@@ -1010,11 +1002,11 @@ func psoDiff(cur, want ad.PSOSettings) []string {
 	flag("msDS-PasswordComplexityEnabled", cur.Complexity, want.Complexity)
 	flag("msDS-PasswordReversibleEncryptionEnabled", cur.Reversible, want.Reversible)
 	num("msDS-PasswordHistoryLength", cur.History, want.History)
-	dur("msDS-MaximumPasswordAge", cur.MaxAge, want.MaxAge, "never")
-	dur("msDS-MinimumPasswordAge", cur.MinAge, want.MinAge, "0")
+	dur("msDS-MaximumPasswordAge", "max_age", cur.MaxAge, want.MaxAge)
+	dur("msDS-MinimumPasswordAge", "min_age", cur.MinAge, want.MinAge)
 	num("msDS-LockoutThreshold", cur.LockoutThreshold, want.LockoutThreshold)
-	dur("msDS-LockoutDuration", cur.LockoutDuration, want.LockoutDuration, "until unlocked")
-	dur("msDS-LockoutObservationWindow", cur.LockoutWindow, want.LockoutWindow, "0")
+	dur("msDS-LockoutDuration", "lockout.duration", cur.LockoutDuration, want.LockoutDuration)
+	dur("msDS-LockoutObservationWindow", "lockout.window", cur.LockoutWindow, want.LockoutWindow)
 	return out
 }
 
