@@ -169,3 +169,17 @@ func TestDesiredStateAdminPlanErrorIsCheckError(t *testing.T) {
 		t.Fatalf("err %v, check errors %+v", err, cerrs)
 	}
 }
+
+// N3: Add-AdhibpAce counts only an explicit exact ACE as already present
+// (an inherited copy from a parent include OU must not skip the grant).
+func TestPS1AddAceNeedsExplicit(t *testing.T) {
+	i := strings.Index(ps1Helpers, "function Add-AdhibpAce")
+	j := strings.Index(ps1Helpers[i:], "$dacl.InsertAce")
+	body := ps1Helpers[i : i+j]
+	if !strings.Contains(body, "if (-not $explicit) { continue }") {
+		t.Fatalf("Add-AdhibpAce matches inherited ACEs:\n%s", body)
+	}
+	if strings.Contains(ps1Helpers, "(explicit or inherited), as adhibp apply does") {
+		t.Fatal("comment still says explicit or inherited")
+	}
+}

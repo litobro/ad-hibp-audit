@@ -43,8 +43,9 @@ function Resolve-AdhibpSddl([string]$Template) {
     $s
 }
 
-# Adds exactly this allow ACE unless the DACL already holds it exactly
-# (explicit or inherited), as adhibp apply does. A broader ACE does not
+# Adds exactly this allow ACE unless the DACL already holds it exactly as an
+# explicit ACE, as adhibp apply does: an inherited copy (from a parent
+# include OU) does not count, since drift wants the explicit grant. A broader ACE does not
 # count: this script revokes it just before this grant (see "Revoke before
 # grant" below). The ACE is inserted into the DACL after the explicit deny
 # entries, not through AddAccessRule.
@@ -70,6 +71,7 @@ function Add-AdhibpAce([string]$Path, [string]$Sam, [int]$Mask, [guid]$ObjectTyp
         if (-not ($a -is [System.Security.AccessControl.QualifiedAce])) { continue }
         $explicit = -not ($a.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited)
         if ($explicit -and $a.AceQualifier -eq 'AccessDenied') { $pos = $i + 1 }
+        if (-not $explicit) { continue }
         if ($a.AceQualifier -ne 'AccessAllowed' -or $a.SecurityIdentifier -ne $sid -or $a.AccessMask -ne $Mask) { continue }
         if (([int]$a.AceFlags -band -bnot 0x10) -ne [int]$flags) { continue }
         if ($a -is [System.Security.AccessControl.ObjectAce]) {
