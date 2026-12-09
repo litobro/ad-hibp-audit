@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/state"
@@ -128,6 +129,43 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 		fmt.Fprintf(e.out, "restarted adhibp-sync (it reads: %s)\n", reads)
 	}
 	return id, nil
+}
+
+// writeDesired writes state\desired.json for the hourly drift check after a
+// successful apply (design 6.2). version is the id recordApplied returned;
+// 0 means nothing was recorded (the config matches the latest version), and
+// desired.json is written for the latest version. It is always rewritten:
+// it is cheap, and an apply that recorded nothing may still have changed
+// what it holds (a moved group, a new build's format).
+func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, version int64) error {
+	path := plan.DesiredPath(host.Root())
+	if version == 0 {
+		latest, err := reg.LatestVersion()
+		if err != nil {
+			return fmt.Errorf("no recorded config version: %w", err)
+		}
+		version, sha = latest.ID, latest.SHA256
+	}
+	d, err := plan.DesiredState(ctx, cfg, adm, reg, host, version, sha)
+	if err != nil {
+		return err
+	}
+	d.Written = e.now().UTC()
+	return plan.WriteDesired(host, reg, path, d)
+}
+
+// desiredAfterApply writes desired.json once recordApplied has run: when it
+// recorded a version, or found the config identical to the latest one. A
+// failure is reported and returned (exit 1); the changes stay applied.
+func (e *env) desiredAfterApply(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, id int64, recErr error) error {
+	if id == 0 && recErr != nil {
+		return nil
+	}
+	err := e.writeDesired(ctx, adm, reg, host, cfg, sha, id)
+	if err != nil {
+		fmt.Fprintf(e.errOut, "desired.json not written: %v; the hourly drift check reports it until the next apply\n", err)
+	}
+	return err
 }
 
 // maybeBaseline records the config as version 1 for an install made before

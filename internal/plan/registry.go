@@ -172,6 +172,37 @@ func (r *ApplyRegistry) Register(kind, name string, g ad.GUID, adopted bool) err
 	return r.flush()
 }
 
+// Unregister forgets an object: any queued registration of it is dropped,
+// and the stored row, if apply.db exists, is deleted (after the same checks
+// as every open).
+func (r *ApplyRegistry) Unregister(kind, name string) error {
+	r.pending = slices.DeleteFunc(r.pending, func(o state.Object) bool { return o.Kind == kind && o.Name == name })
+	if r.held {
+		// The registry in place is being moved aside unread: nothing in it
+		// survives, so there is nothing to forget.
+		return nil
+	}
+	ok, err := exists(r.Path)
+	if err != nil || !ok {
+		return err
+	}
+	if err := r.flush(); err != nil {
+		return err
+	}
+	if err := r.verify(); err != nil {
+		return err
+	}
+	if err := r.recover(); err != nil {
+		return err
+	}
+	db, err := state.OpenApply(r.Path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.Unregister(kind, name)
+}
+
 // flush writes the queue once admin\ exists. Both branches first run
 // checkRegistry: before a create it vets admin\ (trusted owner, admin-only
 // protected DACL, no untrusted writer, no reparse point); before an open

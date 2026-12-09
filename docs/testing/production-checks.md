@@ -547,6 +547,68 @@ Copy `NEW.exe` somewhere outside the install folder.
 may stay. They hold copies of the databases, so remove them from a test host
 you retire.
 
+## Check 8: drift
+
+Proves release 2 (drift detection) on **test objects only**, on the test
+host with a test config: the drift job watches a PSO only as the config's
+baseline or rotate PSO, so the test PSO is one of those in the test config.
+Use a test group and a test OU created for this check and removed after it.
+Do not change real policy objects. Run it after check 7, on the upgraded test
+host. Use throwaway reason text without user names.
+
+### Steps
+
+1. `adhibp upgrade` to the release 2 build. Until the first apply there is no
+   `state\desired.json`, so a 1402 `desired_missing` (once a day) is expected
+   now. `adhibp plan` may show: the sync gMSA's read grant (`grant ace`) on
+   each managed PSO, `revoke ace` lines for stale gMSA ACEs (for example a
+   historical Unexpire-Password ACE on the domain head), `clear spn` and
+   `enable gmsa`. Review each before `adhibp apply -m "check 8"`.
+   `state\desired.json` then exists and holds the expected ACLs and values.
+2. At the next hourly drift job (after `sync`): no 1400 and no 1402. If a
+   1402 `not_readable` appears, note the row from `rows`: it is a row the sync
+   identity cannot read on this domain, so it moves to the admin-only list in
+   the README. No right is added. This is also where you confirm on the real
+   domain whether the sync gMSA can read a group's DACL and owner and
+   `msDS-GroupMSAMembership`: a `not_readable` for those rows says it cannot.
+   A 1402 `not_readable` for a `pso <name> exists` row means the sync
+   identity cannot see the PSO or read the Password Settings Container's
+   DACL, or its List Contents and Read Control grant there is gone (README, "Password Settings Container visibility"); a 1400
+   `exists` for a PSO that is there should not happen: stop and report back
+   in either case.
+3. Edit the test PSO's `msDS-MinimumPasswordLength` by hand, and add an explicit
+   "write member" ACE for a non-privileged test group on the test group.
+   Within the hour: two 1400s, and the digest lists both. `adhibp drift`
+   shows both, with the PSO row marked `[adoptable]`.
+4. `adhibp drift revert -m "check 8"`: both differences are gone and it exits
+   0. At the next hourly job: two 1401s.
+5. Edit the PSO again. `adhibp drift adopt "<pso> min_length" -m "check 8"`:
+   `adhibp.yaml` holds the new value, `history` shows a version of kind
+   `drift_adopt`, and there is no 1400 at the next hourly job.
+6. Add an extra ACE for the audit gMSA on a test OU. `adhibp plan` shows a
+   `revoke ace` change; `adhibp apply` removes it.
+7. Run `adhibp apply --emit-ps1 out.ps1 -m "check 8"` (it writes the script
+   instead of applying) **once on Windows** against a test OU that holds a broader ACE for the audit gMSA
+   than the one the config wants. Run the script and check the result: the
+   exact ACE is present, the broader one is gone, and no other trustee's ACE
+   changed.
+8. On test objects, confirm that these admin operations work against the real
+   domain: reading the domain SID (`ad.Admin` `DomainSID`), `SetOwner` (revert
+   of a changed group owner), `SetEnabled` (revert of a disabled test gMSA or
+   re-enable) and `ClearSPNs` (revert of an SPN added to a test gMSA). Each
+   is made by changing the test object by hand and running `drift revert`.
+9. Teardown: remove the test PSO, group, OU and the extra ACEs. `adhibp plan`
+   says "No changes".
+
+### Pass and fail
+
+- Pass: every step shows what it says; the drift events match the rows
+  changed; nothing outside the test objects was touched.
+- Fail: a 1400 without a change, a difference `drift revert` reports as
+  `not reverted` that the README says it fixes, an ACE left after the PS1
+  run, or a right the sync identity gained beyond the PSO read. Stop and
+  report back.
+
 ## Cutover
 
 Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.

@@ -112,9 +112,13 @@ func runApply(args []string, e *env) int {
 	if id > 0 {
 		ver = strconv.FormatInt(id, 10)
 	}
+	desErr := e.desiredAfterApply(ctx, adm, reg, host, cfg, hash, id, recErr)
 	e.adminAction("apply", reason, "config_version", ver, "config_sha256", hash)
 	if resets {
 		e.adminAction("reset_ledger", reason)
+	}
+	if recErr == nil && desErr != nil {
+		return 1 // reported by desiredAfterApply
 	}
 	return e.finish("apply", recErr)
 }

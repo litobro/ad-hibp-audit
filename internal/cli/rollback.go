@@ -166,6 +166,10 @@ func runRollback(args []string, e *env) int {
 	if newID > 0 {
 		ver = strconv.FormatInt(newID, 10)
 	}
+	desErr := e.desiredAfterApply(ctx, adm, reg, host, cfg, hash, newID, recErr)
 	e.adminAction("rollback", reason, "config_version", ver, "from_version", strconv.FormatInt(id, 10), "config_sha256", hash)
+	if recErr == nil && desErr != nil {
+		return 1 // reported by desiredAfterApply
+	}
 	return e.finish("rollback", recErr)
 }

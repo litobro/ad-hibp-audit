@@ -70,6 +70,7 @@ controls the host, or controls the audit service's gMSA, can do the same.
 |---|---|
 | **Sync gMSA** (default `gmsa-hibp-sync`) | Password retrievable by the host's computer account. Write `member` on the shadow (baseline) groups. Start and query status of the `adhibp-audit` service. Default read access elsewhere. |
 | **Audit gMSA** (default `gmsa-hibp-aud`) | Password retrievable by the host's computer account and by itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the rotate group. Write the `pwdLastSet` property and *Reset Password* on user objects in the audit scope's OUs (inherited ACEs): a flag restarts the password clock by writing `pwdLastSet = 0` then `-1` (a lone `-1` on a password that is not expired is ignored), and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user. The audit never sets a password. A `-1` that fails for any reason other than access denied is retried once. If the `-1` is refused, or fails twice, the password is left expired (must change at next sign-in), the account is still flagged, 1107 `unexpire_failed` is raised at severity 7 (before the group add, so a failed add cannot hide it) and the unexpire brake trips for the rest of the run (see below). |
+| **Sync gMSA, additionally** | For the hourly drift check: Read (`GenericRead`) on each managed PSO, and List Contents plus Read Control (`0x20004`, this object only) on the Password Settings Container (`CN=Password Settings Container,CN=System,<domain>`), so the PSOs are visible to it where hardened domains remove the default list access and it can read the container's DACL. These are the only rights release 2 adds; no write right is added. `plan` grants them (the container grant is [DA]) before it revokes anything. |
 | **Services** | `adhibp-sync` and `adhibp-audit`. Both get "Log on as a service" granted locally. `plan` warns if a GPO defines that right, because the GPO overwrites local grants. |
 
 `apply` also creates the baseline and rotate groups and PSOs, the state
@@ -179,6 +180,9 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `diff [N [M]]` | Shows the config key changes between versions N and M, between N and the config file on disk, or (no arguments) between the latest version and the file on disk. |
 | `show N` | Prints the config as it was in version N. |
 | `rollback N -m <reason> [--discard-edits] [--yes]` | Returns the config to version N: shows the plan, asks to confirm, then applies it and records a new version of kind `rollback`. `--discard-edits` replaces edits to `adhibp.yaml` that were not applied; without it, such edits stop the rollback. |
+| `drift` | Compares live state with the last applied version and lists the differences (see "Drift detection"). Exit 0 none, 1 differences, 2 usage error, 3 only check errors (rows it could not read or derive), 4 it could not run (no applied version, no directory). |
+| `drift revert -m <reason> [--yes]` | Plans the last applied version against live state, shows the plan and the current differences, asks to confirm and applies, fixing only what drifted. Records a new version of kind `drift_revert`. |
+| `drift adopt <object> <attribute>... \| all -m <reason> [--yes] [--discard-edits]` | Writes the live values of the named drifted PSO settings into the config and applies that as a new version of kind `drift_adopt`. |
 | `version` | Prints the version, commit and build date. |
 | `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. |
 | `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once no database (`apply.db`, `state.db`, `audit.db`) is at a higher schema than its copy in the snapshot taken before the upgrade from that build (`admin\upgrade-<previous version>\`) and the previous build's `plan` accepts the current state. If either fails because of a newer database schema or config keys, the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. A `plan` failure for any other reason (the directory unreachable, say) is shown with its first line: fix it and retry. Rolling back to a build from before config history always needs `--restore-snapshot`: its `apply.db` has no history tables, the new build adds them, and the old build refuses a schema newer than its own. It also recovers an install whose exe is missing while `.prev` exists. |
@@ -402,6 +406,163 @@ backlog run, every flag that accumulated meanwhile counts as new, and the
 circuit breaker (`max_new_per_run`) holds them all (event 1200) until you
 raise `max_new_per_run` for a run.
 
+## Drift detection
+
+Drift is a difference between live state and the **last applied config
+version**, for objects the registry says adhibp created or adopted. Drift
+never changes what the sync or audit does. Membership of the shadow and
+rotate groups is not drift: the sync and audit own it.
+
+**What is compared.**
+
+| Row | Compared |
+|---|---|
+| Each managed PSO | every setting the config sets, precedence, `reversible`, `msDS-PSOAppliesTo` (a PSO applied to anything else drifts), name, existence |
+| Each managed group | name, group type (must be global security, the only kind a PSO applies to; `plan` warns otherwise), owner (must be tier 0), the guard rules below |
+| Each granted ACE | present; and no extra ACE for the sync or audit gMSA on the same objects (domain head, registry objects, include OUs) |
+| Each gMSA | who may retrieve the password, enabled, SPNs |
+| Host | service account, start type, binary path, service security descriptor, folder and file ACLs, "log on as a service" rights, the event source |
+
+**Watched hourly, or only by `adhibp drift`.** The sync's hourly job covers
+the AD rows above and the host items the sync identity can read: service
+account, start type and command, and the folders and files it can read.
+Local logon rights, the event source, service security descriptors and
+administrator-only paths (such as `admin\`) are checked only by `adhibp
+drift` (and `plan`), run as an administrator; `drift` marks them "(not
+watched hourly)". If the sync cannot read an AD row on your domain it raises
+1402 `not_readable` for it (no right is added): treat that row as admin-only.
+
+**Group guard rules.** A managed group drifts when its DACL holds an
+**explicit** ACE (inherited and inherit-only ACEs are ignored) that grants a
+non-tier-0 trustee, other than the sync and audit gMSAs: write, `WriteDACL`,
+`WriteOwner`, `GenericAll` or `GenericWrite`; or `WriteProperty` or `Self` of
+any property (a typed property counts as a membership write; no property is
+on the harmless list). An explicit ACE the tool cannot decode fails closed
+and is a finding ("unparsed ACE"). Tier 0 is this domain's Domain Admins,
+Schema Admins, Enterprise Admins and Group Policy Creator Owners, SYSTEM and
+the built-in Administrators, Account, Server, Print and Backup Operators. A
+single-domain forest is the supported case: in a child domain, the forest
+root's Schema Admins and Enterprise Admins would be flagged.
+
+**`adhibp drift`** (as an administrator) prints the `desired.json` status,
+then one line per difference: `<kind> <object> <attribute>: expected <x>,
+found <y>`, followed by `[adoptable]` (a PSO setting `drift adopt` can take)
+and/or `(not watched hourly)`; then `N differences (version V)`; then
+`could not check: <row>: <detail>` for each row it could not read. Values are
+shown in full whatever `account_names` says. A managed object deleted since
+apply is an `exists` difference and a renamed group a `name` difference (both
+found by the objectGUID in `apply.db`); a problem that would stop `plan` (a
+ledger reset needed, a precedence tie) is a `could not check: plan: ...` line,
+not an abort; when it leaves nothing to compare at all, `drift` prints
+`not compared: <reason>` instead of a count and exits 4. Exit 0 none, 1
+differences, 2 usage error, 3 only check errors, 4 the check could not run
+(no applied version yet, history unavailable, no connection to a DC,
+nothing compared).
+
+`drift revert` refuses (exit 1, nothing applied) when its plan holds a change
+that no current difference on the same object calls for (for example a
+service description edited by hand, which drift does not compare): it lists
+those changes; review them with `plan` and make them with `apply`. The
+check matches by kind and object, not by attribute: any change on an object
+that has a difference passes, even one unrelated to that difference, and the
+changes that restore a deleted PSO, group or gMSA (its grants, link, path
+ACLs, logon right) pass with its `exists` difference. Read the rendered plan
+before confirming.
+
+**`adhibp drift revert -m <reason> [--yes]`** plans the last applied version
+against live state, prints the plan (including removal of extra gMSA ACEs and
+deny ACEs naming a gMSA, and guard fixes) and the current differences, and
+applies after confirmation. It records a new version of kind `drift_revert`
+with the same config and rewrites `desired.json`. It then **re-checks**:
+whatever still differs is printed as `not reverted: ...` and the exit code is
+1 if anything is left or if you decline the confirmation, else 0. Revert cannot fix a renamed PSO or group
+(`rename ... back by hand`), an unparsed ACE (`remove ... by hand`), extra
+entries in a PSO's applies-to list (`remove the extra applies-to entries ...
+by hand`), or inherited ACEs (removed at their source). It never reads or
+writes `adhibp.yaml`.
+
+**`adhibp drift adopt <object> <attribute>... | all -m <reason> [--yes]
+[--discard-edits]`** accepts live PSO settings into the config. Items are the
+object and attribute exactly as `drift` prints them (for example
+`<pso-name> min_length`); name several one after another, or give `all` to
+take every adoptable difference (the rest are listed as `not adopted`). It
+starts from the latest applied version (not the file), writes the live values
+in the config's own format, validates the result and applies it as a new
+version of kind `drift_adopt`. The rotate PSO takes its settings from the
+baseline PSO and `audit.grace_days`, so only its precedence is adoptable;
+adopt the baseline setting or revert instead. Adopting a baseline setting the
+rotate PSO inherits changes the rotate PSO too: the plan then shows an
+`also changes <object> (inherits <setting> from baseline)` line for each
+change outside the adopted objects. What the config cannot express (an extra
+ACE, a changed owner, a rename) cannot be adopted; use `revert`. Unapplied
+edits to `adhibp.yaml` stop the command unless you pass `--discard-edits`.
+It exits 1 when `all` leaves items not adopted, when you decline, and when
+the apply succeeds but `desired.json` cannot be written. `adhibp.yaml` is
+written only after you confirm (a declined adopt leaves it and any `.bak`
+untouched); the previous file is then kept as `adhibp.yaml.bak` and restored
+if the apply fails before anything changes.
+
+**Revoking ACEs `plan` no longer wants.** `plan` lists `revoke ace` changes
+for ACEs that grant a right to the sync or audit gMSA and that the config does
+not call for. It reads the domain head (the revoke is marked `[DA]`), every
+registry object, every include OU in the config and every OU the registry ever
+recorded an ACE on, so a removed include OU is still cleaned up. Only
+explicit ACEs naming a gMSA are removed; other trustees' ACEs are never
+touched. Inherited ACEs are removed at their source (the plan says where).
+Registry rows for objects that are gone are cleared. An explicit deny ACE
+naming a gMSA is warned about in `plan` and removed only by `drift revert`;
+the guard warnings `plan` prints for managed groups are likewise corrected
+only by `drift revert`. `plan` orders the new PSO read grant before any
+revoke. The gMSAs themselves are not revoke targets.
+
+**`apply --emit-ps1`.** The script revokes before it grants (the
+`ObjectSecurity` merge would otherwise fold the exact ACE into a broader
+existing one and the revoke would then remove both); `apply` itself grants
+first. If the script stops between a revoke and its grant, the right is
+missing until you run it again.
+
+There is no database schema change: `upgrade --rollback` to a v2.1.x build
+replaces the exe only. That build ignores the two new state files.
+
+**Upgrading from v2.1.x.** The first `adhibp plan` after the upgrade applies
+the release 2 rules to objects that already exist, so it may contain changes
+v2.1.x never proposed. Review each one before `adhibp apply`:
+
+- `grant ace` on each of the two managed PSOs: the sync gMSA's read grant,
+  and `grant ace Password Settings Container [DA]`: its List Contents and
+  Read Control grant there. The hourly drift check needs both.
+- `grant ace` of the audit gMSA's pwdLastSet write and Reset Password on an
+  include OU nested in another include OU: v2.1.x took the inherited copy
+  from the parent as enough; release 2 wants the explicit grant on each.
+- `revoke ace` for an ACE naming the sync or audit gMSA that the config does
+  not call for, for example a historical Unexpire-Password grant on the
+  domain head (`[DA]`). Confirm nothing else relies on it.
+- `clear spn` on a gMSA that has a `servicePrincipalName` (adhibp's gMSAs
+  need none).
+- `enable gmsa` on a gMSA whose account is disabled.
+
+Until the first `apply` on an upgraded host there is no `state\desired.json`,
+so the hourly drift job raises one 1402 `desired_missing` per day and checks
+nothing.
+
+**Upgrading between release 2 builds: run `adhibp apply` once.** A build
+may change the `desired.json` format (format 2 names the groups a PSO
+applies to by objectGUID, so a moved group is not drift). The hourly job
+refuses a file of another format and raises 1402 `desired_unreadable` once
+a day, checking nothing, until the next `apply` rewrites it. `apply`
+rewrites `desired.json` every time it succeeds, even when the config is
+unchanged and no version is recorded, so `adhibp apply -m "upgrade"` after
+the upgrade is enough.
+
+**Password Settings Container visibility.** The sync identity reads each
+managed PSO by its objectGUID; `apply` grants it List Contents and Read
+Control on the Password Settings Container so it can see them and read the
+container's DACL. When a PSO read finds nothing, the hourly check reads that
+DACL: if the grant is still there, the PSO was deleted (1400 `exists`); if
+the grant is gone (or the DACL cannot be read), the container's grant is
+reported missing (1400 `ace`) and the PSO rows are 1402 `not_readable`
+(`pso <name> exists`), not a 1400 `exists`.
+
 ## Events
 
 Events go to the Windows Application log, source `adhibp`. The same records
@@ -447,6 +608,7 @@ length, at most once a day per condition.
 | 1304 | Status pipe unavailable | 6 |
 | 1305 | Audit alert relay behind | 7 |
 | 1310 | Service stop timed out (`job` = the service, `dump` = the stack dump file name) | 8 |
+| 1400 / 1401 / 1402 | Drift detected / drift cleared / drift check failed | 7 / 1 / 6 |
 | 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 |
 | 1700 | Heartbeat (hourly) | 0 |
 | 1900 | Admin action from the CLI or pipe | 3 |
@@ -484,6 +646,43 @@ too), `undo_<code>` and `undo_failed`, `exe_missing`; and `manual` for
 `upgrade --rollback`, with `snapshot_restored` added to its 1900. Error text
 and paths go to the console only, never to an event.
 
+**1400, 1401 and 1402 fields.** 1400 carries `object`, `attribute`, `kind`
+(`pso`, `group`, `ace`, `gmsa`, `service`, `path`, `logon-right`,
+`eventsource`), `version` (the applied config version compared against) and,
+for code and number values only (PSO settings, `enabled`, `group_type`,
+`start_type`, `exists`, `reparse point`), `change` (`expected → found`).
+`expected` and `found` are present only when `outputs.account_names` is
+`plain`, because they can hold DNs, SIDs and account names; runs of 32 or
+more hex characters (an unparsed ACE) are shown as `<hex>` and values are cut
+at 200 bytes. 1401 carries `object`, `attribute` and `kind`. 1400 is raised
+once per difference, not every hour; when an open difference's expected or
+found value changes (another SID added to a list, a setting changed again),
+1400 is raised again with the new values. 1402 carries `detail` and, for the
+per-row codes, `rows` (the rows concerned):
+
+| `detail` | Meaning |
+|---|---|
+| `desired_missing` | `state\desired.json` does not exist (run `apply`). |
+| `desired_unreadable` | `desired.json` could not be read or parsed. |
+| `desired_stale` | `adhibp.yaml` on disk differs from the version `desired.json` was written for: unapplied edits, or a change applied without writing `desired.json`. Run `adhibp apply`. The check still runs against `desired.json`. |
+| `directory_unavailable` | No DC could be reached, or the connection cannot read managed objects. Open findings stay open; nothing is cleared. |
+| `not_readable` | The sync identity may not read these rows (access denied). |
+| `state_unreadable` | `state\sync\drift.json` was unreadable; the check starts from an empty state. |
+| `check_failed` | A row failed for another reason, or `drift.json` could not be written. |
+
+Each 1402 is limited to once per 24 hours per row (per `rows` entry for
+`not_readable` and `check_failed`, per code otherwise): a row not alerted in
+the last 24 hours alerts at once and lists only the rows due; repeats of the
+same rows wait out the day. Rows with a check error keep their previous
+findings. A missing `desired.json` or no directory never clears an open
+finding.
+
+The digest repeats open drift while it lasts: a line `drift: N open`, then one
+line per finding (`<kind> <object> <attribute>: <expected> → <found> (since
+<date>)`). Where `account_names` is not `plain`, findings that are not code or
+number values show `(values hidden)` instead. A line also says when
+`desired.json` was missing or unreadable at the last check.
+
 The email digest (counts, report-only lists, coverage gaps, store age, age of
 the last nightly audit) goes out
 daily, and alerts go out immediately at the configured severity or above.
@@ -500,6 +699,8 @@ Under `C:\ProgramData\adhibp\`:
 | `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |
+| `state\desired.json` | The values drift compares against, by objectGUID, for the last applied version (version id and config hash included). Written atomically by `apply`, `drift revert` and `drift adopt`. Administrators write, the sync gMSA reads. It is trusted for nothing but the hourly comparison; `adhibp drift` derives its own from `apply.db`. |
+| `state\sync\drift.json` | The open drift findings and the 1402 alert times (sync only). |
 | `admin\apply.db` | What `apply` created or adopted, for `plan` and `uninstall --plan`. Administrators and SYSTEM only. If it is lost, `plan` re-adopts the ledger files that pass the trust checks (see `--reset-ledger`). |
 | `admin\apply.db` (tables `config_versions`, `admin_actions`) | Also holds the config history: every config version `apply` or `rollback` recorded (with the exact YAML) and a record of each admin action. `history`, `diff`, `show` and `rollback` read them. Only recording a config version (`apply`, `rollback`, `plan`'s baseline) adds these tables to an older `apply.db`; reading history and noting admin actions never change its schema, so admin actions before the first such record are in event 1900 only. |
 | `admin\upgrade-<version>\` | Copy of `apply.db`, `state.db`, `audit.db` (with any `-wal`/`-shm`) and `adhibp.yaml` taken by `upgrade` while the services were stopped, named for the build it replaced. Administrators only. |

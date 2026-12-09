@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -99,17 +100,7 @@ func sddlOf(b []byte) string {
 	return (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&b[0])).String()
 }
 
-func (h *winHost) NormalizeSDDL(s string) (string, error) {
-	sd, err := windows.SecurityDescriptorFromString(s)
-	if err != nil {
-		return "", err
-	}
-	n, err := normalizeSD(sdBytes(sd), strings.HasPrefix(s, "O:"))
-	if err != nil {
-		return "", err
-	}
-	return sddlOf(n), nil
-}
+func (h *winHost) NormalizeSDDL(s string) (string, error) { return drift.NormalizeSDDL(s) }
 
 // openNoFollow opens path without following a reparse point (a symlink or
 // junction is opened itself). BACKUP_SEMANTICS allows directories.
@@ -274,6 +265,88 @@ func (h *winHost) EnsurePath(op PathOp, sddl string) error {
 	return windows.SetSecurityInfo(hd, windows.SE_FILE_OBJECT, info2, owner, nil, dacl, nil)
 }
 
+// WriteFileAtomic writes b to a new temporary file beside path, created
+// with CREATE_NEW and sddl in the same call, flushes it, and renames it
+// over path. MoveFileEx keeps the moved file's own descriptor, so the
+// result carries sddl's explicit protected DACL, never an inherited one.
+// An existing path that is a reparse point or a folder is refused; the
+// rename replaces a link rather than following it in any case.
+func (h *winHost) WriteFileAtomic(path, sddl string, b []byte) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("SDDL %q: %w", sddl, err)
+	}
+	hd, err := openNoFollow(path, windows.FILE_READ_ATTRIBUTES)
+	switch {
+	case notExist(err):
+	case err != nil:
+		return err
+	default:
+		var fi windows.ByHandleFileInformation
+		err := windows.GetFileInformationByHandle(hd, &fi)
+		windows.CloseHandle(hd)
+		if err != nil {
+			return err
+		}
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("%w: %s is a reparse point (symlink or junction); remove it", ErrUntrustedPath, path)
+		}
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+			return fmt.Errorf("%s is a folder", path)
+		}
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp-%x", path, rnd)
+	tp, err := windows.UTF16PtrFromString(tmp)
+	if err != nil {
+		return err
+	}
+	th, err := windows.CreateFile(tp, windows.GENERIC_WRITE, 0, securityAttributes(sd), windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", tmp, err)
+	}
+	var werr error
+	for rest := b; len(rest) > 0 && werr == nil; {
+		var n uint32
+		werr = windows.WriteFile(th, rest, &n, nil)
+		if werr == nil && n == 0 {
+			werr = errors.New("short write")
+		}
+		rest = rest[n:]
+	}
+	if werr == nil {
+		werr = windows.FlushFileBuffers(th)
+	}
+	if cerr := windows.CloseHandle(th); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = windows.DeleteFile(tp)
+		return fmt.Errorf("write %s: %w", tmp, werr)
+	}
+	pp, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		_ = windows.DeleteFile(tp)
+		return err
+	}
+	move := func() error {
+		return windows.MoveFileEx(tp, pp, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	}
+	// A reader (the sync service reading desired.json) may hold path open
+	// for a moment: retry the rename on a sharing violation or access denied.
+	transient := func(err error) bool {
+		return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+	}
+	if err := retryMove(move, transient, time.Sleep); err != nil {
+		_ = windows.DeleteFile(tp)
+		return fmt.Errorf("replace %s: %w", path, err)
+	}
+	return nil
+}
+
 // observeInit describes a database file and its side files for checkInit.
 func (h *winHost) observeInit(path string) (initObservation, error) {
 	info, err := h.PathInfo(path)
@@ -360,19 +433,7 @@ func (h *winHost) MoveAside(path, suffix string) error {
 	return nil
 }
 
-func startTypeOf(c mgr.Config) StartType {
-	switch {
-	case c.StartType == mgr.StartAutomatic && c.DelayedAutoStart:
-		return StartAutoDelayed
-	case c.StartType == mgr.StartAutomatic:
-		return "auto"
-	case c.StartType == mgr.StartManual:
-		return StartDemand
-	case c.StartType == mgr.StartDisabled:
-		return "disabled"
-	}
-	return StartType(fmt.Sprintf("type %d", c.StartType))
-}
+func startTypeOf(c mgr.Config) StartType { return StartType(drift.StartTypeOf(c)) }
 
 func (h *winHost) Service(name string) (ServiceSpec, bool, error) {
 	m, err := mgr.Connect()

@@ -43,25 +43,87 @@ function Resolve-AdhibpSddl([string]$Template) {
     $s
 }
 
-function Add-AdhibpAce([string]$Path, [string]$Sam, [string]$Rights, [guid]$ObjectType, [bool]$InheritUsers) {
+# Adds exactly this allow ACE unless the DACL already holds it exactly as an
+# explicit ACE, as adhibp apply does: an inherited copy (from a parent
+# include OU) does not count, since drift wants the explicit grant. A broader ACE does not
+# count: this script revokes it just before this grant (see "Revoke before
+# grant" below). The ACE is inserted into the DACL after the explicit deny
+# entries, not through AddAccessRule.
+function Add-AdhibpAce([string]$Path, [string]$Sam, [int]$Mask, [guid]$ObjectType, [bool]$InheritUsers) {
     $sid = New-Object System.Security.Principal.SecurityIdentifier (Get-AdhibpSid $Sam)
-    $r = [System.DirectoryServices.ActiveDirectoryRights]$Rights
+    $user = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'
+    $flags = [System.Security.AccessControl.AceFlags]::None
+    $oflags = [System.Security.AccessControl.ObjectAceFlags]::None
+    if ($ObjectType -ne [guid]::Empty) { $oflags = $oflags -bor [System.Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent }
     if ($InheritUsers) {
-        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'Descendents', [guid]'bf967aba-0de6-11d0-a285-00aa003049e2')
-    } else {
-        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule($sid, $r, 'Allow', $ObjectType, 'None')
+        $flags = [System.Security.AccessControl.AceFlags]::ContainerInherit -bor [System.Security.AccessControl.AceFlags]::InheritOnly
+        $oflags = $oflags -bor [System.Security.AccessControl.ObjectAceFlags]::InheritedObjectAceTypePresent
     }
     $acl = Get-Acl -Path "AD:\$Path"
     # A NULL DACL grants everyone everything; adding one entry would change
     # its meaning entirely. Refuse, as apply does.
     $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
     if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
-    foreach ($e in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-        if ($e.IdentityReference -eq $sid -and $e.AccessControlType -eq 'Allow' -and $e.ObjectType -eq $rule.ObjectType -and
-            $e.InheritedObjectType -eq $rule.InheritedObjectType -and $e.InheritanceType -eq $rule.InheritanceType -and
-            ($e.ActiveDirectoryRights -band $r) -eq $r) { return }
+    $dacl = $raw.DiscretionaryAcl
+    $pos = 0
+    for ($i = 0; $i -lt $dacl.Count; $i++) {
+        $a = $dacl[$i]
+        if (-not ($a -is [System.Security.AccessControl.QualifiedAce])) { continue }
+        $explicit = -not ($a.AceFlags -band [System.Security.AccessControl.AceFlags]::Inherited)
+        if ($explicit -and $a.AceQualifier -eq 'AccessDenied') { $pos = $i + 1 }
+        if (-not $explicit) { continue }
+        if ($a.AceQualifier -ne 'AccessAllowed' -or $a.SecurityIdentifier -ne $sid -or $a.AccessMask -ne $Mask) { continue }
+        if (([int]$a.AceFlags -band -bnot 0x10) -ne [int]$flags) { continue }
+        if ($a -is [System.Security.AccessControl.ObjectAce]) {
+            if ($a.ObjectAceFlags -ne $oflags) { continue }
+            if (($oflags -band 1) -and $a.ObjectAceType -ne $ObjectType) { continue }
+            if (($oflags -band 2) -and $a.InheritedObjectAceType -ne $user) { continue }
+        } elseif ($oflags -ne 0) { continue }
+        return
     }
-    $acl.AddAccessRule($rule)
+    if ($oflags -eq 0) {
+        $ace = [System.Security.AccessControl.CommonAce]::new($flags, 'AccessAllowed', $Mask, $sid, $false, $null)
+    } else {
+        $ace = [System.Security.AccessControl.ObjectAce]::new($flags, 'AccessAllowed', $Mask, $sid, $oflags, $ObjectType, $user, $false, $null)
+    }
+    $dacl.InsertAce($pos, $ace)
+    $b = New-Object byte[] $raw.BinaryLength
+    $raw.GetBinaryForm($b, 0)
+    $acl.SetSecurityDescriptorBinaryForm($b, [System.Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
+# Removes every explicit ACE on $Path that is exactly this one (type, flags,
+# mask, object flags and types, trustee). Inherited entries never match.
+function Remove-AdhibpAce([string]$Path, [string]$Sid, [int]$Type, [int]$Flags, [long]$Mask, [int]$ObjectFlags, [guid]$ObjectType, [guid]$InheritedObjectType) {
+    $acl = Get-Acl -Path "AD:\$Path"
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
+    $dacl = $raw.DiscretionaryAcl
+    $removed = 0
+    for ($i = $dacl.Count - 1; $i -ge 0; $i--) {
+        $a = $dacl[$i]
+        if (-not ($a -is [System.Security.AccessControl.KnownAce])) { continue }
+        if ([int]$a.AceType -ne $Type -or [int]$a.AceFlags -ne $Flags -or ([long]$a.AccessMask -band 0xFFFFFFFFL) -ne $Mask -or
+            $a.SecurityIdentifier.Value -ne $Sid) { continue }
+        if ($a -is [System.Security.AccessControl.ObjectAce]) {
+            if ([int]$a.ObjectAceFlags -ne $ObjectFlags) { continue }
+            if (($ObjectFlags -band 1) -and $a.ObjectAceType -ne $ObjectType) { continue }
+            if (($ObjectFlags -band 2) -and $a.InheritedObjectAceType -ne $InheritedObjectType) { continue }
+        } elseif ($ObjectFlags -ne 0) { continue }
+        $dacl.RemoveAce($i)
+        $removed++
+    }
+    if ($removed -eq 0) { return }
+    $b = New-Object byte[] $raw.BinaryLength
+    $raw.GetBinaryForm($b, 0)
+    $acl.SetSecurityDescriptorBinaryForm($b, [System.Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
+function Set-AdhibpOwner([string]$Path, [string]$Sid) {
+    $acl = Get-Acl -Path "AD:\$Path"
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier $Sid))
     Set-Acl -Path "AD:\$Path" -AclObject $acl
 }
 
@@ -198,7 +260,22 @@ func EmitPS1(p *Plan, w io.Writer) error {
 	// The helpers define D, so every (D '...') value comes after them.
 	e.WriteString(ps1Helpers)
 	fmt.Fprintf(e, "\n$SyncGmsa = %s\n$AuditGmsa = %s\n", e.v(p.SyncGMSA), e.v(p.AuditGMSA))
-	for i, c := range p.Changes {
+	order := ps1Order(p.Changes)
+	seen := 0
+	for _, i := range order {
+		if i >= 0 {
+			seen++
+		}
+	}
+	if seen != len(p.Changes) {
+		return errors.New("plan: internal error ordering the script")
+	}
+	for _, i := range order {
+		if i < 0 {
+			e.WriteString(ps1RevokeFirstNote)
+			continue
+		}
+		c := p.Changes[i]
 		da := ""
 		if c.NeedsDA {
 			da = " [DA]"
@@ -220,6 +297,58 @@ func EmitPS1(p *Plan, w io.Writer) error {
 	e.WriteString("\nWrite-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'\n")
 	_, err := io.WriteString(w, e.String())
 	return err
+}
+
+// ps1RevokeFirstNote precedes the first revoke that the script moves ahead
+// of its grant.
+const ps1RevokeFirstNote = `
+# Revoke before grant. Get-Acl and Set-Acl go through .NET ObjectSecurity,
+# which merges ACEs of the same shape (trustee, type, object types,
+# inheritance) by OR-ing their masks: an exact ACE added beside a broader
+# one would be folded into it, and removing the broader one afterwards would
+# remove the right. So where a change revokes an ACE and grants the exact
+# one for the same trustee and object, this script removes the broader ACE
+# first, then adds the exact one. adhibp apply grants first (it writes the
+# raw DACL). $ErrorActionPreference is 'Stop': the script stops at the first
+# error, so a failed grant right after its revoke is reported at once; run
+# the script again, or adhibp plan and apply, to finish.
+`
+
+// ps1Order is the order the script runs the changes in: the plan's, except
+// that a revoke ace change whose trustee and object also get a grant moves
+// to just before that grant (see ps1RevokeFirstNote). -1 marks where the
+// note goes (before the first such pair). Every index appears once.
+func ps1Order(cs []Change) []int {
+	revokesFor := map[int][]int{} // grant index → revokes moved before it
+	moved := map[int]bool{}
+	for i, g := range cs {
+		if g.Op == nil || g.Op.Type != opACE || g.Op.ACE == nil {
+			continue
+		}
+		for j, r := range cs {
+			if r.Op != nil && r.Op.Type == opRevokeACE && !moved[j] && strings.EqualFold(r.Op.Account, g.Op.ACE.Trustee) &&
+				dnKey(r.Op.DN) == dnKey(g.Op.ACE.TargetDN) {
+				revokesFor[i] = append(revokesFor[i], j)
+				moved[j] = true
+			}
+		}
+	}
+	var out []int
+	noted := false
+	for i := range cs {
+		if moved[i] {
+			continue
+		}
+		if rs := revokesFor[i]; len(rs) > 0 {
+			if !noted {
+				out = append(out, -1)
+				noted = true
+			}
+			out = append(out, rs...)
+		}
+		out = append(out, i)
+	}
+	return out
 }
 
 func isHex(s string) bool {
@@ -370,14 +499,29 @@ func (e *emitter) op(op *Op) error {
 			"    Set-ADObject -Identity $dn -Add @{ 'msDS-PSOAppliesTo' = $g }\n}\n", e.v(op.DN), e.v(op.GroupDN))
 	case opACE:
 		a := op.ACE
-		rights := "WriteProperty"
-		if a.Mask == ad.RightDSControlAccess {
-			rights = "ExtendedRight"
-		} else if a.Mask != ad.RightDSWriteProperty {
+		if a.Mask > 0x7fffffff {
 			return fmt.Errorf("no PowerShell rendering for access mask %#x", a.Mask)
 		}
-		fmt.Fprintf(e, "Add-AdhibpAce -Path %s -Sam %s -Rights %s -ObjectType %s -InheritUsers %s\n",
-			e.v(a.TargetDN), e.v(a.Trustee), psq(rights), psq(a.ObjectType.String()), psBool(a.InheritUsers))
+		fmt.Fprintf(e, "Add-AdhibpAce -Path %s -Sam %s -Mask %d -ObjectType %s -InheritUsers %s\n",
+			e.v(a.TargetDN), e.v(a.Trustee), a.Mask, psq(a.ObjectType.String()), psBool(a.InheritUsers))
+	case opRevokeACE, opRemoveACE:
+		a := op.Entry
+		if a == nil || a.Raw != nil {
+			return errors.New("no PowerShell rendering for an ACE this build cannot decode; use adhibp apply")
+		}
+		fmt.Fprintf(e, "Remove-AdhibpAce -Path %s -Sid %s -Type %d -Flags %d -Mask %d -ObjectFlags %d -ObjectType %s -InheritedObjectType %s\n",
+			e.v(op.DN), e.v(a.SID), a.Type, a.Flags, a.Mask, a.ObjectFlags, psq(a.ObjectType.String()), psq(a.InheritedObjectType.String()))
+		if op.Type == opRevokeACE && op.Name != "" {
+			fmt.Fprintf(e, "# adhibp apply also forgets the registry row %s.\n", e.comment(op.Name))
+		}
+	case opForgetACE:
+		fmt.Fprintf(e, "# Registry only (no change here): adhibp apply forgets %s, whose object no longer exists.\n", e.comment(op.Name))
+	case opSetOwner:
+		fmt.Fprintf(e, "Set-AdhibpOwner -Path %s -Sid %s\n", e.v(op.DN), e.v(op.SID))
+	case opGMSAEnable:
+		fmt.Fprintf(e, "Enable-ADAccount -Identity %s\n", e.v(op.DN))
+	case opClearSPN:
+		fmt.Fprintf(e, "Set-ADObject -Identity %s -Clear servicePrincipalName\n", e.v(op.DN))
 	case opEventSource:
 		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName Application -Source %s\n}\n", psq(op.Name), psq(op.Name))
 	case opPath:

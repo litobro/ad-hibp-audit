@@ -140,6 +140,13 @@ func (a *ApplyDB) Register(kind, name string, g ad.GUID, adopted bool) error {
 // Registry lists registered objects in creation order.
 func (a *ApplyDB) Registry() ([]Object, error) { return registry(a.db) }
 
+// Unregister forgets an object (a revoked ACE). Forgetting one that is not
+// recorded is not an error.
+func (a *ApplyDB) Unregister(kind, name string) error {
+	_, err := a.db.Exec(`DELETE FROM registry WHERE kind = ? AND name = ?`, kind, name)
+	return err
+}
+
 func register(db *sql.DB, kind, name string, g ad.GUID, adopted bool) error {
 	_, err := db.Exec(`INSERT INTO registry (kind, name, guid, adopted, created) VALUES (?,?,?,?,?)
 		ON CONFLICT(kind, name) DO UPDATE SET guid=excluded.guid, adopted=excluded.adopted`,

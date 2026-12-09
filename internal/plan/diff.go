@@ -13,6 +13,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
@@ -29,6 +30,9 @@ type Plan struct {
 	ForceAdopt bool `json:"force_adopt,omitempty"`
 	// ResetLedger records --reset-ledger; apply must be given the same.
 	ResetLedger bool `json:"reset_ledger,omitempty"`
+	// RevertGuards records Options.RevertGuards; apply must be given the
+	// same.
+	RevertGuards bool `json:"revert_guards,omitempty"`
 	// SyncGMSA and AuditGMSA (sAMAccountNames) resolve the {sync} and
 	// {audit} tokens in ACL templates.
 	SyncGMSA  string   `json:"sync_gmsa"`
@@ -54,6 +58,16 @@ type Options struct {
 	// apply.db and fail the trust checks. Without it plan refuses
 	// (ErrLedgerReset): moving them aside discards the audit ledger.
 	ResetLedger bool
+	// RevertGuards (drift revert) turns guard findings on managed groups
+	// (a non-tier-0 owner, an explicit delegation that can change the
+	// group's membership, DACL or owner) into changes: set owner to Domain
+	// Admins and remove ace. Without it they are warnings, so a normal apply
+	// never removes someone's delegation silently.
+	RevertGuards bool
+	// desired (DesiredStateAdmin) lets the differ carry on past a group
+	// renamed since apply: it keeps the registry objectGUID for the config
+	// name, so drift reports the rename instead of failing.
+	desired bool
 }
 
 // Change is one step. Op carries what apply and --emit-ps1 need.
@@ -85,6 +99,12 @@ const (
 	opInitDB         = "init-db"
 	opLogonRight     = "logon-right"
 	opService        = "service"
+	opRevokeACE      = "revoke-ace"
+	opRemoveACE      = "remove-ace"
+	opGMSAEnable     = "gmsa-enable"
+	opClearSPN       = "clear-spn"
+	opSetOwner       = "set-owner"
+	opForgetACE      = "forget-ace"
 )
 
 // Op is the machine-readable part of a change. Principals are named by
@@ -113,6 +133,10 @@ type Op struct {
 	// Ledger marks a move-aside that discards an existing service data file
 	// (--reset-ledger).
 	Ledger bool `json:"ledger,omitempty"`
+	// Entry is the exact ACE a revoke-ace or remove-ace change removes.
+	Entry *ad.ACE `json:"entry,omitempty"`
+	// SID is the new owner of a set-owner change.
+	SID string `json:"sid,omitempty"`
 }
 
 // Build compares the config with the directory and host and returns the
@@ -128,21 +152,36 @@ func BuildWith(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Adm
 }
 
 func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, reg Registry, host Host, opts Options) (*Plan, *model, error) {
-	m, err := buildModel(ctx, cfg, d, host)
+	df, err := runDiffer(ctx, cfg, d, reg, host, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: map[string]string{}, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
-	if err := df.run(); err != nil {
-		return nil, nil, err
-	}
-	fp, err := fingerprint(ctx, d, df.objs)
+	m := df.m
+	fp, err := fingerprint(ctx, d, df.objs, df.targets)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, ResetLedger: opts.ResetLedger, Changes: df.changes,
+	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, ResetLedger: opts.ResetLedger,
+		RevertGuards: opts.RevertGuards, Changes: df.changes,
 		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
 		Warnings: append(m.warnings, df.warnings...), ExpiryWarnings: df.expiry}, m, nil
+}
+
+// runDiffer derives the model and compares it with the directory and the
+// host: the differ holds the changes and what plan resolved on the way
+// (SIDs, group DNs and GUIDs, managed PSOs, revoke targets).
+func runDiffer(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, opts Options) (*differ, error) {
+	m, err := buildModel(ctx, cfg, d, host)
+	if err != nil {
+		return nil, err
+	}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: m.groupDN, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
+	if err := df.run(); err != nil {
+		// df is returned with the error: after ErrLedgerReset every step
+		// has run, and DesiredStateAdmin uses what it resolved.
+		return df, err
+	}
+	return df, nil
 }
 
 // readDACL reads an object's security descriptor and refuses a NULL DACL
@@ -160,9 +199,12 @@ func readDACL(ctx context.Context, d ad.Admin, dn string) (*ad.SecurityDescripto
 }
 
 // fingerprint hashes the sorted whenChanged of every directory object in
-// the registry and the domain head's security descriptor. whenChanged is
-// per-DC, so plan and apply must bind to the same DC (Plan.DC).
-func fingerprint(ctx context.Context, d ad.Admin, objs []state.Object) (string, error) {
+// the registry, the domain head's security descriptor and the security
+// descriptor of every revoke target (include OUs and ACE targets are not
+// all in the registry, and a hand edit to their DACLs between plan and
+// apply must make the plan stale). whenChanged is per-DC, so plan and
+// apply must bind to the same DC (Plan.DC).
+func fingerprint(ctx context.Context, d ad.Admin, objs []state.Object, targets []revokeTarget) (string, error) {
 	seen := map[ad.GUID]bool{}
 	var lines []string
 	for _, o := range objs {
@@ -177,6 +219,22 @@ func fingerprint(ctx context.Context, d ad.Admin, objs []state.Object) (string, 
 			return "", fmt.Errorf("plan: whenChanged of %s %s: %w", o.Kind, o.Name, err)
 		}
 		lines = append(lines, o.GUID.String()+"="+w)
+	}
+	for _, t := range targets {
+		w := "missing"
+		sd, err := d.ReadSD(ctx, t.DN)
+		switch {
+		case err == nil:
+			b, err := sd.Marshal()
+			if err != nil {
+				return "", err
+			}
+			sum := sha256.Sum256(b)
+			w = hex.EncodeToString(sum[:])
+		case !errors.Is(err, ad.ErrNotFound):
+			return "", fmt.Errorf("plan: security descriptor of %s: %w", t.DN, err)
+		}
+		lines = append(lines, "sd:"+dnKey(t.DN)+"="+w)
 	}
 	sort.Strings(lines)
 	sd, err := readDACL(ctx, d, d.DomainDN())
@@ -214,6 +272,8 @@ type differ struct {
 	// expiry holds the mass-expiry counts (Plan.ExpiryWarnings).
 	expiry []string
 	now    func() time.Time
+	// targets are the objects whose DACLs revokes read (revokeTargets).
+	targets []revokeTarget
 }
 
 func (df *differ) add(c Change) { df.changes = append(df.changes, c) }
@@ -268,7 +328,7 @@ func (df *differ) run() error {
 			return err
 		}
 	}
-	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.eventSource, df.logonRights, df.services}
+	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.revokes, df.guards, df.eventSource, df.logonRights, df.services}
 	for _, s := range steps {
 		if err := s(); err != nil {
 			return err
@@ -444,6 +504,8 @@ func ledgerLoss(path string) string {
 		return "the relay position: events already relayed are sent again or skipped"
 	case "smtp.secret":
 		return "the SMTP password: alert email stops until it is set again"
+	case "drift.json":
+		return "the open drift findings; each is raised again as 1400 at the next check"
 	}
 	return "service data"
 }
@@ -554,7 +616,12 @@ func (df *differ) gmsas() error {
 			}
 			want[s] = r
 		}
-		if !sameSet(info.Retrievers, keys(want)) || !info.RetrieversExact {
+		st, err := df.d.ReadGMSAStateAdmin(df.ctx, info.GUID)
+		if err != nil {
+			return fmt.Errorf("plan: read gMSA %s: %w", id.SAM, err)
+		}
+		exact := info.RetrieversExact && st.RetrieversExact
+		if !sameSet(info.Retrievers, keys(want)) || !exact {
 			cur := make([]string, 0, len(info.Retrievers))
 			for _, s := range info.Retrievers {
 				if n, ok := want[s]; ok {
@@ -564,12 +631,24 @@ func (df *differ) gmsas() error {
 				}
 			}
 			detail := fmt.Sprintf("PrincipalsAllowedToRetrieveManagedPassword %s → %s", list(cur), strings.Join(id.Retrievers, ", "))
-			if !info.RetrieversExact {
+			if !exact {
 				detail += " (msDS-GroupMSAMembership is not in the form apply writes: it is rewritten in full)"
 			}
 			df.add(Change{Kind: "gmsa", Action: "update", Target: id.SAM, NeedsDA: true,
 				Detail: detail,
 				Op:     &Op{Type: opGMSARetrievers, Name: id.Name, DN: info.DN, Retrievers: id.Retrievers}})
+		}
+		if !st.Enabled {
+			df.add(Change{Kind: "gmsa", Action: "enable", Target: id.SAM, NeedsDA: true,
+				Detail: "userAccountControl: clear ACCOUNTDISABLE (the service cannot log on while it is disabled)",
+				Op:     &Op{Type: opGMSAEnable, Name: id.Name, DN: info.DN}})
+		}
+		if len(st.SPNs) > 0 {
+			spns := slices.Clone(st.SPNs)
+			slices.Sort(spns)
+			df.add(Change{Kind: "spn", Action: "clear", Target: id.SAM, NeedsDA: true,
+				Detail: "remove servicePrincipalName " + strings.Join(spns, ", ") + " (adhibp's gMSAs need none)",
+				Op:     &Op{Type: opClearSPN, Name: id.Name, DN: info.DN}})
 		}
 	}
 	return nil
@@ -653,6 +732,15 @@ func (df *differ) group(name string, create bool) error {
 		if reg == nil {
 			df.adopt(KindGroup, name, dn, g, true)
 		}
+		if create {
+			a, err := df.d.ReadGroupAttrs(df.ctx, g)
+			if err != nil {
+				return fmt.Errorf("plan: read group %s: %w", name, err)
+			}
+			if a.GroupType != ad.GroupTypeGlobalSecurity {
+				df.warn("group %s is not a global security group (PSOs apply only to global security groups)", name)
+			}
+		}
 		df.groupDN[strings.ToLower(name)] = dn
 		df.groupGUID[strings.ToLower(name)] = g
 		return nil
@@ -663,6 +751,12 @@ func (df *differ) group(name string, create bool) error {
 	}
 	if reg != nil {
 		if old, err := df.d.ResolveGUID(df.ctx, reg.GUID); err == nil {
+			if df.opts.desired {
+				// Renamed: the registry object is the one drift compares.
+				df.groupDN[strings.ToLower(name)] = old
+				df.groupGUID[strings.ToLower(name)] = reg.GUID
+				return nil
+			}
 			return fmt.Errorf("plan: group %s (objectGUID %s) is now %s: update the config to its new name", name, reg.GUID, old)
 		}
 		df.warn("group %s (objectGUID %s, recorded in apply.db) no longer exists: it will be created again", name, reg.GUID)
@@ -947,11 +1041,15 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 		}
 	}
 	if pick == nil {
+		dn := "CN=" + escapeRDN(p.Group) + "," + ad.PSOContainer(df.m.DomainDN)
+		df.pending[strings.ToLower(dn)] = true
+		df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: p.Group, DN: dn})
 		df.add(Change{Kind: "pso", Action: "create", Target: p.Group, NeedsDA: true,
 			Detail: describePSO(want) + "; applies to " + p.Group,
 			Op:     &Op{Type: opPSOCreate, Name: p.Group, ParentDN: ad.PSOContainer(df.m.DomainDN), PSO: &want, GroupDN: groupDN}})
 		return ad.GUID{}, nil
 	}
+	df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: pick.Name, DN: pick.DN})
 	if diffs := psoDiff(pick.Settings, want); len(diffs) > 0 {
 		df.add(Change{Kind: "pso", Action: "update", Target: pick.Name, NeedsDA: true, Detail: strings.Join(diffs, "; "),
 			Op: &Op{Type: opPSOUpdate, Name: pick.Name, DN: pick.DN, PSO: &want}})
@@ -968,24 +1066,15 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 	return pick.GUID, nil
 }
 
-func fmtDur(d time.Duration, zero string) string {
-	switch {
-	case d == 0:
-		return zero
-	case d%(24*time.Hour) == 0:
-		return fmt.Sprintf("%dd", d/(24*time.Hour))
-	case d%time.Hour == 0:
-		return fmt.Sprintf("%dh", d/time.Hour)
-	case d%time.Minute == 0:
-		return fmt.Sprintf("%dm", d/time.Minute)
-	}
-	return d.String()
-}
+// fmtDur renders a duration for display; drift uses the same formatter so
+// plan and drift never disagree.
+func fmtDur(d time.Duration, zero string) string { return drift.FormatDuration(d, zero) }
 
 func describePSO(s ad.PSOSettings) string {
-	return fmt.Sprintf("precedence %d, min length %d, complexity %t, history %d, max age %s, min age %s, lockout %d / %s / %s, reversible false",
-		s.Precedence, s.MinLength, s.Complexity, s.History, fmtDur(s.MaxAge, "never"), fmtDur(s.MinAge, "0"),
-		s.LockoutThreshold, fmtDur(s.LockoutDuration, "until unlocked"), fmtDur(s.LockoutWindow, "0"))
+	v := func(f string) string { return drift.FormatPSOValue(f, s) }
+	return fmt.Sprintf("precedence %s, min length %s, complexity %s, history %s, max age %s, min age %s, lockout %s / %s / %s, reversible false",
+		v("precedence"), v("min_length"), v("complexity"), v("history"), v("max_age"), v("min_age"),
+		v("lockout.threshold"), v("lockout.duration"), v("lockout.window"))
 }
 
 func psoDiff(cur, want ad.PSOSettings) []string {
@@ -1000,9 +1089,9 @@ func psoDiff(cur, want ad.PSOSettings) []string {
 			out = append(out, fmt.Sprintf("%s %t → %t", attr, a, b))
 		}
 	}
-	dur := func(attr string, a, b time.Duration, zero string) {
+	dur := func(attr, field string, a, b time.Duration) {
 		if a != b {
-			out = append(out, fmt.Sprintf("%s %s → %s", attr, fmtDur(a, zero), fmtDur(b, zero)))
+			out = append(out, fmt.Sprintf("%s %s → %s", attr, drift.FormatPSOValue(field, cur), drift.FormatPSOValue(field, want)))
 		}
 	}
 	num("msDS-PasswordSettingsPrecedence", cur.Precedence, want.Precedence)
@@ -1010,45 +1099,23 @@ func psoDiff(cur, want ad.PSOSettings) []string {
 	flag("msDS-PasswordComplexityEnabled", cur.Complexity, want.Complexity)
 	flag("msDS-PasswordReversibleEncryptionEnabled", cur.Reversible, want.Reversible)
 	num("msDS-PasswordHistoryLength", cur.History, want.History)
-	dur("msDS-MaximumPasswordAge", cur.MaxAge, want.MaxAge, "never")
-	dur("msDS-MinimumPasswordAge", cur.MinAge, want.MinAge, "0")
+	dur("msDS-MaximumPasswordAge", "max_age", cur.MaxAge, want.MaxAge)
+	dur("msDS-MinimumPasswordAge", "min_age", cur.MinAge, want.MinAge)
 	num("msDS-LockoutThreshold", cur.LockoutThreshold, want.LockoutThreshold)
-	dur("msDS-LockoutDuration", cur.LockoutDuration, want.LockoutDuration, "until unlocked")
-	dur("msDS-LockoutObservationWindow", cur.LockoutWindow, want.LockoutWindow, "0")
+	dur("msDS-LockoutDuration", "lockout.duration", cur.LockoutDuration, want.LockoutDuration)
+	dur("msDS-LockoutObservationWindow", "lockout.window", cur.LockoutWindow, want.LockoutWindow)
 	return out
 }
 
 func (df *differ) aces() error {
-	sync, audit := df.m.Identities[0], df.m.Identities[1]
-	specs := []ACESpec{
-		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "DS-Replication-Get-Changes",
-			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChanges},
-		{TargetDN: df.m.DomainDN, TargetName: "domain head", Trustee: audit.SAM, Right: "DS-Replication-Get-Changes-All",
-			Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChangesAll},
-	}
-	for _, g := range df.m.Shadow {
-		specs = append(specs, ACESpec{TargetDN: df.groupDN[strings.ToLower(g)], TargetName: "group " + g, Trustee: sync.SAM,
-			Right: "write member", Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrMember})
-	}
-	specs = append(specs, ACESpec{TargetDN: df.groupDN[strings.ToLower(df.m.Rotate.Group)], TargetName: "group " + df.m.Rotate.Group,
-		Trustee: audit.SAM, Right: "write member", Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrMember})
-	for _, t := range df.m.PwdTargets {
-		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "write pwdLastSet on descendant users",
-			Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true})
-		// Domain controllers also require Reset Password on the user before
-		// they accept the pwdLastSet writes (0, then -1). The audit never
-		// sets a password; the right is held only by the audit gMSA.
-		specs = append(specs, ACESpec{TargetDN: t, TargetName: t, Trustee: audit.SAM, Right: "reset password on descendant users",
-			Mask: ad.RightDSControlAccess, ObjectType: ad.RightResetPassword, InheritUsers: true})
-	}
-	for _, a := range specs {
+	for _, a := range WantedACEs(df.m) {
 		sid := df.sids[strings.ToLower(a.Trustee)]
 		if sid != "" && !df.pending[strings.ToLower(a.TargetDN)] {
 			sd, err := readDACL(df.ctx, df.d, a.TargetDN)
 			if err != nil {
 				return fmt.Errorf("plan: read ACL of %s: %w", a.TargetDN, err)
 			}
-			if sd.HasACE(a.ace(sid)) {
+			if hasExact(sd, a.ace(sid)) {
 				continue
 			}
 		}
@@ -1057,10 +1124,31 @@ func (df *differ) aces() error {
 			shown = "<" + a.Trustee + ">"
 		}
 		spec := a
-		df.add(Change{Kind: "ace", Action: "grant", Target: a.TargetName, NeedsDA: a.TargetDN == df.m.DomainDN,
+		// The domain head and the Password Settings Container (under
+		// CN=System) need Domain Admins.
+		da := a.TargetDN == df.m.DomainDN || a.Right == rightListPSOContainer
+		df.add(Change{Kind: "ace", Action: "grant", Target: a.TargetName, NeedsDA: da,
 			Detail: fmt.Sprintf("%s to %s %s", a.Right, a.Trustee, a.ace(shown).SDDL()), Op: &Op{Type: opACE, ACE: &spec}})
 	}
 	return nil
+}
+
+// hasExact reports whether sd holds want exactly as an explicit ACE. An
+// inherited copy does not count (drift requires the explicit grant on each
+// target), nor does a broader ACE: it is revoked, and want granted in its
+// place, so the DACL ends as the config says (and as drift compares it).
+func hasExact(sd *ad.SecurityDescriptor, want ad.ACE) bool {
+	if sd.DACL == nil {
+		return false
+	}
+	for _, a := range sd.DACL.ACEs {
+		if a.Raw == nil && a.Flags&ad.AceInherited == 0 {
+			if a.Equal(want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (df *differ) eventSource() error {
@@ -1345,4 +1433,351 @@ func (df *differ) describeService(s ServiceSpec) string {
 		d += "; sddl " + df.displaySDDL(s.SDDL)
 	}
 	return d
+}
+
+// dnKey normalises a DN for comparison.
+func dnKey(dn string) string { return strings.ToLower(strings.Join(splitDN(dn), ",")) }
+
+// revokeTarget is an object whose DACL plan reads for adhibp ACEs the
+// config no longer calls for, by its objectGUID (a legacy KindACE row
+// without a GUID is resolved by the DN in its name).
+type revokeTarget struct {
+	DN, Name string
+	GUID     ad.GUID
+}
+
+// revokeTargets lists, sorted by DN, the objects whose DACLs plan reads for
+// ACEs to revoke (design 6.4): the domain head; every registry group, PSO
+// and OU; every include OU of the current config; and the object of every
+// KindACE registry row, resolved by its objectGUID so a moved or renamed
+// OU is still checked (so an include OU that was removed from the config is
+// still checked). A registry group, PSO or OU that no longer exists is
+// skipped with a warning; a KindACE row whose object no longer exists is
+// returned in gone, for plan to forget.
+func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin) (out []revokeTarget, gone []state.Object, err error) {
+	// Targets are one per object: keyed by objectGUID, never by DN (a
+	// config DN may be spelled otherwise than AD spells it).
+	seen := map[ad.GUID]bool{}
+	add := func(dn, name string, g ad.GUID) {
+		if !seen[g] {
+			seen[g] = true
+			out = append(out, revokeTarget{DN: dn, Name: name, GUID: g})
+		}
+	}
+	guid := func(dn string) (ad.GUID, error) {
+		g, err := d.GUIDOf(ctx, dn)
+		if err != nil {
+			return ad.GUID{}, fmt.Errorf("plan: %s: %w", dn, err)
+		}
+		return g, nil
+	}
+	head, err := guid(m.DomainDN)
+	if err != nil {
+		return nil, nil, err
+	}
+	add(m.DomainDN, "domain head", head)
+	for _, o := range reg {
+		var name string
+		switch o.Kind {
+		case KindGroup:
+			name = "group " + o.Name
+		case KindPSO:
+			name = "PSO " + o.Name
+		case KindOU:
+			name = o.Name
+		default:
+			continue
+		}
+		dn, err := d.ResolveGUID(ctx, o.GUID)
+		if errors.Is(err, ad.ErrNotFound) {
+			m.warn("registered %s %s (objectGUID %s) no longer exists: its ACEs are not checked for revocation", o.Kind, o.Name, o.GUID)
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("plan: resolve %s %s: %w", o.Kind, o.Name, err)
+		}
+		add(dn, name, o.GUID)
+	}
+	for _, ou := range m.IncludeOUs {
+		g, err := guid(ou)
+		if err != nil {
+			return nil, nil, err
+		}
+		add(ou, ou, g)
+	}
+	for _, o := range reg {
+		if o.Kind != KindACE {
+			continue
+		}
+		if o.GUID == (ad.GUID{}) {
+			// No GUID recorded: fall back to the DN in the row's name.
+			_, dn, _, ok := parseACEName(o.Name)
+			if !ok {
+				m.warn("registered ACE %q has no objectGUID and cannot be parsed: its target is not checked for revocation", o.Name)
+				continue
+			}
+			g, err := d.GUIDOf(ctx, dn)
+			if errors.Is(err, ad.ErrNotFound) {
+				gone = append(gone, o)
+				continue
+			} else if err != nil {
+				return nil, nil, fmt.Errorf("plan: %s: %w", dn, err)
+			}
+			add(dn, dn, g)
+			continue
+		}
+		dn, err := d.ResolveGUID(ctx, o.GUID)
+		if errors.Is(err, ad.ErrNotFound) {
+			gone = append(gone, o)
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("plan: resolve the object of ACE %q: %w", o.Name, err)
+		}
+		add(dn, dn, o.GUID)
+	}
+	sort.Slice(out, func(i, j int) bool { return dnKey(out[i].DN) < dnKey(out[j].DN) })
+	return out, gone, nil
+}
+
+// revokes plans, after the grants:
+//   - a revoke ace change for every explicit allow ACE on a revoke target
+//     whose trustee is the sync or audit gMSA and which is not exactly a
+//     WantedACEs entry for that target. Because the gMSAs are adhibp's,
+//     every such ACE is treated as adhibp's, recorded or not. Grants run
+//     first, so a broader ACE is replaced, never lost: the exact one is
+//     written before the broader one is removed.
+//   - for an explicit deny ACE naming a gMSA, a warning, or with
+//     Options.RevertGuards a remove ace change.
+//   - a forget ace change (registry only) for each KindACE row whose object
+//     no longer exists.
+//
+// Inherited ACEs are never revoked on the child (they are revoked at their
+// source, which is a target when adhibp put them there), ACEs of other
+// trustees are never touched, and ACEs this package cannot decode cannot be
+// attributed (drift reports them).
+func (df *differ) revokes() error {
+	ts, gone, err := revokeTargets(df.ctx, df.m, df.objs, df.d)
+	if err != nil {
+		return err
+	}
+	df.targets = ts
+	for _, o := range gone {
+		df.add(Change{Kind: "ace", Action: "forget", Target: o.Name,
+			Detail: fmt.Sprintf("its object (objectGUID %s) no longer exists: forget the registry row (no directory change)", o.GUID),
+			Op:     &Op{Type: opForgetACE, Name: o.Name}})
+	}
+	sams := map[string]string{} // upper SID → sAMAccountName
+	for _, id := range df.m.Identities {
+		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
+			sams[strings.ToUpper(sid)] = id.SAM
+		}
+	}
+	if len(sams) == 0 {
+		return nil
+	}
+	// Wanted ACEs by the objectGUID of their target: config DNs are
+	// resolved once, so a target matches whatever its DN spelling.
+	wanted := map[ad.GUID][]ad.ACE{}
+	guids := map[string]ad.GUID{}
+	for _, a := range WantedACEs(df.m) {
+		sid := df.sids[strings.ToLower(a.Trustee)]
+		if sid == "" || a.TargetDN == "" || df.pending[strings.ToLower(a.TargetDN)] {
+			continue
+		}
+		g, ok := guids[a.TargetDN]
+		if !ok {
+			var err error
+			g, err = df.d.GUIDOf(df.ctx, a.TargetDN)
+			if errors.Is(err, ad.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("plan: %s: %w", a.TargetDN, err)
+			}
+			guids[a.TargetDN] = g
+		}
+		wanted[g] = append(wanted[g], a.ace(sid))
+	}
+	for _, t := range ts {
+		sd, err := df.d.ReadSD(df.ctx, t.DN)
+		if errors.Is(err, ad.ErrNotFound) {
+			df.warn("%s no longer exists: its ACEs are not checked for revocation", t.DN)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("plan: read ACL of %s: %w", t.DN, err)
+		}
+		if sd.DACL == nil {
+			df.warn("%s has a NULL DACL (it grants everyone full control): fix it by hand", t.DN)
+			continue
+		}
+		da := dnKey(t.DN) == dnKey(df.m.DomainDN) || dnKey(t.DN) == dnKey(ad.PSOContainer(df.m.DomainDN))
+		var done []ad.ACE
+	next:
+		for _, e := range sd.DACL.ACEs {
+			sam, ours := sams[strings.ToUpper(e.SID)]
+			if e.Raw != nil || !ours || e.Flags&ad.AceInherited != 0 {
+				continue
+			}
+			for _, w := range done {
+				if e.Equal(w) {
+					continue next
+				}
+			}
+			switch e.Type {
+			case ad.AceAccessDenied, ad.AceAccessDeniedObject:
+				done = append(done, e)
+				if df.opts.RevertGuards {
+					entry := e
+					df.add(Change{Kind: "ace", Action: "remove", Target: t.Name, NeedsDA: da,
+						Detail: fmt.Sprintf("explicit deny for %s %s", sam, e.SDDL()),
+						Op:     &Op{Type: opRemoveACE, DN: t.DN, Entry: &entry}})
+				} else {
+					df.warn("%s: explicit deny for %s (%s); adhibp drift revert removes it", t.Name, sam, e.SDDL())
+				}
+				continue
+			case ad.AceAccessAllowed, ad.AceAccessAllowedObject:
+			default:
+				continue
+			}
+			for _, w := range wanted[t.GUID] {
+				if e.Equal(w) {
+					continue next
+				}
+			}
+			done = append(done, e)
+			entry := e
+			df.add(Change{Kind: "ace", Action: "revoke", Target: t.Name, NeedsDA: da,
+				Detail: fmt.Sprintf("from %s %s (not called for by the config)", sam, e.SDDL()),
+				Op:     &Op{Type: opRevokeACE, DN: t.DN, Account: sam, Name: df.aceRow(t, sam, e), Entry: &entry}})
+		}
+	}
+	return nil
+}
+
+// aceRow returns the name of the KindACE registry row that records e on
+// target t for sam, or "" if none does. A row matches by objectGUID (or,
+// without one, by the DN in its name), trustee and a catalog right that
+// builds exactly e.
+func (df *differ) aceRow(t revokeTarget, sam string, e ad.ACE) string {
+	for _, o := range df.objs {
+		if o.Kind != KindACE {
+			continue
+		}
+		right, target, trustee, ok := parseACEName(o.Name)
+		spec, known := rightCatalog[right]
+		same := (t.GUID != (ad.GUID{}) && o.GUID == t.GUID) || (ok && dnKey(target) == dnKey(t.DN))
+		if ok && known && same && strings.EqualFold(trustee, sam) && spec.ace(e.SID).Equal(e) {
+			return o.Name
+		}
+	}
+	return ""
+}
+
+// guards checks each managed group (the shadow, baseline and rotate groups
+// of the config, m.Groups: the groups drift compares) for a non-tier-0
+// owner and for explicit ACEs that let a non-tier-0 trustee change its
+// membership, DACL or owner, by the same rules as drift
+// (drift.IsPrivileged, drift.GuardHole). Without Options.RevertGuards each
+// is a warning; with it (drift revert) the owner is set to Domain Admins
+// and each such ACE is removed. An ACE this package cannot parse is always
+// a warning: revert never removes it. An audit scope group the config does
+// not manage (registry kind group too, once adopted) is not desired state:
+// it is never checked here, as drift never compares it.
+func (df *differ) guards() error {
+	var da string
+	for _, name := range df.m.Groups {
+		g, ok := df.groupGUID[strings.ToLower(name)]
+		if !ok {
+			continue // created by this plan
+		}
+		dn, err := df.d.ResolveGUID(df.ctx, g)
+		if errors.Is(err, ad.ErrNotFound) {
+			continue // groups() already said so
+		}
+		if err != nil {
+			return fmt.Errorf("plan: resolve group %s: %w", name, err)
+		}
+		sd, err := df.d.ReadSD(df.ctx, dn)
+		if err != nil {
+			return fmt.Errorf("plan: read security descriptor of group %s: %w", name, err)
+		}
+		if da == "" {
+			dom, err := df.d.DomainSID(df.ctx)
+			if err != nil {
+				return fmt.Errorf("plan: domain SID: %w", err)
+			}
+			da = dom + "-512"
+		}
+		syncSID, auditSID := df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)]
+		target := "group " + name
+		if !drift.IsPrivileged(sd.Owner, da) {
+			owner := sd.Owner
+			if owner == "" {
+				owner = "none"
+			}
+			if df.opts.RevertGuards {
+				df.add(Change{Kind: "owner", Action: "set", Target: target, NeedsDA: true,
+					Detail: fmt.Sprintf("%s → %s (Domain Admins)", owner, da), Op: &Op{Type: opSetOwner, DN: dn, SID: da}})
+			} else {
+				df.warn("%s: owner %s is not tier 0; adhibp drift revert sets it to Domain Admins", target, owner)
+			}
+		}
+		if sd.DACL == nil {
+			df.warn("%s has a NULL DACL (everyone has full control): fix it by hand", target)
+			continue
+		}
+		for _, e := range sd.DACL.ACEs {
+			hole, shown := drift.GuardHole(e, syncSID, auditSID, da)
+			if !hole {
+				continue
+			}
+			if e.Raw != nil {
+				// Never removed, even by drift revert: what it grants (or,
+				// for a callback deny, denies) cannot be told.
+				df.warn("%s: explicit ACE adhibp cannot parse (%s); drift revert does not remove it: check it and remove it by hand", target, shown)
+				continue
+			}
+			who, right := e.SID, guardRight(e)
+			if df.opts.RevertGuards {
+				entry := e
+				df.add(Change{Kind: "ace", Action: "remove", Target: target,
+					Detail: fmt.Sprintf("%s can %s (explicit ACE, not tier 0): %s", who, right, shown),
+					Op:     &Op{Type: opRemoveACE, DN: dn, Entry: &entry}})
+			} else {
+				df.warn("%s: %s can %s (explicit ACE, not tier 0); adhibp drift revert removes it", target, who, right)
+			}
+		}
+	}
+	return nil
+}
+
+// guardRight names the rights that make e a guard finding.
+func guardRight(e ad.ACE) string {
+	var out []string
+	for _, r := range []struct {
+		bit  uint32
+		name string
+	}{{ad.RightWriteDAC, "WriteDACL"}, {ad.RightWriteOwner, "WriteOwner"}, {ad.RightGenericAll, "GenericAll"}, {ad.RightGenericWrite, "GenericWrite"}} {
+		if e.Mask&r.bit != 0 {
+			out = append(out, r.name)
+		}
+	}
+	typed := e.Type == ad.AceAccessAllowedObject && e.ObjectFlags&ad.AceObjectTypePresent != 0
+	for _, r := range []struct {
+		bit        uint32
+		all, which string
+	}{{ad.RightDSWriteProperty, "write every property", "write "}, {ad.RightDSSelf, "every validated write", "validated write "}} {
+		switch {
+		case e.Mask&r.bit == 0:
+		case !typed:
+			out = append(out, r.all)
+		case e.ObjectType == ad.AttrMember:
+			out = append(out, r.which+"member")
+		default:
+			out = append(out, r.which+e.ObjectType.String())
+		}
+	}
+	return strings.Join(out, ", ")
 }

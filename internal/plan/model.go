@@ -76,6 +76,14 @@ type Registry interface {
 	Register(kind, name string, g ad.GUID, adopted bool) error
 }
 
+// Unregisterer is implemented by registries that can forget an object;
+// apply needs it to forget a revoked ACE.
+type Unregisterer interface {
+	Unregister(kind, name string) error
+}
+
+var _ Unregisterer = (*ApplyRegistry)(nil)
+
 // identity is one service gMSA.
 type identity struct {
 	Role       string // sync | audit
@@ -100,7 +108,12 @@ type ACESpec struct {
 	InheritUsers bool `json:"inherit_users"`
 }
 
+// ace is the ACE a spec grants. A spec without an object type that is not
+// inherited to users is a plain allow ACE (the PSO read grant).
 func (a ACESpec) ace(sid string) ad.ACE {
+	if a.ObjectType == (ad.GUID{}) && !a.InheritUsers {
+		return ad.ACE{Type: ad.AceAccessAllowed, Mask: a.Mask, SID: sid}
+	}
 	e := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: a.Mask, ObjectFlags: ad.AceObjectTypePresent, ObjectType: a.ObjectType, SID: sid}
 	if a.InheritUsers {
 		e.Flags = ad.AceContainerInherit | ad.AceInheritOnly
@@ -111,6 +124,118 @@ func (a ACESpec) ace(sid string) ad.ACE {
 }
 
 func (a ACESpec) registryName() string { return a.Right + " on " + a.TargetDN + " for " + a.Trustee }
+
+// parseACEName splits a KindACE registry name ("<Right> on <TargetDN> for
+// <Trustee>"). The trustee follows the last " for " (a DN holds commas but
+// never " for "). Right names may themselves hold " on " ("reset password
+// on descendant users"), and so may a DN's values, so the target starts at
+// the first " on " that is followed by an attribute type and "=" (an
+// attribute type has no spaces).
+func parseACEName(name string) (right, target, trustee string, ok bool) {
+	i := strings.LastIndex(name, " for ")
+	if i < 0 {
+		return "", "", "", false
+	}
+	head, trustee := name[:i], name[i+len(" for "):]
+	for off := 0; ; {
+		j := strings.Index(head[off:], " on ")
+		if j < 0 {
+			return "", "", "", false
+		}
+		j += off
+		if rest := head[j+len(" on "):]; startsWithAttrType(rest) {
+			return head[:j], rest, trustee, true
+		}
+		off = j + 1
+	}
+}
+
+func startsWithAttrType(s string) bool {
+	k, _, ok := strings.Cut(s, "=")
+	if !ok || k == "" {
+		return false
+	}
+	for i, c := range k {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Right names, as recorded in KindACE registry names. rightCatalog holds
+// every right adhibp grants or has granted, so a revoked ACE can be matched
+// to its registry row.
+const (
+	rightReplGetChanges    = "DS-Replication-Get-Changes"
+	rightReplGetChangesAll = "DS-Replication-Get-Changes-All"
+	rightWriteMember       = "write member"
+	rightWritePwdLastSet   = "write pwdLastSet on descendant users"
+	rightResetPassword     = "reset password on descendant users"
+	rightReadPSO           = "read PSO"
+	// rightListPSOContainer lets the sync gMSA see the PSOs in the
+	// Password Settings Container (object visibility needs List Contents on
+	// the parent; hardened domains remove the default list access) and read
+	// the container's DACL (Read Control), so the hourly check can tell a
+	// deleted PSO from one it cannot see.
+	rightListPSOContainer = "list PSO container"
+	// rightUnexpirePassword was granted on the domain head by early v2
+	// builds; Reset Password on the include OUs replaced it.
+	rightUnexpirePassword = "Unexpire-Password"
+)
+
+var rightCatalog = map[string]ACESpec{
+	rightReplGetChanges:    {Right: rightReplGetChanges, Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChanges},
+	rightReplGetChangesAll: {Right: rightReplGetChangesAll, Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChangesAll},
+	rightWriteMember:       {Right: rightWriteMember, Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrMember},
+	rightWritePwdLastSet:   {Right: rightWritePwdLastSet, Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true},
+	rightResetPassword:     {Right: rightResetPassword, Mask: ad.RightDSControlAccess, ObjectType: ad.RightResetPassword, InheritUsers: true},
+	rightReadPSO:           {Right: rightReadPSO, Mask: ad.RightGenericRead},
+	rightListPSOContainer:  {Right: rightListPSOContainer, Mask: ad.RightDSListChildren | ad.RightReadControl},
+	rightUnexpirePassword:  {Right: rightUnexpirePassword, Mask: ad.RightDSControlAccess, ObjectType: ad.MustGUID("ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501")},
+}
+
+// grant returns the catalog right placed on a target for a trustee.
+func grant(right, targetDN, targetName, trustee string) ACESpec {
+	a := rightCatalog[right]
+	a.TargetDN, a.TargetName, a.Trustee = targetDN, targetName, trustee
+	return a
+}
+
+// WantedACEs lists every ACE the config calls for, in grant order: the
+// audit gMSA's replication rights on the domain head, member write on the
+// shadow groups (sync) and the rotate group (audit), pwdLastSet write and
+// Reset Password inherited to users of each pwdLastSet target (audit), and
+// read on each managed PSO and List Contents plus Read Control on the
+// Password Settings Container (sync, for the hourly drift check). It is the one
+// source for grant, revoke and the desired state. Group and PSO DNs are
+// those the plan found or will create.
+func WantedACEs(m *model) []ACESpec {
+	sync, audit := m.Identities[0], m.Identities[1]
+	specs := []ACESpec{
+		grant(rightReplGetChanges, m.DomainDN, "domain head", audit.SAM),
+		grant(rightReplGetChangesAll, m.DomainDN, "domain head", audit.SAM),
+	}
+	for _, g := range m.Shadow {
+		specs = append(specs, grant(rightWriteMember, m.groupDN[strings.ToLower(g)], "group "+g, sync.SAM))
+	}
+	specs = append(specs, grant(rightWriteMember, m.groupDN[strings.ToLower(m.Rotate.Group)], "group "+m.Rotate.Group, audit.SAM))
+	for _, t := range m.PwdTargets {
+		specs = append(specs, grant(rightWritePwdLastSet, t, t, audit.SAM))
+		// Domain controllers also require Reset Password on the user before
+		// they accept the pwdLastSet writes (0, then -1). The audit never
+		// sets a password; the right is held only by the audit gMSA.
+		specs = append(specs, grant(rightResetPassword, t, t, audit.SAM))
+	}
+	for _, p := range m.psoTargets {
+		specs = append(specs, grant(rightReadPSO, p.DN, "PSO "+p.Name, sync.SAM))
+	}
+	specs = append(specs, grant(rightListPSOContainer, ad.PSOContainer(m.DomainDN), pscName, sync.SAM))
+	return specs
+}
 
 // model is the desired state derived from the config and a read of the
 // directory (scope members decide where the pwdLastSet ACE goes).
@@ -131,7 +256,19 @@ type model struct {
 	dom         *config.Domain
 	Services    []ServiceSpec
 	warnings    []string
+	// groupDN maps a lower-case group name to its DN (planned DN if the
+	// plan creates it); psoTargets are the managed PSOs, filled as the plan
+	// decides them.
+	groupDN    map[string]string
+	psoTargets []psoTarget
 }
+
+// pscName names the Password Settings Container as a grant target.
+const pscName = "Password Settings Container"
+
+// psoTarget is a managed PSO by name and DN (planned DN if the plan
+// creates it).
+type psoTarget struct{ Name, DN string }
 
 func (m *model) warn(format string, a ...any) {
 	m.warnings = append(m.warnings, fmt.Sprintf(format, a...))
@@ -234,7 +371,7 @@ func psoSettings(p config.PSO) ad.PSOSettings {
 // buildModel derives the desired state.
 func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) (*model, error) {
 	dom := cfg.Domain()
-	m := &model{Domain: dom.Name, DomainDN: d.DomainDN(), StatusGroup: dom.StatusGroup, dom: dom}
+	m := &model{Domain: dom.Name, DomainDN: d.DomainDN(), StatusGroup: dom.StatusGroup, dom: dom, groupDN: map[string]string{}}
 	dnsDomain := dnsFromDN(m.DomainDN)
 	if !strings.EqualFold(dnsDomain, strings.Trim(dom.Name, ".")) {
 		return nil, fmt.Errorf("plan: connected to %s but the config names %s", dnsDomain, dom.Name)

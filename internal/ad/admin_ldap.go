@@ -56,6 +56,15 @@ func sidOf(e *ldap.Entry) (string, error) {
 	return s, err
 }
 
+// DomainSID reads the objectSid of the domain head.
+func (d *ldapDir) DomainSID(ctx context.Context) (string, error) {
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeBaseObject, "(objectClass=*)", []string{"objectSid"})
+	if err != nil {
+		return "", err
+	}
+	return sidOf(e)
+}
+
 func (d *ldapDir) SIDOf(ctx context.Context, sam string) (string, error) {
 	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(sAMAccountName="+ldap.EscapeFilter(sam)+")", []string{"objectSid"})
 	if err != nil {
@@ -108,20 +117,7 @@ func (d *ldapDir) FindGMSA(ctx context.Context, sam string) (GMSAInfo, error) {
 	if err != nil {
 		return GMSAInfo{}, err
 	}
-	g, err := guidFromBytes(e.GetRawAttributeValue("objectGUID"))
-	if err != nil {
-		return GMSAInfo{}, err
-	}
-	sid, err := sidOf(e)
-	if err != nil {
-		return GMSAInfo{}, err
-	}
-	r, exact, err := GMSARetrievers(e.GetRawAttributeValue("msDS-GroupMSAMembership"))
-	if err != nil {
-		return GMSAInfo{}, fmt.Errorf("ad: %s msDS-GroupMSAMembership: %w", e.DN, err)
-	}
-	return GMSAInfo{GUID: g, DN: e.DN, SAM: e.GetAttributeValue("sAMAccountName"), SID: sid,
-		DNSHostName: e.GetAttributeValue("dNSHostName"), Retrievers: r, RetrieversExact: exact}, nil
+	return parseGMSAEntry(e)
 }
 
 func (d *ldapDir) add(ctx context.Context, req *ldap.AddRequest) (GUID, error) {
@@ -174,18 +170,6 @@ func (d *ldapDir) CreateGroup(ctx context.Context, name, parentDN string) (GUID,
 
 var psoReadAttrs = append([]string{"objectGUID", "cn", "msDS-PSOAppliesTo"}, psoAttrNames...)
 
-func entryToPSO(e *ldap.Entry) (PSOInfo, error) {
-	g, err := guidFromBytes(e.GetRawAttributeValue("objectGUID"))
-	if err != nil {
-		return PSOInfo{}, err
-	}
-	s, err := ParsePSOAttributes(e.GetAttributeValue)
-	if err != nil {
-		return PSOInfo{}, fmt.Errorf("%s: %w", e.DN, err)
-	}
-	return PSOInfo{GUID: g, DN: e.DN, Name: e.GetAttributeValue("cn"), Settings: s, AppliesTo: e.GetAttributeValues("msDS-PSOAppliesTo")}, nil
-}
-
 func (d *ldapDir) ListPSOs(ctx context.Context) ([]PSOInfo, error) {
 	es, err := d.search(ctx, PSOContainer(d.baseDN), ldap.ScopeSingleLevel, "(objectClass=msDS-PasswordSettings)", psoReadAttrs)
 	if err != nil {
@@ -193,7 +177,7 @@ func (d *ldapDir) ListPSOs(ctx context.Context) ([]PSOInfo, error) {
 	}
 	out := make([]PSOInfo, 0, len(es))
 	for _, e := range es {
-		p, err := entryToPSO(e)
+		p, err := parsePSOEntry(e)
 		if err != nil {
 			return nil, err
 		}
@@ -241,11 +225,11 @@ func (d *ldapDir) ReadSD(ctx context.Context, dn string) (*SecurityDescriptor, e
 	if err != nil {
 		return nil, err
 	}
-	b := e.GetRawAttributeValue("nTSecurityDescriptor")
-	if len(b) == 0 {
-		return nil, fmt.Errorf("%w: nTSecurityDescriptor of %s not returned", ErrAccessDenied, dn)
+	sd, err := parseSDEntry(e)
+	if errors.Is(err, ErrNotReadable) {
+		return nil, fmt.Errorf("%w: %w", ErrAccessDenied, err)
 	}
-	return ParseSD(b)
+	return sd, err
 }
 
 func (d *ldapDir) WriteDACL(ctx context.Context, dn string, sd *SecurityDescriptor) error {

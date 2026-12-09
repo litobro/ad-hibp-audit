@@ -16,6 +16,14 @@ import (
 type Admin interface {
 	Directory
 	GroupFinder
+	ObjectReader
+	// ReadGMSAStateAdmin is ReadGMSAState with an absent
+	// msDS-GroupMSAMembership read as no retrievers (RetrieversExact
+	// false): the administrator can read it, so absent means cleared.
+	ReadGMSAStateAdmin(ctx context.Context, g GUID) (GMSAState, error)
+	// DomainSID is the objectSid of the domain head (the managed domain's
+	// SID; Domain Admins is DomainSID-512).
+	DomainSID(ctx context.Context) (string, error)
 	// DomainDN is the domain naming context, e.g. DC=corp,DC=contoso,DC=com.
 	DomainDN() string
 	// Server is the DNS name of the domain controller this connection is
@@ -52,6 +60,13 @@ type Admin interface {
 	// ProtectedUnder lists the DNs of OUs, containers and users at or under
 	// baseDN whose DACL blocks inheritance.
 	ProtectedUnder(ctx context.Context, baseDN string) ([]string, error)
+	// SetOwner replaces the owner of dn's security descriptor.
+	SetOwner(ctx context.Context, dn, sid string) error
+	// SetEnabled clears (true) or sets (false) the ACCOUNTDISABLE bit of
+	// userAccountControl, leaving the other bits alone.
+	SetEnabled(ctx context.Context, dn string, enabled bool) error
+	// ClearSPNs removes every servicePrincipalName of dn.
+	ClearSPNs(ctx context.Context, dn string) error
 	// WhenChanged returns the object's whenChanged (generalized time) as
 	// stored on the bound DC.
 	WhenChanged(ctx context.Context, g GUID) (string, error)
@@ -127,6 +142,9 @@ type PSOInfo struct {
 	DN, Name  string
 	Settings  PSOSettings
 	AppliesTo []string
+	// AppliesToGUIDs are the objectGUIDs of AppliesTo, in the same order.
+	// Only ReadPSOByGUID fills them (a zero GUID: not resolved).
+	AppliesToGUIDs []GUID
 }
 
 // Well-known schema and extended-right GUIDs.
@@ -281,6 +299,20 @@ func GMSARetrievers(b []byte) (sids []string, exact bool, err error) {
 		}
 	}
 	return sids, exact, nil
+}
+
+// GroupTypeGlobalSecurity is the groupType of a global security group, the
+// only kind of group a PSO applies to.
+const GroupTypeGlobalSecurity int32 = groupTypeGlobalSecurity
+
+// AdminReader returns a's ObjectReader for the administrator's drift
+// commands: ReadGMSAState is a.ReadGMSAStateAdmin.
+func AdminReader(a Admin) ObjectReader { return adminReader{a} }
+
+type adminReader struct{ Admin }
+
+func (r adminReader) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error) {
+	return r.Admin.ReadGMSAStateAdmin(ctx, g)
 }
 
 // PSOContainer returns the Password Settings Container DN.

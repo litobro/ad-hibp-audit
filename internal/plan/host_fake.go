@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,6 +47,8 @@ type FakePath struct {
 	NullDACL   bool
 	Writers    []string
 	ID         int
+	// Data is the contents WriteFileAtomic wrote.
+	Data []byte
 }
 
 var _ Host = (*FakeHost)(nil)
@@ -228,4 +231,29 @@ func (h *FakeHost) OtherServices() ([]string, error) { return slices.Clone(h.Oth
 // LocalAdministrators returns Admins.
 func (h *FakeHost) LocalAdministrators() ([]string, error) {
 	return append([]string(nil), h.Admins...), nil
+}
+
+// WriteFileAtomic stores b and sddl as the file at path, refusing an
+// existing reparse point as the Windows host does.
+func (h *FakeHost) WriteFileAtomic(path, sddl string, b []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.FailOn["WriteFileAtomic"]; err != nil {
+		return err
+	}
+	if strings.Contains(sddl, "{") {
+		return errors.New("fake host: unresolved SDDL token")
+	}
+	if cur, ok := h.Paths[path]; ok {
+		if cur.Reparse {
+			return fmt.Errorf("%w: %s is a reparse point (symlink or junction); remove it", ErrUntrustedPath, path)
+		}
+		if cur.Dir {
+			return fmt.Errorf("fake host: %s is a folder", path)
+		}
+	}
+	h.nextID++
+	h.Paths[path] = FakePath{SDDL: sddl, Owner: "S-1-5-32-544", ID: h.nextID, Data: slices.Clone(b)}
+	h.Calls = append(h.Calls, "write:"+path)
+	return nil
 }

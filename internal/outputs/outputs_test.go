@@ -464,3 +464,18 @@ func TestEmailCAFileMustBeUsablePEM(t *testing.T) {
 		t.Fatalf("no ca_file: %v", err)
 	}
 }
+
+// The drift lines come last, after the existing sections, as given.
+func TestDigestDriftLines(t *testing.T) {
+	d := DigestData{Counts: map[int]int{}, NextRuns: map[string]time.Time{"sync": time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)},
+		Drift: []string{"drift: 1 open", "  pso PSO-Baseline min_length: 15 → 12 (since 2026-12-03)"}}
+	body := (&emailSink{}).digestBody(time.Date(2026, 12, 4, 7, 0, 0, 0, time.UTC), d)
+	i, j := strings.Index(body, "Upcoming runs"), strings.Index(body, "\ndrift: 1 open\n")
+	if i < 0 || j < i || !strings.HasSuffix(body, "  pso PSO-Baseline min_length: 15 → 12 (since 2026-12-03)\n") {
+		t.Fatalf("drift lines missing or misplaced:\n%s", body)
+	}
+	d.Drift = nil
+	if body := (&emailSink{}).digestBody(time.Now(), d); strings.Contains(body, "drift") {
+		t.Fatalf("drift section without lines:\n%s", body)
+	}
+}

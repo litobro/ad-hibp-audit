@@ -49,7 +49,14 @@ const (
 	// no access.
 	logsSyncSDDL  = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{sync})(A;OICI;0x1200a9;;;BA)"
 	logsAuditSDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{audit})(A;OICI;0x1200a9;;;BA)"
+	// desired.json: apply (Administrators) writes, the sync gMSA reads it
+	// for the hourly drift check.
+	desiredSDDL = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sync})"
 )
+
+// DesiredSDDL is the template of desired.json's ACL ({sync} stands for the
+// sync gMSA's SID).
+const DesiredSDDL = desiredSDDL
 
 // layout returns the folders and files apply manages, parents first.
 func layout(root string) []PathSpec {
@@ -60,9 +67,10 @@ func layout(root string) []PathSpec {
 		{Path: j("adhibp.yaml"), Init: InitNone, SDDL: configSDDL, Note: "Administrators write, both gMSAs read"},
 		{Path: j("state"), Init: InitDir, SDDL: traverseSDDL, Note: "traverse only"},
 		{Path: j(`state\sync`), Init: InitDir, SDDL: syncDirSDDL, Note: "state.db, relay.cursor, smtp.secret: sync only",
-			Contents: []string{"relay.cursor", "smtp.secret"}, DB: "state.db", DBKind: DBState},
+			Contents: []string{"relay.cursor", "smtp.secret", "drift.json"}, DB: "state.db", DBKind: DBState},
 		{Path: j(`state\audit`), Init: InitDir, SDDL: auditDirSDDL, Note: "audit.db: audit only; sync may traverse (it reads snapshot.json alone)",
 			DB: "audit.db", DBKind: DBAudit},
+		{Path: DesiredPath(root), Init: InitNone, SDDL: desiredSDDL, Note: "drift: desired state, apply writes, sync reads"},
 		{Path: j(`state\names.key`), Init: InitRandom32, SDDL: namesKeySDDL, Note: "32 random bytes; both gMSAs read, nobody else"},
 		{Path: j("hashes"), Init: InitDir, SDDL: hashesSDDL, Note: "sync writes, audit reads"},
 		{Path: j("reports"), Init: InitDir, SDDL: auditOutSDDL, Note: "audit writes; sync and Administrators read"},
@@ -127,6 +135,11 @@ func CheckAdminFolder(h Host, path string) error {
 // CLIEventsDir is the CLI's own JSON lines folder under root (as layout
 // names it).
 func CLIEventsDir(root string) string { return root + `\events\cli` }
+
+// DesiredPath is state\desired.json under root, as layout names it. apply
+// writes and registers desired.json at this path, so the name always
+// matches the layout entry whatever separators root carries.
+func DesiredPath(root string) string { return root + `\state\desired.json` }
 
 // adminDir holds apply.db.
 func adminDir(root string) string { return root + `\admin` }

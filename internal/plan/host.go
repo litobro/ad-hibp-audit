@@ -35,6 +35,11 @@ type Host interface {
 	// that handle. Regenerate replaces a file's contents with new random
 	// bytes (atomically, the new file created with the descriptor).
 	EnsurePath(op PathOp, sddl string) error
+	// WriteFileAtomic replaces the file at path with b: a temporary file is
+	// created in the same folder with sddl applied at creation, written,
+	// flushed and renamed over path. An existing path that is a reparse
+	// point is refused, never followed.
+	WriteFileAtomic(path, sddl string, b []byte) error
 	// MoveAside renames path, and any SQLite side files next to it, to
 	// path+suffix. A missing path is not an error.
 	MoveAside(path, suffix string) error

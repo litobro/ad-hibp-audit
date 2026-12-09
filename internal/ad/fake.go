@@ -22,6 +22,7 @@ type Fake struct {
 	denyUnexp   map[GUID]bool
 	managedPw   map[string][]byte
 	pdc         string
+	rd          fakeReads
 	nextGroupID byte
 	// Calls records state-changing operations, e.g. "add:<dn>:<n>".
 	Calls []string
@@ -41,7 +42,7 @@ func NewFake() *Fake {
 	return &Fake{
 		users: map[GUID]*User{}, groups: map[string]*fakeGroup{}, ous: map[string]GUID{},
 		failAfter: -1, denyPwd: map[GUID]bool{}, denyUnexp: map[GUID]bool{}, managedPw: map[string][]byte{},
-		pdc: "dc1.corp.contoso.com",
+		pdc: "dc1.corp.contoso.com", rd: newFakeReads(),
 	}
 }
 
@@ -56,7 +57,7 @@ func (f *Fake) AddGroup(dn string) GUID {
 	g[0], g[1] = 0xF0, f.nextGroupID
 	gr := &fakeGroup{guid: g, dn: dn}
 	gr.rid, gr.builtin = wellKnownRID(dn)
-	f.groups[strings.ToLower(dn)] = gr
+	f.groups[CanonicalDN(dn)] = gr
 	return g
 }
 
@@ -66,7 +67,7 @@ func (f *Fake) AddGroupRID(dn string, builtin bool, rid uint32) GUID {
 	g := f.AddGroup(dn)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr := f.groups[strings.ToLower(dn)]
+	gr := f.groups[CanonicalDN(dn)]
 	gr.rid, gr.builtin = rid, builtin
 	return g
 }
@@ -106,7 +107,7 @@ func (f *Fake) AddOU(dn string) GUID {
 	defer f.mu.Unlock()
 	var g GUID
 	g[0], g[1] = 0xE0, byte(len(f.ous)+1)
-	f.ous[strings.ToLower(dn)] = g
+	f.ous[CanonicalDN(dn)] = g
 	return g
 }
 
@@ -114,7 +115,7 @@ func (f *Fake) AddOU(dn string) GUID {
 func (f *Fake) AddMember(groupDN string, member GUID) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr := f.groups[strings.ToLower(groupDN)]
+	gr := f.groups[CanonicalDN(groupDN)]
 	gr.members = append(gr.members, member)
 }
 
@@ -194,14 +195,14 @@ func (f *Fake) GUIDOf(_ context.Context, dn string) (GUID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, u := range f.users {
-		if strings.EqualFold(u.DN, dn) {
+		if CanonicalDN(u.DN) == CanonicalDN(dn) {
 			return u.GUID, nil
 		}
 	}
-	if gr, ok := f.groups[strings.ToLower(dn)]; ok {
+	if gr, ok := f.groups[CanonicalDN(dn)]; ok {
 		return gr.guid, nil
 	}
-	if g, ok := f.ous[strings.ToLower(dn)]; ok {
+	if g, ok := f.ous[CanonicalDN(dn)]; ok {
 		return g, nil
 	}
 	return GUID{}, ErrNotFound
@@ -212,7 +213,7 @@ func (f *Fake) SearchUsers(_ context.Context, baseDN, _ string, enabledOnly bool
 	defer f.mu.Unlock()
 	var out []User
 	for _, u := range f.users {
-		if !strings.HasSuffix(strings.ToLower(u.DN), strings.ToLower(baseDN)) || (enabledOnly && !u.Enabled) {
+		if !strings.HasSuffix(CanonicalDN(u.DN), CanonicalDN(baseDN)) || (enabledOnly && !u.Enabled) {
 			continue
 		}
 		out = append(out, *u)
@@ -227,7 +228,7 @@ func (f *Fake) SearchUsers(_ context.Context, baseDN, _ string, enabledOnly bool
 func (f *Fake) InChainUsers(_ context.Context, groupDN string) ([]User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	root, ok := f.groups[strings.ToLower(groupDN)]
+	root, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -266,7 +267,7 @@ func sortUsers(u []User) { sort.Slice(u, func(i, j int) bool { return u[i].SAM <
 func (f *Fake) DirectMembers(_ context.Context, groupDN string) ([]GUID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr, ok := f.groups[strings.ToLower(groupDN)]
+	gr, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -279,7 +280,7 @@ func (f *Fake) DirectMembers(_ context.Context, groupDN string) ([]GUID, error) 
 func (f *Fake) AddMembers(_ context.Context, groupDN string, users []GUID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr, ok := f.groups[strings.ToLower(groupDN)]
+	gr, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return ErrNotFound
 	}
@@ -303,7 +304,7 @@ func (f *Fake) AddMembers(_ context.Context, groupDN string, users []GUID) error
 func (f *Fake) RemoveMembers(_ context.Context, groupDN string, users []GUID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr, ok := f.groups[strings.ToLower(groupDN)]
+	gr, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return ErrNotFound
 	}
@@ -384,3 +385,159 @@ func (f *Fake) PDC(context.Context) (string, error) {
 }
 
 func (f *Fake) Close() error { return nil }
+
+// fakeReads is the state behind the ObjectReader methods of Fake: objects
+// keyed by GUID, plus attributes a test has hidden to simulate an
+// unreadable attribute. The caller holds the owning mutex.
+type fakeReads struct {
+	psos   map[GUID]PSOInfo
+	sds    map[GUID]*SecurityDescriptor
+	groups map[GUID]GroupAttrs
+	gmsas  map[GUID]GMSAState
+	hidden map[GUID]map[string]bool
+	// inexact marks gMSAs whose membership descriptor reads as not in the
+	// standard form (GMSAState.RetrieversExact false). Default: exact.
+	inexact map[GUID]bool
+}
+
+func newFakeReads() fakeReads {
+	return fakeReads{psos: map[GUID]PSOInfo{}, sds: map[GUID]*SecurityDescriptor{}, groups: map[GUID]GroupAttrs{},
+		gmsas: map[GUID]GMSAState{}, hidden: map[GUID]map[string]bool{}, inexact: map[GUID]bool{}}
+}
+
+// hiddenOf returns the first of attrs hidden on g, or "".
+func (r *fakeReads) hiddenOf(g GUID, attrs ...string) string {
+	for _, a := range attrs {
+		if r.hidden[g][a] {
+			return a
+		}
+	}
+	return ""
+}
+
+func (r *fakeReads) hide(g GUID, attr string) {
+	if r.hidden[g] == nil {
+		r.hidden[g] = map[string]bool{}
+	}
+	r.hidden[g][attr] = true
+}
+
+func cloneSD(sd *SecurityDescriptor) (*SecurityDescriptor, error) {
+	b, err := sd.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	return ParseSD(b)
+}
+
+var _ ObjectReader = (*Fake)(nil)
+
+// SetPSO stores the PSO that ReadPSOByGUID returns for g.
+func (f *Fake) SetPSO(g GUID, p PSOInfo) { f.mu.Lock(); f.rd.psos[g] = p; f.mu.Unlock() }
+
+// SetSD stores the descriptor that ReadSDByGUID returns for g.
+func (f *Fake) SetSD(g GUID, sd *SecurityDescriptor) { f.mu.Lock(); f.rd.sds[g] = sd; f.mu.Unlock() }
+
+// SetGroupAttrs stores the attributes that ReadGroupAttrs returns for g.
+func (f *Fake) SetGroupAttrs(g GUID, a GroupAttrs) { f.mu.Lock(); f.rd.groups[g] = a; f.mu.Unlock() }
+
+// SetGMSAState stores the state that ReadGMSAState returns for g.
+func (f *Fake) SetGMSAState(g GUID, s GMSAState) { f.mu.Lock(); f.rd.gmsas[g] = s; f.mu.Unlock() }
+
+// SetGMSAExact sets what ReadGMSAState reports as RetrieversExact for g
+// (true unless set false here).
+func (f *Fake) SetGMSAExact(g GUID, exact bool) {
+	f.mu.Lock()
+	if exact {
+		delete(f.rd.inexact, g)
+	} else {
+		f.rd.inexact[g] = true
+	}
+	f.mu.Unlock()
+}
+
+// Hide makes reads of g report attr (an LDAP attribute name) as not readable.
+func (f *Fake) Hide(g GUID, attr string) { f.mu.Lock(); f.rd.hide(g, attr); f.mu.Unlock() }
+
+func (f *Fake) ReadPSOByGUID(_ context.Context, g GUID) (PSOInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.rd.psos[g]
+	if !ok {
+		return PSOInfo{}, ErrNotFound
+	}
+	if a := f.rd.hiddenOf(g, psoAttrNames...); a != "" {
+		return PSOInfo{}, notReadable(a, p.DN)
+	}
+	p.AppliesTo = append([]string(nil), p.AppliesTo...)
+	p.AppliesToGUIDs = nil
+	for _, dn := range p.AppliesTo {
+		p.AppliesToGUIDs = append(p.AppliesToGUIDs, f.guidOfLocked(dn))
+	}
+	return p, nil
+}
+
+// guidOfLocked resolves dn among every object of the fake, the zero GUID
+// when none has it. The caller holds f.mu.
+func (f *Fake) guidOfLocked(dn string) GUID {
+	k := CanonicalDN(dn)
+	for _, u := range f.users {
+		if CanonicalDN(u.DN) == k {
+			return u.GUID
+		}
+	}
+	if gr, ok := f.groups[k]; ok {
+		return gr.guid
+	}
+	if g, ok := f.ous[k]; ok {
+		return g
+	}
+	for g, a := range f.rd.groups {
+		if CanonicalDN(a.DN) == k {
+			return g
+		}
+	}
+	return GUID{}
+}
+
+func (f *Fake) ReadSDByGUID(_ context.Context, g GUID) (*SecurityDescriptor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sd, ok := f.rd.sds[g]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if a := f.rd.hiddenOf(g, "nTSecurityDescriptor"); a != "" {
+		return nil, notReadable(a, g.String())
+	}
+	return cloneSD(sd)
+}
+
+func (f *Fake) ReadGroupAttrs(_ context.Context, g GUID) (GroupAttrs, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.rd.groups[g]
+	if !ok {
+		return GroupAttrs{}, ErrNotFound
+	}
+	if h := f.rd.hiddenOf(g, "sAMAccountName", "groupType"); h != "" {
+		return GroupAttrs{}, notReadable(h, a.DN)
+	}
+	return a, nil
+}
+
+func (f *Fake) ReadGMSAState(_ context.Context, g GUID) (GMSAState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.rd.gmsas[g]
+	if !ok {
+		return GMSAState{}, ErrNotFound
+	}
+	if h := f.rd.hiddenOf(g, "msDS-GroupMSAMembership", "userAccountControl"); h != "" {
+		return GMSAState{}, notReadable(h, s.DN)
+	}
+	s.Retrievers = append([]string(nil), s.Retrievers...)
+	s.SPNs = append([]string(nil), s.SPNs...)
+	s.RetrieversExact = !f.rd.inexact[g]
+	return s, nil
+}
