@@ -129,12 +129,16 @@ func TestDriftJobNoRepeatHourly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The value changes again but it is the same row: no new 1400.
+	if n := len(e.bus.byID(events.EvDriftDetected)); n != 1 {
+		t.Fatalf("%d 1400s for an unchanged finding", n)
+	}
+	// The value changes again on the same row: a new 1400 with the new
+	// values, first seen kept.
 	e.setMinLength(8)
 	if err := e.run(t); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.bus.byID(events.EvDriftDetected)); n != 1 {
+	if n := len(e.bus.byID(events.EvDriftDetected)); n != 2 {
 		t.Fatalf("%d 1400s", n)
 	}
 	if o := e.state(t).Open["pso|PSO-Baseline|min_length"]; o.Finding.Found != "8" || !o.FirstSeen.Equal(at(2, 0)) {
@@ -145,7 +149,7 @@ func TestDriftJobNoRepeatHourly(t *testing.T) {
 	if err := e.run(t); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.bus.byID(events.EvDriftDetected)); n != 1 {
+	if n := len(e.bus.byID(events.EvDriftDetected)); n != 2 {
 		t.Fatalf("after restart: %d 1400s", n)
 	}
 }

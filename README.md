@@ -621,7 +621,9 @@ for code and number values only (PSO settings, `enabled`, `group_type`,
 `plain`, because they can hold DNs, SIDs and account names; runs of 32 or
 more hex characters (an unparsed ACE) are shown as `<hex>` and values are cut
 at 200 bytes. 1401 carries `object`, `attribute` and `kind`. 1400 is raised
-once per difference, not every hour. 1402 carries `detail` and, for the
+once per difference, not every hour; when an open difference's expected or
+found value changes (another SID added to a list, a setting changed again),
+1400 is raised again with the new values. 1402 carries `detail` and, for the
 per-row codes, `rows` (the rows concerned):
 
 | `detail` | Meaning |

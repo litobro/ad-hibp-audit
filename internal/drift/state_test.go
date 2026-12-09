@@ -42,18 +42,51 @@ func TestReconcileRaisesOnceClearsOnce(t *testing.T) {
 	}
 }
 
-// A finding whose values change but whose key does not stays open: it is
-// updated in place, not raised again.
+// A finding whose values change but whose key does not stays open with
+// its first-seen time, and is raised again with the new values: a
+// different expected or found value is a new difference to report.
 func TestReconcileChangedValueSameKey(t *testing.T) {
 	s, _, _ := Reconcile(NewState(), []Finding{fMin}, t0)
+	if s.Open[fMin.Key].Hash == "" || len(s.Open[fMin.Key].Hash) != 16 {
+		t.Fatalf("no value hash: %+v", s.Open[fMin.Key])
+	}
+	h0 := s.Open[fMin.Key].Hash
 	g := fMin
 	g.Found = "8"
 	s, raised, cleared := Reconcile(s, []Finding{g}, t0.Add(time.Hour))
-	if len(raised) != 0 || len(cleared) != 0 {
+	if len(raised) != 1 || raised[0].Found != "8" || len(cleared) != 0 {
 		t.Fatalf("raised %v cleared %v", raised, cleared)
 	}
-	if o := s.Open[fMin.Key]; o.Finding.Found != "8" || !o.FirstSeen.Equal(t0) {
+	if o := s.Open[fMin.Key]; o.Finding.Found != "8" || !o.FirstSeen.Equal(t0) || o.Hash == h0 {
 		t.Fatalf("%+v", o)
+	}
+	// Unchanged again: not raised.
+	if _, raised, _ := Reconcile(s, []Finding{g}, t0.Add(2*time.Hour)); len(raised) != 0 {
+		t.Fatalf("raised again %v", raised)
+	}
+}
+
+// An open retrievers finding whose found set grows (another SID added) is
+// raised again.
+func TestReconcileRetrieverAddedRaises(t *testing.T) {
+	f := Finding{Kind: "gmsa", Object: "gmsa-x$", Attribute: "retrievers", Expected: "S-1-5-21-1-100",
+		Found: "S-1-5-21-1-100, S-1-5-21-1-200", Key: "gmsa|gmsa-x$|retrievers"}
+	s, raised, _ := Reconcile(NewState(), []Finding{f}, t0)
+	if len(raised) != 1 {
+		t.Fatal("not raised")
+	}
+	f.Found += ", S-1-5-21-1-300"
+	if _, raised, _ = Reconcile(s, []Finding{f}, t0.Add(time.Hour)); len(raised) != 1 || raised[0].Found != f.Found {
+		t.Fatalf("new SID not raised: %v", raised)
+	}
+}
+
+// drift.json written before value hashes: the stored values decide.
+func TestReconcileOpenWithoutHash(t *testing.T) {
+	s := NewState()
+	s.Open[fMin.Key] = Open{Finding: fMin, FirstSeen: t0}
+	if _, raised, _ := Reconcile(s, []Finding{fMin}, t0.Add(time.Hour)); len(raised) != 0 {
+		t.Fatalf("raised %v", raised)
 	}
 }
 

@@ -1,6 +1,8 @@
 package drift
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,15 @@ const AlertInterval = 24 * time.Hour
 type Open struct {
 	Finding   Finding   `json:"finding"`
 	FirstSeen time.Time `json:"first_seen"`
+	// Hash is valueHash of the values last raised; a change raises the
+	// finding again.
+	Hash string `json:"hash,omitempty"`
+}
+
+// valueHash is a short hash of a finding's expected and found values.
+func valueHash(f Finding) string {
+	sum := sha256.Sum256([]byte(f.Expected + "\x00" + f.Found))
+	return hex.EncodeToString(sum[:])[:16]
 }
 
 // State is the sync service's drift record (state\sync\drift.json): the
@@ -166,9 +177,11 @@ func Reconcile(prev State, now []Finding, at time.Time) (next State, raised, cle
 
 // ReconcileChecked merges this check's findings into prev, keyed by
 // Finding.Key. A new key is raised (first seen at); a known key stays open
-// with its values updated and is not raised again; a key no longer found is
+// and is not raised again while its values stay the same; a key no longer found is
 // cleared, unless errs show its row could not be checked this time, in
-// which case it stays open. raised and cleared come back sorted by Key.
+// which case it stays open. A known key whose expected or found value
+// changed is raised again (first seen kept). raised and cleared come back
+// sorted by Key.
 func ReconcileChecked(prev State, now []Finding, errs []CheckError, at time.Time) (next State, raised, cleared []Finding) {
 	next = prev.clone()
 	if next.Format == 0 {
@@ -176,11 +189,19 @@ func ReconcileChecked(prev State, now []Finding, errs []CheckError, at time.Time
 	}
 	next.Open = map[string]Open{}
 	for _, f := range now {
+		h := valueHash(f)
 		if o, ok := prev.Open[f.Key]; ok {
-			next.Open[f.Key] = Open{Finding: f, FirstSeen: o.FirstSeen}
+			old := o.Hash
+			if old == "" { // written before value hashes
+				old = valueHash(o.Finding)
+			}
+			next.Open[f.Key] = Open{Finding: f, FirstSeen: o.FirstSeen, Hash: h}
+			if old != h {
+				raised = append(raised, f)
+			}
 			continue
 		}
-		next.Open[f.Key] = Open{Finding: f, FirstSeen: at}
+		next.Open[f.Key] = Open{Finding: f, FirstSeen: at, Hash: h}
 		raised = append(raised, f)
 	}
 	for k, o := range prev.Open {
