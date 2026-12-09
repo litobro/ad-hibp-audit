@@ -176,6 +176,10 @@ const (
 	rightWritePwdLastSet   = "write pwdLastSet on descendant users"
 	rightResetPassword     = "reset password on descendant users"
 	rightReadPSO           = "read PSO"
+	// rightListPSOContainer lets the sync gMSA see the PSOs in the
+	// Password Settings Container (object visibility needs List Contents on
+	// the parent; hardened domains remove the default list access).
+	rightListPSOContainer = "list PSO container"
 	// rightUnexpirePassword was granted on the domain head by early v2
 	// builds; Reset Password on the include OUs replaced it.
 	rightUnexpirePassword = "Unexpire-Password"
@@ -188,6 +192,7 @@ var rightCatalog = map[string]ACESpec{
 	rightWritePwdLastSet:   {Right: rightWritePwdLastSet, Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true},
 	rightResetPassword:     {Right: rightResetPassword, Mask: ad.RightDSControlAccess, ObjectType: ad.RightResetPassword, InheritUsers: true},
 	rightReadPSO:           {Right: rightReadPSO, Mask: ad.RightGenericRead},
+	rightListPSOContainer:  {Right: rightListPSOContainer, Mask: ad.RightDSListChildren},
 	rightUnexpirePassword:  {Right: rightUnexpirePassword, Mask: ad.RightDSControlAccess, ObjectType: ad.MustGUID("ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501")},
 }
 
@@ -202,7 +207,8 @@ func grant(right, targetDN, targetName, trustee string) ACESpec {
 // audit gMSA's replication rights on the domain head, member write on the
 // shadow groups (sync) and the rotate group (audit), pwdLastSet write and
 // Reset Password inherited to users of each pwdLastSet target (audit), and
-// read on each managed PSO (sync, for the hourly drift check). It is the one
+// read on each managed PSO and List Contents on the Password Settings
+// Container (sync, for the hourly drift check). It is the one
 // source for grant, revoke and the desired state. Group and PSO DNs are
 // those the plan found or will create.
 func WantedACEs(m *model) []ACESpec {
@@ -225,6 +231,7 @@ func WantedACEs(m *model) []ACESpec {
 	for _, p := range m.psoTargets {
 		specs = append(specs, grant(rightReadPSO, p.DN, "PSO "+p.Name, sync.SAM))
 	}
+	specs = append(specs, grant(rightListPSOContainer, ad.PSOContainer(m.DomainDN), pscName, sync.SAM))
 	return specs
 }
 
@@ -253,6 +260,9 @@ type model struct {
 	groupDN    map[string]string
 	psoTargets []psoTarget
 }
+
+// pscName names the Password Settings Container as a grant target.
+const pscName = "Password Settings Container"
 
 // psoTarget is a managed PSO by name and DN (planned DN if the plan
 // creates it).

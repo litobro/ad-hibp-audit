@@ -98,3 +98,43 @@ func TestRevokeMatchesTargetsByGUID(t *testing.T) {
 		t.Fatalf("OU is %d revoke targets: %+v", n, df.targets)
 	}
 }
+
+// I1a: the sync gMSA gets List Contents on the Password Settings Container
+// (a [DA] grant), tracked by desired state and revoke like other wanted ACEs.
+func TestPlanGrantsPSCListContents(t *testing.T) {
+	e := newEnv(t)
+	psc := ad.PSOContainer(domainDN)
+	p := e.build(t)
+	c := find(p, "ace", "grant", "Password Settings Container")
+	if c == nil || !c.NeedsDA || c.Op.ACE.TargetDN != psc || c.Op.ACE.Mask != 0x4 || c.Op.ACE.Trustee != syncSAM ||
+		c.Op.ACE.ObjectType != (ad.GUID{}) || c.Op.ACE.InheritUsers || !strings.Contains(c.Detail, "(A;;0x4;;;<"+syncSAM+">)") {
+		t.Fatalf("grant %+v\n%s", c, render(p))
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	sync := e.sidOf(t, syncSAM)
+	list := ad.ACE{Type: ad.AceAccessAllowed, Mask: 0x4, SID: sync}
+	sd, _ := e.ad.ReadSD(context.Background(), psc)
+	if !sd.HasACE(list) {
+		t.Fatalf("PSC lacks List Contents: %+v", sd.DACL.ACEs)
+	}
+	if p := e.build(t); len(p.Changes) != 0 {
+		t.Fatalf("plan after apply:\n%s", render(p))
+	}
+	d := e.desired(t)
+	if g, _ := e.ad.GUIDOf(context.Background(), psc); d.PSOContainer != g || g == (ad.GUID{}) {
+		t.Fatalf("desired PSOContainer %s, want %s", d.PSOContainer, g)
+	}
+	if tg := targetNamed(d, "Password Settings Container"); tg == nil || len(tg.ACEs) != 1 || tg.ACEs[0] != list.SDDL() {
+		t.Fatalf("desired target %+v", tg)
+	}
+	// A broader ACE for the sync gMSA there is revoked ([DA]); the wanted
+	// one is kept.
+	e.addACE(t, psc, ad.ACE{Type: ad.AceAccessAllowed, Mask: ad.RightGenericRead, SID: sync})
+	p = e.build(t)
+	rv := changesOf(p, "ace", "revoke")
+	if len(rv) != 1 || !strings.Contains(rv[0].Target, "Password Settings Container") || !rv[0].NeedsDA || !strings.Contains(rv[0].Detail, "0x20094") {
+		t.Fatalf("revokes:\n%s", render(p))
+	}
+}

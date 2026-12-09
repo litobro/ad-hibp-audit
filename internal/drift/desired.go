@@ -19,15 +19,19 @@ const FormatVersion = 1
 // Desired is the compared state of the last applied version, written by
 // apply as state\desired.json and read by the hourly drift job.
 type Desired struct {
-	Format          int         `json:"format"`
-	Version         int64       `json:"version"` // config version id
-	ConfigSHA256    string      `json:"config_sha256"`
-	Written         time.Time   `json:"written"`
-	SyncSID         string      `json:"sync_sid"`
-	AuditSID        string      `json:"audit_sid"`
-	DomainAdminsSID string      `json:"domain_admins_sid"`
-	PSOs            []PSOWant   `json:"psos"`
-	Groups          []GroupWant `json:"groups"`
+	Format          int       `json:"format"`
+	Version         int64     `json:"version"` // config version id
+	ConfigSHA256    string    `json:"config_sha256"`
+	Written         time.Time `json:"written"`
+	SyncSID         string    `json:"sync_sid"`
+	AuditSID        string    `json:"audit_sid"`
+	DomainAdminsSID string    `json:"domain_admins_sid"`
+	// PSOContainer is the objectGUID of the Password Settings Container:
+	// a managed PSO the sync identity cannot find is drift only when it
+	// can see the container itself.
+	PSOContainer ad.GUID     `json:"pso_container"`
+	PSOs         []PSOWant   `json:"psos"`
+	Groups       []GroupWant `json:"groups"`
 	// Targets are the objects whose adhibp ACEs are compared (domain head,
 	// groups, OUs, PSOs).
 	Targets  []TargetWant  `json:"targets"`

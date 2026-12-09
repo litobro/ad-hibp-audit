@@ -51,6 +51,10 @@ func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		return g, nil
 	}
 
+	if out.PSOContainer, err = guidOf(ad.PSOContainer(m.DomainDN)); err != nil {
+		return drift.Desired{}, err
+	}
+
 	// PSOs: psos() decides baseline, then rotate. Plan writes every setting
 	// of both (the rotate PSO resolved with what it inherits), so every
 	// setting is compared.

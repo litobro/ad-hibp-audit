@@ -571,9 +571,11 @@ host. Use throwaway reason text without user names.
    the README. No right is added. This is also where you confirm on the real
    domain whether the sync gMSA can read a group's DACL and owner and
    `msDS-GroupMSAMembership`: a `not_readable` for those rows says it cannot.
-   A 1400 `exists` for a PSO that is there means the sync identity cannot
-   list the Password Settings Container on this domain (README, "Password
-   Settings Container visibility"): stop and report back.
+   A 1402 `not_readable` for a `pso <name> exists` row means the sync
+   identity cannot see the Password Settings Container even with the List
+   Contents grant (README, "Password Settings Container visibility"); a 1400
+   `exists` for a PSO that is there should not happen: stop and report back
+   in either case.
 3. Edit the test PSO's `msDS-MinimumPasswordLength` by hand, and add an explicit
    "write member" ACE for a non-privileged test group on the test group.
    Within the hour: two 1400s, and the digest lists both. `adhibp drift`

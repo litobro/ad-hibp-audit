@@ -49,6 +49,7 @@ const (
 
 // Directory access rights.
 const (
+	RightDSListChildren  uint32 = 0x4 // List Contents
 	RightDSReadProperty  uint32 = 0x10
 	RightDSWriteProperty uint32 = 0x20
 	RightDSControlAccess uint32 = 0x100

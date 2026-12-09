@@ -55,7 +55,8 @@ func NewFakeAdmin(domainDN string) *FakeAdmin {
 		psos: map[string]*PSOInfo{}, ous: map[string]fakeOU{}, sds: map[string]*SecurityDescriptor{},
 		protected: map[string]bool{}, changed: map[GUID]int{}, nextRID: 1100, failOn: map[string]error{},
 		adminCnt: map[string]bool{}, inexact: map[string]bool{}, noMembership: map[string]bool{}, gmsaX: map[GUID]*gmsaExtra{}, ServerName: "dc1.corp.contoso.com"}
-	f.AddOU(domainDN) // the domain head
+	f.AddOU(domainDN)               // the domain head
+	f.AddOU(PSOContainer(domainDN)) // always present in AD
 	return f
 }
 
@@ -557,6 +558,17 @@ func (f *FakeAdmin) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) 
 		return PSOInfo{}, notReadable(a, found.DN)
 	}
 	return *found, nil
+}
+
+// Visible also knows gMSAs, PSOs and OUs.
+func (f *FakeAdmin) Visible(ctx context.Context, g GUID) error {
+	if f.hiddenAttr(g, hiddenObject) != "" {
+		return ErrNotFound
+	}
+	if _, err := f.ResolveGUID(ctx, g); err == nil {
+		return nil
+	}
+	return f.Fake.Visible(ctx, g)
 }
 
 func (f *FakeAdmin) ReadSDByGUID(ctx context.Context, g GUID) (*SecurityDescriptor, error) {

@@ -1112,7 +1112,10 @@ func (df *differ) aces() error {
 			shown = "<" + a.Trustee + ">"
 		}
 		spec := a
-		df.add(Change{Kind: "ace", Action: "grant", Target: a.TargetName, NeedsDA: a.TargetDN == df.m.DomainDN,
+		// The domain head and the Password Settings Container (under
+		// CN=System) need Domain Admins.
+		da := a.TargetDN == df.m.DomainDN || a.Right == rightListPSOContainer
+		df.add(Change{Kind: "ace", Action: "grant", Target: a.TargetName, NeedsDA: da,
 			Detail: fmt.Sprintf("%s to %s %s", a.Right, a.Trustee, a.ace(shown).SDDL()), Op: &Op{Type: opACE, ACE: &spec}})
 	}
 	return nil
@@ -1598,7 +1601,7 @@ func (df *differ) revokes() error {
 			df.warn("%s has a NULL DACL (it grants everyone full control): fix it by hand", t.DN)
 			continue
 		}
-		da := dnKey(t.DN) == dnKey(df.m.DomainDN)
+		da := dnKey(t.DN) == dnKey(df.m.DomainDN) || dnKey(t.DN) == dnKey(ad.PSOContainer(df.m.DomainDN))
 		var done []ad.ACE
 	next:
 		for _, e := range sd.DACL.ACEs {

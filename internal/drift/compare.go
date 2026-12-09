@@ -49,7 +49,7 @@ const (
 // only an administrator can read (host rows; every AD row is hourly).
 func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
 	c := &comparer{ctx: ctx, want: want, r: r, found: map[string]Finding{},
-		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{},
+		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{}, invisible: map[ad.GUID]bool{},
 		wantedAny: map[string]bool{}}
 	for _, t := range want.Targets {
 		for _, a := range t.ACEs {
@@ -83,7 +83,10 @@ type comparer struct {
 	missing map[ad.GUID]bool // objects found missing: their other rows are skipped
 	seen    map[ad.GUID]bool // objects read at least once in this check
 	sds     map[ad.GUID]sdResult
-	stopped bool
+	// invisible: objects not found that the sync identity may simply not
+	// see (a PSO when the Password Settings Container is not visible).
+	invisible map[ad.GUID]bool
+	stopped   bool
 	// wantedAny holds every wanted ACE of every target (upper-cased SDDL):
 	// an inherited adhibp ACE matching one is adhibp's own nested grant.
 	wantedAny map[string]bool
@@ -148,6 +151,8 @@ func (c *comparer) readErr(g ad.GUID, kind, name, attr string, err error) bool {
 	}
 	row := kind + " " + name + " " + attr
 	switch {
+	case errors.Is(err, ad.ErrNotFound) && c.invisible[g]:
+		c.errs = append(c.errs, CheckError{Row: row, Detail: DetailNotReadable})
 	case errors.Is(err, ad.ErrNotFound) && c.seen[g]:
 		c.errs = append(c.errs, CheckError{Row: row, Detail: DetailNotFoundError})
 	case errors.Is(err, ad.ErrNotFound):
@@ -173,6 +178,21 @@ func (c *comparer) readSD(g ad.GUID) (*ad.SecurityDescriptor, error) {
 
 func (c *comparer) pso(w PSOWant) {
 	p, err := c.r.ReadPSOByGUID(c.ctx, w.GUID)
+	if errors.Is(err, ad.ErrNotFound) && !c.seen[w.GUID] && c.want.PSOContainer != (ad.GUID{}) {
+		// Not found may mean not visible: without List Contents on the
+		// Password Settings Container the sync identity sees no PSO there.
+		// It is a missing PSO only when the container itself is visible.
+		switch cerr := c.r.Visible(c.ctx, c.want.PSOContainer); {
+		case errors.Is(cerr, ad.ErrNotFound) || errors.Is(cerr, ad.ErrNotReadable):
+			c.invisible[w.GUID] = true
+			c.errs = append(c.errs, CheckError{Row: "pso " + w.Name + " exists", Detail: DetailNotReadable})
+			return
+		case cerr != nil:
+			c.invisible[w.GUID] = true
+			c.errs = append(c.errs, CheckError{Row: "pso " + w.Name + " exists", Detail: cerr.Error()})
+			return
+		}
+	}
 	if c.readErr(w.GUID, "pso", w.Name, "settings", err) {
 		return
 	}
