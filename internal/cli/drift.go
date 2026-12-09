@@ -400,10 +400,12 @@ func adoptValue(attr string, s ad.PSOSettings) any {
 
 // adoptItem is one finding chosen for adoption.
 type adoptItem struct {
-	label string // "<object> <attribute>"
-	attr  string
-	path  string
-	guid  ad.GUID
+	label     string // "<object> <attribute>"
+	object    string
+	attr      string
+	inherited bool // the rotate PSO takes this baseline setting
+	path      string
+	guid      ad.GUID
 }
 
 // pickAdopt resolves the items of the command line against the findings.
@@ -417,7 +419,7 @@ func pickAdopt(args []string, findings []drift.Finding, want drift.Desired) (ite
 	var rows []row
 	var adoptable []string
 	for _, f := range findings {
-		r := row{item: adoptItem{label: f.Object + " " + f.Attribute, attr: f.Attribute}}
+		r := row{item: adoptItem{label: f.Object + " " + f.Attribute, object: f.Object, attr: f.Attribute}}
 		r.why = "cannot be adopted (the config cannot express it); use adhibp drift revert"
 		if f.Kind == "pso" && f.Adoptable {
 			for i, w := range want.PSOs {
@@ -430,6 +432,7 @@ func pickAdopt(args []string, findings []drift.Finding, want drift.Desired) (ite
 					r.why = "cannot be adopted: " + why
 				} else {
 					r.item.path, r.item.guid, r.why = path, w.GUID, ""
+					r.item.inherited = i == 0 && f.Attribute != "precedence" && f.Attribute != "max_age" && f.Attribute != "min_age"
 				}
 			}
 		}
@@ -548,7 +551,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 		if newRaw, err = config.SetPath(newRaw, it.path, adoptValue(it.attr, p.Settings)); err != nil {
 			return e.finish(cmd, fmt.Errorf("%s: %w; nothing written", it.label, err))
 		}
-		attrs = append(attrs, it.attr)
+		attrs = append(attrs, it.object+":"+it.attr)
 		labels = append(labels, fmt.Sprintf("%s = %s", it.path, drift.FormatPSOValue(it.attr, p.Settings)))
 	}
 	cfg, err := config.Parse(newRaw)
@@ -587,8 +590,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 		return e.finish(cmd, cause)
 	}
 
-	opts := plan.Options{}
-	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, opts)
+	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, plan.Options{})
 	if err != nil {
 		return restore(hintRegistry(err))
 	}
@@ -599,6 +601,9 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	} else if err := p.Render(e.out); err != nil {
 		return restore(err)
 	}
+	for _, l := range alsoChanges(p, items) {
+		fmt.Fprintln(e.out, l)
+	}
 	if !yes {
 		fmt.Fprint(e.out, "apply these changes? [y/N] ")
 		if !confirm(e.in) {
@@ -606,7 +611,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 		}
 	}
 	from := strconv.FormatInt(v.ID, 10)
-	if err := plan.ApplyWith(ctx, p, cfg, hash, src.adm, src.reg, src.host, opts); err != nil {
+	if err := plan.ApplyWith(ctx, p, cfg, hash, src.adm, src.reg, src.host, plan.Options{}); err != nil {
 		if !errors.As(err, new(*plan.ExecError)) {
 			return restore(hintRegistry(err))
 		}
@@ -630,4 +635,42 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 		return 1 // reported by desiredAfterApply
 	}
 	return leftCode
+}
+
+// alsoChanges names every change in the plan that is not on an adopted
+// object, with the adopted baseline setting the change comes from when it
+// can tell.
+func alsoChanges(p *plan.Plan, items []adoptItem) []string {
+	adopted := map[string]bool{}
+	for _, it := range items {
+		adopted[it.object] = true
+	}
+	var out []string
+	for _, ch := range p.Changes {
+		if ch.Kind == "pso" && adopted[ch.Target] {
+			continue
+		}
+		var from []string
+		if ch.Kind == "pso" && ch.Action == "update" {
+			for _, it := range items {
+				if it.inherited && strings.Contains(ch.Detail, adAttrOf[it.attr]) {
+					from = append(from, it.attr)
+				}
+			}
+		}
+		l := "also changes " + ch.Target
+		if len(from) > 0 {
+			l += " (inherits " + strings.Join(from, ", ") + " from baseline)"
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// adAttrOf names the directory attribute behind each inherited setting, as
+// the plan's detail line spells it.
+var adAttrOf = map[string]string{
+	"min_length": "msDS-MinimumPasswordLength", "history": "msDS-PasswordHistoryLength",
+	"complexity": "msDS-PasswordComplexityEnabled", "lockout.threshold": "msDS-LockoutThreshold",
+	"lockout.duration": "msDS-LockoutDuration", "lockout.window": "msDS-LockoutObservationWindow",
 }

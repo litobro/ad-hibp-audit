@@ -577,7 +577,7 @@ func TestDriftAdoptPSOSetting(t *testing.T) {
 		t.Fatalf("versions %+v", vs[0])
 	}
 	ev := h.event(events.EvAdminAction)
-	if ev == nil || ev.Fields["action"] != "drift_adopt" || ev.Fields["config_version"] != "2" || ev.Fields["adopted"] != "min_length" {
+	if ev == nil || ev.Fields["action"] != "drift_adopt" || ev.Fields["config_version"] != "2" || ev.Fields["adopted"] != p.Name+":min_length" {
 		t.Fatalf("1900 = %+v", ev)
 	}
 	if d, _ := h.desired(); d.Version != 2 {
@@ -665,10 +665,9 @@ func TestDriftAdoptAll(t *testing.T) {
 		t.Fatalf("leftover not named: %s", out)
 	}
 	ev := h.event(events.EvAdminAction)
-	if ev == nil || ev.Fields["adopted"] != "history,min_length" {
+	if ev == nil || ev.Fields["adopted"] != p.Name+":history,"+p.Name+":min_length" {
 		t.Fatalf("1900 = %+v", ev)
 	}
-	_ = p
 }
 
 func TestDriftAdoptRefusesUnappliedEdits(t *testing.T) {
@@ -757,5 +756,45 @@ func TestDriftAdoptRequiresReason(t *testing.T) {
 	h := installedRevert(t)
 	if code, _ := h.driftAdopt("", "--yes", "all"); code != 2 {
 		t.Fatalf("exit %d", code)
+	}
+}
+
+func TestDriftAdoptMixedRoundTrip(t *testing.T) {
+	h := installedRevert(t)
+	h.setBase(func(s *ad.PSOSettings) {
+		s.MaxAge = 0
+		s.LockoutDuration = 0
+		s.MinAge = 36 * time.Hour
+		s.LockoutWindow = 90 * time.Minute
+		s.History = 14
+	})
+	code, out := h.driftAdopt("", "--yes", "-m", "x", "all")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if code, out := h.drift(); code != 0 {
+		t.Fatalf("drift after adopt: exit %d: %s", code, out)
+	}
+	h.reset()
+	if code := runPlan(h.args(), h.e); code != 0 || strings.Contains(h.out.String(), "update ") {
+		t.Fatalf("plan: exit %d:\n%s", code, h.out.String())
+	}
+}
+
+func TestDriftAdoptNamesInheritingPSO(t *testing.T) {
+	h := installedRevert(t)
+	p := h.setBase(func(s *ad.PSOSettings) { s.MinLength = 12 })
+	d, _ := h.desired()
+	rot := h.psoByGUID(d.PSOs[1].GUID)
+	code, out := h.driftAdopt("y\n", "-m", "x", p.Name, "min_length")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	want := "also changes " + rot.Name + " (inherits min_length from baseline)"
+	if !strings.Contains(out, want) || strings.Index(out, want) > strings.Index(out, "apply these changes?") {
+		t.Fatalf("no %q before the prompt: %s", want, out)
+	}
+	if got := h.psoByGUID(rot.GUID).Settings.MinLength; got != 12 {
+		t.Fatalf("rotate min_length %d", got)
 	}
 }
