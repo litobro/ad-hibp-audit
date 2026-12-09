@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -345,6 +346,23 @@ func TestGrantsRunBeforeRevokes(t *testing.T) {
 	r := index(p, func(c Change) bool { return c.Action == "revoke" && c.Target == "domain head" })
 	if g < 0 || r < 0 || g > r || len(p.Changes) != 2 {
 		t.Fatalf("grant %d, revoke %d:\n%s", g, r, render(p))
+	}
+	// The script runs the revoke first: ObjectSecurity would merge the
+	// exact ACE into the broader one (see ps1RevokeFirstNote).
+	var ps bytes.Buffer
+	if err := EmitPS1(p, &ps); err != nil {
+		t.Fatal(err)
+	}
+	script := ps.String()
+	ri := strings.Index(script, fmt.Sprintf("# --- %d. revoke ace domain head [DA]", r+1))
+	gi := strings.Index(script, fmt.Sprintf("# --- %d. grant ace domain head [DA]", g+1))
+	ni := strings.Index(script, "# Revoke before grant.")
+	if ri < 0 || gi < 0 || ni < 0 || !(ni < ri && ri < gi) || !strings.Contains(script[ri:gi], "Remove-AdhibpAce") ||
+		!strings.Contains(script, "$ErrorActionPreference = 'Stop'") {
+		t.Fatalf("note %d, revoke %d, grant %d in script:\n%s", ni, ri, gi, script)
+	}
+	if strings.Count(script, "Remove-AdhibpAce -Path") != 1 || strings.Count(script, "# --- ") != len(p.Changes) {
+		t.Fatal("a change is missing or repeated in the script")
 	}
 	// An apply interrupted after the grant leaves the right held.
 	x := &executor{ctx: context.Background(), d: e.ad, reg: e.reg, host: e.host, syncSAM: syncSAM, auditSAM: auditSAM, now: time.Now}

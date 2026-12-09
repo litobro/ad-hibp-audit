@@ -28,9 +28,9 @@ function Resolve-AdhibpSddl([string]$Template) {
 
 # Adds exactly this allow ACE unless the DACL already holds it exactly
 # (explicit or inherited), as adhibp apply does. A broader ACE does not
-# count: the plan revokes it after this grant. The ACE is inserted into the
-# raw DACL (after the explicit deny entries), not through AddAccessRule,
-# which would merge it into a broader rule for the same trustee.
+# count: this script revokes it just before this grant (see "Revoke before
+# grant" below). The ACE is inserted into the DACL after the explicit deny
+# entries, not through AddAccessRule.
 function Add-AdhibpAce([string]$Path, [string]$Sam, [int]$Mask, [guid]$ObjectType, [bool]$InheritUsers) {
     $sid = New-Object System.Security.Principal.SecurityIdentifier (Get-AdhibpSid $Sam)
     $user = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'

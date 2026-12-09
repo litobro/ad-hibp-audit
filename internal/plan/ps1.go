@@ -45,9 +45,9 @@ function Resolve-AdhibpSddl([string]$Template) {
 
 # Adds exactly this allow ACE unless the DACL already holds it exactly
 # (explicit or inherited), as adhibp apply does. A broader ACE does not
-# count: the plan revokes it after this grant. The ACE is inserted into the
-# raw DACL (after the explicit deny entries), not through AddAccessRule,
-# which would merge it into a broader rule for the same trustee.
+# count: this script revokes it just before this grant (see "Revoke before
+# grant" below). The ACE is inserted into the DACL after the explicit deny
+# entries, not through AddAccessRule.
 function Add-AdhibpAce([string]$Path, [string]$Sam, [int]$Mask, [guid]$ObjectType, [bool]$InheritUsers) {
     $sid = New-Object System.Security.Principal.SecurityIdentifier (Get-AdhibpSid $Sam)
     $user = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'
@@ -258,7 +258,22 @@ func EmitPS1(p *Plan, w io.Writer) error {
 	// The helpers define D, so every (D '...') value comes after them.
 	e.WriteString(ps1Helpers)
 	fmt.Fprintf(e, "\n$SyncGmsa = %s\n$AuditGmsa = %s\n", e.v(p.SyncGMSA), e.v(p.AuditGMSA))
-	for i, c := range p.Changes {
+	order := ps1Order(p.Changes)
+	seen := 0
+	for _, i := range order {
+		if i >= 0 {
+			seen++
+		}
+	}
+	if seen != len(p.Changes) {
+		return errors.New("plan: internal error ordering the script")
+	}
+	for _, i := range order {
+		if i < 0 {
+			e.WriteString(ps1RevokeFirstNote)
+			continue
+		}
+		c := p.Changes[i]
 		da := ""
 		if c.NeedsDA {
 			da = " [DA]"
@@ -280,6 +295,58 @@ func EmitPS1(p *Plan, w io.Writer) error {
 	e.WriteString("\nWrite-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'\n")
 	_, err := io.WriteString(w, e.String())
 	return err
+}
+
+// ps1RevokeFirstNote precedes the first revoke that the script moves ahead
+// of its grant.
+const ps1RevokeFirstNote = `
+# Revoke before grant. Get-Acl and Set-Acl go through .NET ObjectSecurity,
+# which merges ACEs of the same shape (trustee, type, object types,
+# inheritance) by OR-ing their masks: an exact ACE added beside a broader
+# one would be folded into it, and removing the broader one afterwards would
+# remove the right. So where a change revokes an ACE and grants the exact
+# one for the same trustee and object, this script removes the broader ACE
+# first, then adds the exact one. adhibp apply grants first (it writes the
+# raw DACL). $ErrorActionPreference is 'Stop': the script stops at the first
+# error, so a failed grant right after its revoke is reported at once; run
+# the script again, or adhibp plan and apply, to finish.
+`
+
+// ps1Order is the order the script runs the changes in: the plan's, except
+// that a revoke ace change whose trustee and object also get a grant moves
+// to just before that grant (see ps1RevokeFirstNote). -1 marks where the
+// note goes (before the first such pair). Every index appears once.
+func ps1Order(cs []Change) []int {
+	revokesFor := map[int][]int{} // grant index → revokes moved before it
+	moved := map[int]bool{}
+	for i, g := range cs {
+		if g.Op == nil || g.Op.Type != opACE || g.Op.ACE == nil {
+			continue
+		}
+		for j, r := range cs {
+			if r.Op != nil && r.Op.Type == opRevokeACE && !moved[j] && strings.EqualFold(r.Op.Account, g.Op.ACE.Trustee) &&
+				dnKey(r.Op.DN) == dnKey(g.Op.ACE.TargetDN) {
+				revokesFor[i] = append(revokesFor[i], j)
+				moved[j] = true
+			}
+		}
+	}
+	var out []int
+	noted := false
+	for i := range cs {
+		if moved[i] {
+			continue
+		}
+		if rs := revokesFor[i]; len(rs) > 0 {
+			if !noted {
+				out = append(out, -1)
+				noted = true
+			}
+			out = append(out, rs...)
+		}
+		out = append(out, i)
+	}
+	return out
 }
 
 func isHex(s string) bool {
