@@ -34,6 +34,9 @@ type DigestData struct {
 	NightlyAge time.Duration
 	// NextRuns maps a job name to its next scheduled run.
 	NextRuns map[string]time.Time
+	// Drift are the drift lines (open findings, desired.json problems),
+	// printed as given after the other sections; empty prints nothing.
+	Drift []string
 }
 
 // digestAccountIDs are the events whose account lists appear in the digest.
@@ -232,6 +235,12 @@ func (s *emailSink) digestBody(now time.Time, d DigestData) string {
 		sort.Strings(jobs)
 		for _, j := range jobs {
 			fmt.Fprintf(&b, "  %s: %s\n", j, d.NextRuns[j].UTC().Format(time.RFC3339))
+		}
+	}
+	if len(d.Drift) > 0 {
+		b.WriteString("\n")
+		for _, l := range d.Drift {
+			b.WriteString(l + "\n")
 		}
 	}
 	return b.String()

@@ -67,7 +67,7 @@ func layout(root string) []PathSpec {
 		{Path: j("adhibp.yaml"), Init: InitNone, SDDL: configSDDL, Note: "Administrators write, both gMSAs read"},
 		{Path: j("state"), Init: InitDir, SDDL: traverseSDDL, Note: "traverse only"},
 		{Path: j(`state\sync`), Init: InitDir, SDDL: syncDirSDDL, Note: "state.db, relay.cursor, smtp.secret: sync only",
-			Contents: []string{"relay.cursor", "smtp.secret"}, DB: "state.db", DBKind: DBState},
+			Contents: []string{"relay.cursor", "smtp.secret", "drift.json"}, DB: "state.db", DBKind: DBState},
 		{Path: j(`state\audit`), Init: InitDir, SDDL: auditDirSDDL, Note: "audit.db: audit only; sync may traverse (it reads snapshot.json alone)",
 			DB: "audit.db", DBKind: DBAudit},
 		{Path: DesiredPath(root), Init: InitNone, SDDL: desiredSDDL, Note: "drift: desired state, apply writes, sync reads"},

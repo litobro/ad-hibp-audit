@@ -33,11 +33,16 @@ const (
 	EvPipeUnavailable = 1304
 	EvAlertsDropped   = 1305
 	EvStopTimeout     = 1310
-	EvSyncSummary     = 1600
-	EvSyncAborted     = 1601
-	EvHeartbeat       = 1700
-	EvAdminAction     = 1900
-	EvEnforceMode     = 1910
+	// Drift (design R2 6.2): a new difference from the last applied
+	// version, one that disappeared, a check that failed.
+	EvDriftDetected = 1400
+	EvDriftCleared  = 1401
+	EvDriftFailed   = 1402
+	EvSyncSummary   = 1600
+	EvSyncAborted   = 1601
+	EvHeartbeat     = 1700
+	EvAdminAction   = 1900
+	EvEnforceMode   = 1910
 	// EvUpgraded and EvUpgradeRolledBack record `adhibp upgrade`.
 	EvUpgraded          = 1930
 	EvUpgradeRolledBack = 1931
@@ -67,6 +72,9 @@ var table = map[int]def{
 	EvPipeUnavailable:   {"Status pipe unavailable", 6},
 	EvAlertsDropped:     {"Audit alert relay behind; remaining alerts follow", 7},
 	EvStopTimeout:       {"Service stop timed out", 8},
+	EvDriftDetected:     {"Drift detected", 7},
+	EvDriftCleared:      {"Drift cleared", 1},
+	EvDriftFailed:       {"Drift check failed", 6},
 	EvSyncSummary:       {"Sync summary", 1},
 	EvSyncAborted:       {"Sync aborted by safety limit", 7},
 	EvHeartbeat:         {"Heartbeat", 0},
@@ -185,4 +193,8 @@ var safeFields = map[string]bool{
 	// The change-control audit trail: build versions, config version ids
 	// and SHA-256s of config and exe files. None names an account.
 	"sha256": true, "version": true, "config_version": true, "config_sha256": true, "from_version": true,
+	// Drift (1400-1402): objects are managed groups, PSOs, gMSAs, paths and
+	// services, trustees appear as SIDs; none names an account. rows lists
+	// the drift rows a check could not read.
+	"object": true, "attribute": true, "expected": true, "found": true, "kind": true, "rows": true,
 }

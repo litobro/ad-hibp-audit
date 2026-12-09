@@ -18,6 +18,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 	"github.com/litobro/ad-hibp-audit/internal/hibp"
@@ -71,6 +72,9 @@ type SyncService struct {
 	UpdateStoreWith func(ctx context.Context, root string, o hashstore.UpdateOptions, fetch func(ctx context.Context, w *hashstore.Writer) error, free func(path string) (uint64, error)) (hashstore.Manifest, error)
 	Fetch           func(ctx context.Context, w *hashstore.Writer, o hibp.Options) error
 	FreeSpace       func(path string) (uint64, error)
+	// NewHostReader returns the host reader of the drift check
+	// (drift.NewSyncHostReader when nil).
+	NewHostReader func() drift.HostReader
 
 	hashesMu sync.Mutex // one store update per root at a time
 	syncMu   sync.Mutex // one sync at a time, scheduled or requested
@@ -90,6 +94,13 @@ type SyncService struct {
 	started time.Time
 	// watchAlerted is when each nightly-watch condition last alerted.
 	watchAlerted map[string]time.Time
+
+	driftRun sync.Mutex // one drift check at a time
+	// driftState is the state the last drift check left (also in
+	// drift.json); driftAlerted is when each 1402 detail code last
+	// alerted in this process, should drift.json not be writable.
+	driftState   *drift.State
+	driftAlerted map[string]time.Time
 }
 
 // NewSyncService wires the production dependencies.
@@ -98,6 +109,7 @@ func NewSyncService(cfg *config.Config, p Paths, bus Bus, starter Starter, loc *
 		Cfg: cfg, Paths: p, Bus: bus, Starter: starter, Loc: loc, Logf: logf, Now: time.Now, Tracker: NewTracker(), started: time.Now(),
 		PickDC: ad.PickDC, OpenDir: ad.Open, SyncRun: syncer.Run,
 		UpdateStore: hashstore.Update, UpdateStoreWith: hashstore.UpdateWithOptions, Fetch: hibp.Fetch, FreeSpace: hashstore.FreeSpace,
+		NewHostReader: drift.NewSyncHostReader,
 	}
 }
 
@@ -118,7 +130,8 @@ func (s *SyncService) Emit(e events.Event) {
 	s.Bus.Emit(e)
 }
 
-// Jobs returns the sync service's scheduled jobs: sync (hourly), hashes
+// Jobs returns the sync service's scheduled jobs: sync (hourly), drift
+// (hourly, after sync), hashes
 // (daily), start-audit (daily at the audit time, inside the audit window)
 // and digest (daily at the end of the audit window, when
 // outputs.email.digest is "daily").
@@ -127,6 +140,7 @@ func (s *SyncService) Jobs() []Job {
 	w := AuditWindow(dom, s.Loc)
 	jobs := []Job{
 		{Name: "sync", Spec: schedule.Hourly(), Run: s.syncJob},
+		{Name: "drift", Spec: schedule.Hourly(), Run: s.driftJob},
 		{Name: "hashes", Spec: schedule.Daily(s.Cfg.Schedule.Hashes, s.Loc), Run: s.hashesJob, LastRun: s.lastStoreUpdate},
 		{Name: "start-audit", Spec: schedule.Daily(s.Cfg.Schedule.Audit, s.Loc), Window: &w, Run: s.startAuditJob, LastRun: s.lastNightly},
 		{Name: "nightly-watch", Spec: schedule.Hourly(), Run: s.nightlyWatchJob},
@@ -447,6 +461,7 @@ func (s *SyncService) digestJob(context.Context) error {
 	if snap, err := s.snapshot(); err == nil && snap != nil && !snap.LastNightly.IsZero() {
 		d.NightlyAge = now.Sub(snap.LastNightly)
 	}
+	d.Drift = s.driftDigestLines()
 	return s.Bus.Digest(now, d)
 }
 

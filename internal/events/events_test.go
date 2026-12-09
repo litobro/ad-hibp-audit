@@ -64,7 +64,7 @@ func TestSyslogSeverity(t *testing.T) {
 
 func TestSeverityTable(t *testing.T) {
 	want := map[int]int{1000: 1, 1001: 1, 1100: 5, 1101: 1, 1102: 9, 1103: 5, 1104: 5, 1105: 5, 1106: 6, 1107: 7,
-		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5, 1930: 3, 1931: 7}
+		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1400: 7, 1401: 1, 1402: 6, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5, 1930: 3, 1931: 7}
 	if len(want) != len(table) {
 		t.Errorf("table has %d ids, want %d", len(table), len(want))
 	}
@@ -232,6 +232,29 @@ func TestAuditTrailFieldsSurviveNameHiding(t *testing.T) {
 			if got.Fields[k] != v {
 				t.Errorf("%s: %s = %q, want %q", mode, k, got.Fields[k], v)
 			}
+		}
+	}
+}
+
+// Drift events name managed objects, never accounts: their fields survive
+// the hashed and none name modes.
+func TestDriftEventsSurviveNameHiding(t *testing.T) {
+	f := map[string]string{"object": "PSO-Baseline", "attribute": "min_length", "expected": "15", "found": "12",
+		"version": "7", "kind": "pso"}
+	for _, mode := range []string{"hashed", "none"} {
+		got := ApplyNames(mk(t, EvDriftDetected, f), mode, []byte("k"))
+		for k, v := range f {
+			if got.Fields[k] != v {
+				t.Errorf("%s: 1400 field %s = %q", mode, k, got.Fields[k])
+			}
+		}
+		c := ApplyNames(mk(t, EvDriftCleared, map[string]string{"object": "o", "attribute": "a", "kind": "group"}), mode, []byte("k"))
+		if c.Fields["object"] != "o" || c.Fields["attribute"] != "a" || c.Fields["kind"] != "group" {
+			t.Errorf("%s: 1401 %v", mode, c.Fields)
+		}
+		x := ApplyNames(mk(t, EvDriftFailed, map[string]string{"detail": "not_readable", "rows": "gmsa adhibp-sync$ state"}), mode, []byte("k"))
+		if x.Fields["detail"] != "not_readable" || x.Fields["rows"] != "gmsa adhibp-sync$ state" {
+			t.Errorf("%s: 1402 %v", mode, x.Fields)
 		}
 	}
 }

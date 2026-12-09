@@ -330,3 +330,14 @@ func TestDesiredPathMatchesLayout(t *testing.T) {
 		}
 	}
 }
+
+// drift.json is a sync service data file: adopting an unrecorded
+// state\sync folder trust-checks it like relay.cursor (a planted one
+// could hide open drift).
+func TestLayoutSyncDirListsDriftState(t *testing.T) {
+	root := `C:\ProgramData\adhibp`
+	i := slices.IndexFunc(layout(root), func(p PathSpec) bool { return p.Path == root+`\state\sync` })
+	if i < 0 || !slices.Contains(layout(root)[i].Contents, "drift.json") {
+		t.Fatalf("state\\sync contents: %+v", layout(root)[i])
+	}
+}

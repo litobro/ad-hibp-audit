@@ -119,7 +119,7 @@ func (c *comparer) alive() bool {
 		return false
 	}
 	if err := c.ctx.Err(); err != nil {
-		c.errs = append(c.errs, CheckError{Row: "drift check", Detail: err.Error()})
+		c.errs = append(c.errs, CheckError{Row: stoppedRow, Detail: err.Error()})
 		c.stopped = true
 		return false
 	}

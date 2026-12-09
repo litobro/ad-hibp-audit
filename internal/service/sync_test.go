@@ -157,7 +157,7 @@ func TestSyncJobsWiring(t *testing.T) {
 	for _, j := range e.svc.Jobs() {
 		names[j.Name] = j
 	}
-	if len(names) != 4 || names["nightly-watch"].Run == nil || names["sync"].Window != nil || names["start-audit"].Window == nil || names["hashes"].LastRun == nil || names["start-audit"].LastRun == nil {
+	if len(names) != 5 || names["drift"].Run == nil || names["nightly-watch"].Run == nil || names["sync"].Window != nil || names["start-audit"].Window == nil || names["hashes"].LastRun == nil || names["start-audit"].LastRun == nil {
 		t.Fatalf("jobs: %+v", names)
 	}
 	if got := names["start-audit"].Spec.Next(at(0, 0)); !got.Equal(at(1, 30)) {
