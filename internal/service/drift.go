@@ -85,18 +85,15 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 	next.Version = want.Version
 	ver := strconv.FormatInt(want.Version, 10)
 	for _, f := range raised {
-		// expected and found reach only plain-mode outputs (they can hold
-		// DNs, SIDs or account names); change, for code and number values
-		// only, survives every account_names mode.
-		fields := map[string]string{
-			"object": driftEventText(f.Object, 0), "attribute": driftEventText(f.Attribute, 0),
-			"expected": driftEventText(f.Expected, driftValueMax), "found": driftEventText(f.Found, driftValueMax),
-			"version": ver, "kind": f.Kind,
+		if !s.emitDrift(f, ver) {
+			// Not reported: not recorded either, so the next check raises
+			// it again.
+			if o, ok := st.Open[f.Key]; ok {
+				next.Open[f.Key] = o
+			} else {
+				delete(next.Open, f.Key)
+			}
 		}
-		if drift.CodeValued(f.Attribute) {
-			fields["change"] = driftEventText(f.Expected+" → "+f.Found, driftValueMax)
-		}
-		emit(s, s.logf, events.EvDriftDetected, fields)
 	}
 	for _, f := range cleared {
 		emit(s, s.logf, events.EvDriftCleared, map[string]string{
@@ -122,6 +119,34 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 		s.logf("drift: %d new, %d cleared, %d open", len(raised), len(cleared), len(next.Open))
 	}
 	return s.driftSave(next, now)
+}
+
+// driftNewEvent builds an event (events.New; a seam for tests).
+var driftNewEvent = events.New
+
+// emitDrift emits the 1400 for f and reports whether it was built and
+// handed to the bus. A finding whose event cannot be built is logged (never
+// its values) and not reported.
+func (s *SyncService) emitDrift(f drift.Finding, ver string) bool {
+	// expected and found reach only plain-mode outputs (they can hold
+	// DNs, SIDs or account names); change, for code and number values
+	// only, survives every account_names mode.
+	fields := map[string]string{
+		"object": driftEventText(f.Object, 0), "attribute": driftEventText(f.Attribute, 0),
+		"expected": driftEventText(f.Expected, driftValueMax), "found": driftEventText(f.Found, driftValueMax),
+		"version": ver, "kind": f.Kind,
+	}
+	if drift.CodeValued(f.Attribute) {
+		fields["change"] = driftEventText(f.Expected+" → "+f.Found, driftValueMax)
+	}
+	e, err := driftNewEvent(events.EvDriftDetected, fields)
+	if err != nil {
+		s.logf("drift: event %d for %s %s %s not emitted: %v; it is raised again at the next check",
+			events.EvDriftDetected, f.Kind, driftEventText(f.Object, 0), f.Attribute, err)
+		return false
+	}
+	s.Emit(e)
+	return true
 }
 
 // driftCheckStale raises 1402 desired_stale (once a day) when adhibp.yaml

@@ -486,3 +486,31 @@ func TestDriftJobDesiredStale(t *testing.T) {
 		t.Fatalf("after 24 h: %d 1402s", n)
 	}
 }
+
+// Minor: a finding whose 1400 cannot be built is not recorded as open, so
+// the next check raises it again.
+func TestDriftJobUnemittedFindingRetried(t *testing.T) {
+	e := newDriftEnv(t)
+	e.setMinLength(12)
+	driftNewEvent = func(int, map[string]string) (events.Event, error) { return events.Event{}, errors.New("refused") }
+	defer func() { driftNewEvent = events.New }()
+	if err := e.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.bus.byID(events.EvDriftDetected)); n != 0 {
+		t.Fatalf("%d 1400s", n)
+	}
+	if _, ok := e.state(t).Open["pso|PSO-Baseline|min_length"]; ok {
+		t.Fatal("finding recorded open although its 1400 was not emitted")
+	}
+	driftNewEvent = events.New
+	if err := e.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.bus.byID(events.EvDriftDetected)); n != 1 {
+		t.Fatalf("not retried: %d 1400s", n)
+	}
+	if _, ok := e.state(t).Open["pso|PSO-Baseline|min_length"]; !ok {
+		t.Fatal("finding not open after its 1400")
+	}
+}
