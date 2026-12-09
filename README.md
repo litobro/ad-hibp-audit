@@ -506,6 +506,29 @@ missing until you run it again.
 There is no database schema change: `upgrade --rollback` to a v2.1.x build
 replaces the exe only. That build ignores the two new state files.
 
+**Upgrading from v2.1.x.** The first `adhibp plan` after the upgrade applies
+the release 2 rules to objects that already exist, so it may contain changes
+v2.1.x never proposed. Review each one before `adhibp apply`:
+
+- `grant ace` on each of the two managed PSOs: the sync gMSA's read grant,
+  which the hourly drift check needs.
+- `revoke ace` for an ACE naming the sync or audit gMSA that the config does
+  not call for, for example a historical Unexpire-Password grant on the
+  domain head (`[DA]`). Confirm nothing else relies on it.
+- `clear spn` on a gMSA that has a `servicePrincipalName` (adhibp's gMSAs
+  need none).
+- `enable gmsa` on a gMSA whose account is disabled.
+
+Until the first `apply` on an upgraded host there is no `state\desired.json`,
+so the hourly drift job raises one 1402 `desired_missing` per day and checks
+nothing.
+
+**Password Settings Container visibility.** The sync identity reads each
+managed PSO by its objectGUID. If on your domain it cannot see the Password
+Settings Container, a managed PSO may read as missing (a 1400 `exists`
+finding) rather than as `not_readable`. Production check 8 step 2 catches
+this: an `exists` 1400 for a PSO that is there is this case.
+
 ## Events
 
 Events go to the Windows Application log, source `adhibp`. The same records

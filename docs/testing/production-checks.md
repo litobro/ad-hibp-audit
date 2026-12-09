@@ -549,23 +549,31 @@ you retire.
 
 ## Check 8: drift
 
-Proves release 2 (drift detection) on **test objects only**: a test PSO and a
-test group created for this check and removed after it, and a test OU. Do not
-change real policy objects. Run it after check 7, on the upgraded test host.
-Use throwaway reason text without user names.
+Proves release 2 (drift detection) on **test objects only**, on the test
+host with a test config: the drift job watches a PSO only as the config's
+baseline or rotate PSO, so the test PSO is one of those in the test config.
+Use a test group and a test OU created for this check and removed after it.
+Do not change real policy objects. Run it after check 7, on the upgraded test
+host. Use throwaway reason text without user names.
 
 ### Steps
 
-1. `adhibp upgrade` to the release 2 build. `adhibp plan` shows the sync
-   gMSA's read grant on each managed PSO and any `revoke ace` lines for stale
-   gMSA ACEs; review each before `adhibp apply -m "check 8"`. `state\desired.json`
-   exists and holds the expected ACLs and values.
+1. `adhibp upgrade` to the release 2 build. Until the first apply there is no
+   `state\desired.json`, so a 1402 `desired_missing` (once a day) is expected
+   now. `adhibp plan` may show: the sync gMSA's read grant (`grant ace`) on
+   each managed PSO, `revoke ace` lines for stale gMSA ACEs (for example a
+   historical Unexpire-Password ACE on the domain head), `clear spn` and
+   `enable gmsa`. Review each before `adhibp apply -m "check 8"`.
+   `state\desired.json` then exists and holds the expected ACLs and values.
 2. At the next hourly drift job (after `sync`): no 1400 and no 1402. If a
    1402 `not_readable` appears, note the row from `rows`: it is a row the sync
    identity cannot read on this domain, so it moves to the admin-only list in
    the README. No right is added. This is also where you confirm on the real
    domain whether the sync gMSA can read a group's DACL and owner and
    `msDS-GroupMSAMembership`: a `not_readable` for those rows says it cannot.
+   A 1400 `exists` for a PSO that is there means the sync identity cannot
+   list the Password Settings Container on this domain (README, "Password
+   Settings Container visibility"): stop and report back.
 3. Edit the test PSO's `msDS-MinimumPasswordLength` by hand, and add an explicit
    "write member" ACE for a non-privileged test group on the test group.
    Within the hour: two 1400s, and the digest lists both. `adhibp drift`
