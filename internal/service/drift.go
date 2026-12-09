@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +23,7 @@ import (
 const (
 	driftDesiredMissing    = "desired_missing"
 	driftDesiredUnreadable = "desired_unreadable"
+	driftDesiredStale      = "desired_stale"
 	driftDirUnavailable    = "directory_unavailable"
 	driftNotReadable       = "not_readable"
 	driftStateUnreadable   = "state_unreadable"
@@ -60,6 +63,7 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 		return errors.Join(fmt.Errorf("drift: desired.json: %w", err), s.driftSave(st, now))
 	}
 	st.DesiredProblem = ""
+	s.driftCheckStale(&st, now, want)
 
 	r, closeDir, err := s.driftReader(ctx)
 	if err != nil {
@@ -118,6 +122,27 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 		s.logf("drift: %d new, %d cleared, %d open", len(raised), len(cleared), len(next.Open))
 	}
 	return s.driftSave(next, now)
+}
+
+// driftCheckStale raises 1402 desired_stale (once a day) when adhibp.yaml
+// is not the config version desired.json was written for. The comparison
+// still runs against desired.json. A config the sync cannot read, or a
+// desired.json without a config hash, is not checked.
+func (s *SyncService) driftCheckStale(st *drift.State, now time.Time, want drift.Desired) {
+	if want.ConfigSHA256 == "" {
+		return
+	}
+	b, err := os.ReadFile(s.Paths.Config())
+	if err != nil {
+		s.logf("drift: cannot read adhibp.yaml to compare with desired.json: %v", err)
+		return
+	}
+	sum := sha256.Sum256(b)
+	if strings.EqualFold(hex.EncodeToString(sum[:]), want.ConfigSHA256) {
+		return
+	}
+	s.logf("drift: config on disk differs from the version desired.json was written for: unapplied edits, or a change applied without writing desired.json; run adhibp apply")
+	s.driftAlert(st, now, driftDesiredStale)
 }
 
 // driftReader opens the directory exactly as syncJob does (dc.prefer, then

@@ -605,6 +605,7 @@ per-row codes, `rows` (the rows concerned):
 |---|---|
 | `desired_missing` | `state\desired.json` does not exist (run `apply`). |
 | `desired_unreadable` | `desired.json` could not be read or parsed. |
+| `desired_stale` | `adhibp.yaml` on disk differs from the version `desired.json` was written for: unapplied edits, or a change applied without writing `desired.json`. Run `adhibp apply`. The check still runs against `desired.json`. |
 | `directory_unavailable` | No DC could be reached, or the connection cannot read managed objects. Open findings stay open; nothing is cleared. |
 | `not_readable` | The sync identity may not read these rows (access denied). |
 | `state_unreadable` | `state\sync\drift.json` was unreadable; the check starts from an empty state. |

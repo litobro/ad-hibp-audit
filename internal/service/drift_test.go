@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strings"
@@ -439,5 +441,44 @@ func TestDigestHidesValuesWhenNamesHidden(t *testing.T) {
 		if leaked := strings.Contains(got, "9999"); (mode == "plain") != leaked || (mode != "plain") != hidden {
 			t.Fatalf("%s: %s", mode, got)
 		}
+	}
+}
+
+// adhibp.yaml on disk differs from the version desired.json was written
+// for: one 1402 desired_stale per day, and the comparison still runs.
+func TestDriftJobDesiredStale(t *testing.T) {
+	e := newDriftEnv(t)
+	cfg := []byte("domains: []\n")
+	if err := os.WriteFile(e.svc.Paths.Config(), cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(cfg)
+	e.want.ConfigSHA256 = hex.EncodeToString(sum[:])
+	e.writeDesired(t)
+	if err := e.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.bus.byID(events.EvDriftFailed)); n != 0 {
+		t.Fatalf("1402 with a matching config: %+v", e.bus.evs)
+	}
+	if err := os.WriteFile(e.svc.Paths.Config(), []byte("domains: [] # edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.setMinLength(12)
+	for i := 0; i < 24; i++ {
+		if err := e.run(t); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := e.bus.byID(events.EvDriftFailed)
+	if len(f) != 1 || f[0].Fields["detail"] != "desired_stale" || len(f[0].Fields) != 1 {
+		t.Fatalf("1402s: %+v", f)
+	}
+	if len(e.bus.byID(events.EvDriftDetected)) != 1 {
+		t.Fatalf("comparison did not run: %+v", e.bus.evs)
+	}
+	_ = e.run(t)
+	if n := len(e.bus.byID(events.EvDriftFailed)); n != 2 {
+		t.Fatalf("after 24 h: %d 1402s", n)
 	}
 }
