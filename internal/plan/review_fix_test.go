@@ -61,3 +61,40 @@ func TestGuardsSkipScopeOnlyGroup(t *testing.T) {
 		t.Fatalf("drift on a scope-only group: %+v %+v", f, errs)
 	}
 }
+
+// I5: an include OU spelled differently in the config than in AD (an
+// escaped comma as \2C, a space after a comma) is one revoke target, and
+// the ACEs wanted on it are never revoked.
+func TestRevokeMatchesTargetsByGUID(t *testing.T) {
+	e := newEnv(t)
+	adDN := `OU=Staff\, East,` + domainDN
+	cfgDN := `OU=Staff\2C East,DC=corp, DC=contoso,DC=com`
+	e.ad.AddOU(adDN)
+	e.ad.AddUser(ad.User{GUID: userGUID(9), SAM: "carol", DN: "CN=carol," + adDN, Enabled: true})
+	b, _ := os.ReadFile(e.cfgPath)
+	cfg := strings.Replace(string(b), `include: [ { ou: "OU=Staff,DC=corp,DC=contoso,DC=com" } ]`,
+		`include: [ { ou: "OU=Staff,DC=corp,DC=contoso,DC=com" }, { ou: '`+cfgDN+`' } ]`, 1)
+	if cfg == string(b) {
+		t.Fatal("config not edited")
+	}
+	os.WriteFile(e.cfgPath, []byte(cfg), 0o600)
+	e.load(t)
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	p := e.build(t)
+	if len(p.Changes) != 0 {
+		t.Fatalf("plan after apply:\n%s", render(p))
+	}
+	_, df := e.differ(t)
+	g, _ := e.ad.GUIDOf(context.Background(), adDN)
+	n := 0
+	for _, tg := range df.targets {
+		if tg.GUID == g {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("OU is %d revoke targets: %+v", n, df.targets)
+	}
+}

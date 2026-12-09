@@ -1425,8 +1425,8 @@ func (df *differ) describeService(s ServiceSpec) string {
 func dnKey(dn string) string { return strings.ToLower(strings.Join(splitDN(dn), ",")) }
 
 // revokeTarget is an object whose DACL plan reads for adhibp ACEs the
-// config no longer calls for. GUID is zero only for an object found by DN
-// alone (a legacy KindACE row without a GUID).
+// config no longer calls for, by its objectGUID (a legacy KindACE row
+// without a GUID is resolved by the DN in its name).
 type revokeTarget struct {
 	DN, Name string
 	GUID     ad.GUID
@@ -1441,10 +1441,12 @@ type revokeTarget struct {
 // skipped with a warning; a KindACE row whose object no longer exists is
 // returned in gone, for plan to forget.
 func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin) (out []revokeTarget, gone []state.Object, err error) {
-	seen := map[string]bool{}
+	// Targets are one per object: keyed by objectGUID, never by DN (a
+	// config DN may be spelled otherwise than AD spells it).
+	seen := map[ad.GUID]bool{}
 	add := func(dn, name string, g ad.GUID) {
-		if k := dnKey(dn); !seen[k] {
-			seen[k] = true
+		if !seen[g] {
+			seen[g] = true
 			out = append(out, revokeTarget{DN: dn, Name: name, GUID: g})
 		}
 	}
@@ -1500,16 +1502,14 @@ func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin
 				m.warn("registered ACE %q has no objectGUID and cannot be parsed: its target is not checked for revocation", o.Name)
 				continue
 			}
-			if seen[dnKey(dn)] {
-				continue
-			}
-			if _, err := d.GUIDOf(ctx, dn); errors.Is(err, ad.ErrNotFound) {
+			g, err := d.GUIDOf(ctx, dn)
+			if errors.Is(err, ad.ErrNotFound) {
 				gone = append(gone, o)
 				continue
 			} else if err != nil {
 				return nil, nil, fmt.Errorf("plan: %s: %w", dn, err)
 			}
-			add(dn, dn, ad.GUID{})
+			add(dn, dn, g)
 			continue
 		}
 		dn, err := d.ResolveGUID(ctx, o.GUID)
@@ -1562,12 +1562,28 @@ func (df *differ) revokes() error {
 	if len(sams) == 0 {
 		return nil
 	}
-	wanted := map[string][]ad.ACE{} // dnKey → wanted ACEs with SIDs
+	// Wanted ACEs by the objectGUID of their target: config DNs are
+	// resolved once, so a target matches whatever its DN spelling.
+	wanted := map[ad.GUID][]ad.ACE{}
+	guids := map[string]ad.GUID{}
 	for _, a := range WantedACEs(df.m) {
-		if sid := df.sids[strings.ToLower(a.Trustee)]; sid != "" && a.TargetDN != "" {
-			k := dnKey(a.TargetDN)
-			wanted[k] = append(wanted[k], a.ace(sid))
+		sid := df.sids[strings.ToLower(a.Trustee)]
+		if sid == "" || a.TargetDN == "" || df.pending[strings.ToLower(a.TargetDN)] {
+			continue
 		}
+		g, ok := guids[a.TargetDN]
+		if !ok {
+			var err error
+			g, err = df.d.GUIDOf(df.ctx, a.TargetDN)
+			if errors.Is(err, ad.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("plan: %s: %w", a.TargetDN, err)
+			}
+			guids[a.TargetDN] = g
+		}
+		wanted[g] = append(wanted[g], a.ace(sid))
 	}
 	for _, t := range ts {
 		sd, err := df.d.ReadSD(df.ctx, t.DN)
@@ -1611,7 +1627,7 @@ func (df *differ) revokes() error {
 			default:
 				continue
 			}
-			for _, w := range wanted[dnKey(t.DN)] {
+			for _, w := range wanted[t.GUID] {
 				if e.Equal(w) {
 					continue next
 				}

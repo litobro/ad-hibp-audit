@@ -85,7 +85,7 @@ func (f *FakeAdmin) AddOU(dn string) GUID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	g := f.newGUID()
-	f.ous[strings.ToLower(dn)] = fakeOU{dn, g}
+	f.ous[CanonicalDN(dn)] = fakeOU{dn, g}
 	return g
 }
 
@@ -94,7 +94,7 @@ func (f *FakeAdmin) AddOU(dn string) GUID {
 func (f *FakeAdmin) RemoveOU(dn string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.ous, strings.ToLower(dn))
+	delete(f.ous, CanonicalDN(dn))
 }
 
 // AddGroupNamed creates a group (CN = sAMAccountName = name) under parent
@@ -136,7 +136,7 @@ func (f *FakeAdmin) AddPSO(name string, s PSOSettings, appliesTo ...string) GUID
 func (f *FakeAdmin) addPSO(name string, s PSOSettings, appliesTo []string) GUID {
 	dn := "CN=" + name + "," + PSOContainer(f.domainDN)
 	p := &PSOInfo{GUID: f.newGUID(), DN: dn, Name: name, Settings: s, AppliesTo: slices.Clone(appliesTo)}
-	f.psos[strings.ToLower(dn)] = p
+	f.psos[CanonicalDN(dn)] = p
 	return p.GUID
 }
 
@@ -160,14 +160,14 @@ func (f *FakeAdmin) SetKDSKeys(k ...KDSKey) { f.mu.Lock(); f.kds = k; f.mu.Unloc
 func (f *FakeAdmin) SetProtected(dn string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.protected[strings.ToLower(dn)] = true
+	f.protected[CanonicalDN(dn)] = true
 }
 
 // SetSD stores a security descriptor for dn.
 func (f *FakeAdmin) SetSD(dn string, sd *SecurityDescriptor) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sds[strings.ToLower(dn)] = sd
+	f.sds[CanonicalDN(dn)] = sd
 }
 
 // Touch simulates an out-of-band change to the object.
@@ -185,7 +185,7 @@ func (f *FakeAdmin) Server() string { f.mu.Lock(); defer f.mu.Unlock(); return f
 // SetAdminCount marks a group as protected by AdminSDHolder.
 func (f *FakeAdmin) SetAdminCount(dn string) {
 	f.mu.Lock()
-	f.adminCnt[strings.ToLower(dn)] = true
+	f.adminCnt[CanonicalDN(dn)] = true
 	f.mu.Unlock()
 }
 
@@ -228,7 +228,7 @@ func (f *FakeAdmin) ReadGroup(ctx context.Context, dn string) (GroupInfo, error)
 	if !ok {
 		return GroupInfo{}, fmt.Errorf("fake: no SID for %s", dn)
 	}
-	return GroupInfo{SID: sid, AdminCount: f.adminCnt[strings.ToLower(dn)]}, nil
+	return GroupInfo{SID: sid, AdminCount: f.adminCnt[CanonicalDN(dn)]}, nil
 }
 
 func cnOfDN(dn string) string {
@@ -289,7 +289,7 @@ func (f *FakeAdmin) SetGMSARetrievers(_ context.Context, dn string, sids []strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, g := range f.gmsas {
-		if strings.EqualFold(g.DN, dn) {
+		if CanonicalDN(g.DN) == CanonicalDN(dn) {
 			g.Retrievers = slices.Clone(sids)
 			delete(f.inexact, strings.ToLower(g.SAM))
 			delete(f.noMembership, strings.ToLower(g.SAM))
@@ -341,7 +341,7 @@ func (f *FakeAdmin) CreatePSO(_ context.Context, name string, s PSOSettings, app
 func (f *FakeAdmin) UpdatePSO(_ context.Context, dn string, s PSOSettings) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p, ok := f.psos[strings.ToLower(dn)]
+	p, ok := f.psos[CanonicalDN(dn)]
 	if !ok {
 		return ErrNotFound
 	}
@@ -354,12 +354,12 @@ func (f *FakeAdmin) UpdatePSO(_ context.Context, dn string, s PSOSettings) error
 func (f *FakeAdmin) LinkPSO(_ context.Context, psoDN, groupDN string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p, ok := f.psos[strings.ToLower(psoDN)]
+	p, ok := f.psos[CanonicalDN(psoDN)]
 	if !ok {
 		return ErrNotFound
 	}
 	for _, a := range p.AppliesTo {
-		if strings.EqualFold(a, groupDN) {
+		if CanonicalDN(a) == CanonicalDN(groupDN) {
 			return nil
 		}
 	}
@@ -375,11 +375,11 @@ func (f *FakeAdmin) ReadSD(_ context.Context, dn string) (*SecurityDescriptor, e
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	sd, ok := f.sds[strings.ToLower(dn)]
+	sd, ok := f.sds[CanonicalDN(dn)]
 	if !ok {
 		sd = &SecurityDescriptor{Control: SEDACLAutoInherited, Owner: "S-1-5-32-544", DACL: &ACL{Revision: aclRevisionDS}}
 	}
-	if f.protected[strings.ToLower(dn)] {
+	if f.protected[CanonicalDN(dn)] {
 		sd.Control |= SEDACLProtected
 	}
 	b, err := sd.Marshal()
@@ -405,10 +405,10 @@ func (f *FakeAdmin) WriteDACL(_ context.Context, dn string, sd *SecurityDescript
 	}
 	c, _ := ParseSD(b)
 	c.Owner, c.Group = "S-1-5-32-544", ""
-	if old, ok := f.sds[strings.ToLower(dn)]; ok {
+	if old, ok := f.sds[CanonicalDN(dn)]; ok {
 		c.Owner, c.Group = old.Owner, old.Group
 	}
-	f.sds[strings.ToLower(dn)] = c
+	f.sds[CanonicalDN(dn)] = c
 	f.changed[g]++
 	f.AdminCalls = append(f.AdminCalls, "write-dacl:"+dn)
 	return nil
@@ -418,7 +418,7 @@ func (f *FakeAdmin) ProtectedUnder(_ context.Context, baseDN string) ([]string, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
-	base := strings.ToLower(baseDN)
+	base := CanonicalDN(baseDN)
 	for dn := range f.protected {
 		if dn == base || strings.HasSuffix(dn, ","+base) {
 			out = append(out, dn)
@@ -472,7 +472,7 @@ func (f *FakeAdmin) GUIDOf(ctx context.Context, dn string) (GUID, error) {
 
 func (f *FakeAdmin) guidOf(dn string) (GUID, error) {
 	f.mu.Lock()
-	l := strings.ToLower(dn)
+	l := CanonicalDN(dn)
 	if o, ok := f.ous[l]; ok {
 		f.mu.Unlock()
 		return o.guid, nil
@@ -482,7 +482,7 @@ func (f *FakeAdmin) guidOf(dn string) (GUID, error) {
 		return p.GUID, nil
 	}
 	for _, x := range f.gmsas {
-		if strings.EqualFold(x.DN, dn) {
+		if CanonicalDN(x.DN) == CanonicalDN(dn) {
 			f.mu.Unlock()
 			return x.GUID, nil
 		}
@@ -510,7 +510,7 @@ func (f *FakeAdmin) SetPSO(g GUID, p PSOInfo) {
 	}
 	p.GUID = g
 	c := p
-	f.psos[strings.ToLower(p.DN)] = &c
+	f.psos[CanonicalDN(p.DN)] = &c
 }
 
 // SetSDByGUID stores the descriptor ReadSDByGUID returns for g, when the
@@ -627,7 +627,7 @@ func (f *FakeAdmin) readGMSAState(ctx context.Context, g GUID, absentIsEmpty boo
 // gmsaByDN returns the gMSA with this DN; the caller holds f.mu.
 func (f *FakeAdmin) gmsaByDN(dn string) *GMSAInfo {
 	for _, g := range f.gmsas {
-		if strings.EqualFold(g.DN, dn) {
+		if CanonicalDN(g.DN) == CanonicalDN(dn) {
 			return g
 		}
 	}
@@ -649,7 +649,7 @@ func (f *FakeAdmin) SetOwner(ctx context.Context, dn, sid string) error {
 	if err := f.fail("SetOwner"); err != nil {
 		return err
 	}
-	f.sds[strings.ToLower(dn)] = sd
+	f.sds[CanonicalDN(dn)] = sd
 	f.changed[g]++
 	f.AdminCalls = append(f.AdminCalls, "set-owner:"+dn)
 	return nil

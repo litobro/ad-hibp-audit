@@ -57,7 +57,7 @@ func (f *Fake) AddGroup(dn string) GUID {
 	g[0], g[1] = 0xF0, f.nextGroupID
 	gr := &fakeGroup{guid: g, dn: dn}
 	gr.rid, gr.builtin = wellKnownRID(dn)
-	f.groups[strings.ToLower(dn)] = gr
+	f.groups[CanonicalDN(dn)] = gr
 	return g
 }
 
@@ -67,7 +67,7 @@ func (f *Fake) AddGroupRID(dn string, builtin bool, rid uint32) GUID {
 	g := f.AddGroup(dn)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr := f.groups[strings.ToLower(dn)]
+	gr := f.groups[CanonicalDN(dn)]
 	gr.rid, gr.builtin = rid, builtin
 	return g
 }
@@ -107,7 +107,7 @@ func (f *Fake) AddOU(dn string) GUID {
 	defer f.mu.Unlock()
 	var g GUID
 	g[0], g[1] = 0xE0, byte(len(f.ous)+1)
-	f.ous[strings.ToLower(dn)] = g
+	f.ous[CanonicalDN(dn)] = g
 	return g
 }
 
@@ -115,7 +115,7 @@ func (f *Fake) AddOU(dn string) GUID {
 func (f *Fake) AddMember(groupDN string, member GUID) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr := f.groups[strings.ToLower(groupDN)]
+	gr := f.groups[CanonicalDN(groupDN)]
 	gr.members = append(gr.members, member)
 }
 
@@ -195,14 +195,14 @@ func (f *Fake) GUIDOf(_ context.Context, dn string) (GUID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, u := range f.users {
-		if strings.EqualFold(u.DN, dn) {
+		if CanonicalDN(u.DN) == CanonicalDN(dn) {
 			return u.GUID, nil
 		}
 	}
-	if gr, ok := f.groups[strings.ToLower(dn)]; ok {
+	if gr, ok := f.groups[CanonicalDN(dn)]; ok {
 		return gr.guid, nil
 	}
-	if g, ok := f.ous[strings.ToLower(dn)]; ok {
+	if g, ok := f.ous[CanonicalDN(dn)]; ok {
 		return g, nil
 	}
 	return GUID{}, ErrNotFound
@@ -213,7 +213,7 @@ func (f *Fake) SearchUsers(_ context.Context, baseDN, _ string, enabledOnly bool
 	defer f.mu.Unlock()
 	var out []User
 	for _, u := range f.users {
-		if !strings.HasSuffix(strings.ToLower(u.DN), strings.ToLower(baseDN)) || (enabledOnly && !u.Enabled) {
+		if !strings.HasSuffix(CanonicalDN(u.DN), CanonicalDN(baseDN)) || (enabledOnly && !u.Enabled) {
 			continue
 		}
 		out = append(out, *u)
@@ -228,7 +228,7 @@ func (f *Fake) SearchUsers(_ context.Context, baseDN, _ string, enabledOnly bool
 func (f *Fake) InChainUsers(_ context.Context, groupDN string) ([]User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	root, ok := f.groups[strings.ToLower(groupDN)]
+	root, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -267,7 +267,7 @@ func sortUsers(u []User) { sort.Slice(u, func(i, j int) bool { return u[i].SAM <
 func (f *Fake) DirectMembers(_ context.Context, groupDN string) ([]GUID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr, ok := f.groups[strings.ToLower(groupDN)]
+	gr, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -280,7 +280,7 @@ func (f *Fake) DirectMembers(_ context.Context, groupDN string) ([]GUID, error) 
 func (f *Fake) AddMembers(_ context.Context, groupDN string, users []GUID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr, ok := f.groups[strings.ToLower(groupDN)]
+	gr, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return ErrNotFound
 	}
@@ -304,7 +304,7 @@ func (f *Fake) AddMembers(_ context.Context, groupDN string, users []GUID) error
 func (f *Fake) RemoveMembers(_ context.Context, groupDN string, users []GUID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	gr, ok := f.groups[strings.ToLower(groupDN)]
+	gr, ok := f.groups[CanonicalDN(groupDN)]
 	if !ok {
 		return ErrNotFound
 	}
