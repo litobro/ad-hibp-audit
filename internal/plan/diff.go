@@ -1645,29 +1645,33 @@ func (df *differ) aceRow(t revokeTarget, sam string, e ad.ACE) string {
 	return ""
 }
 
-// guards checks each managed group (registry kind group) for a non-tier-0
+// guards checks each managed group (the shadow, baseline and rotate groups
+// of the config, m.Groups: the groups drift compares) for a non-tier-0
 // owner and for explicit ACEs that let a non-tier-0 trustee change its
 // membership, DACL or owner, by the same rules as drift
 // (drift.IsPrivileged, drift.GuardHole). Without Options.RevertGuards each
 // is a warning; with it (drift revert) the owner is set to Domain Admins
 // and each such ACE is removed. An ACE this package cannot parse is always
-// a warning: revert never removes it.
+// a warning: revert never removes it. An audit scope group the config does
+// not manage (registry kind group too, once adopted) is not desired state:
+// it is never checked here, as drift never compares it.
 func (df *differ) guards() error {
 	var da string
-	for _, o := range df.objs {
-		if o.Kind != KindGroup {
-			continue
+	for _, name := range df.m.Groups {
+		g, ok := df.groupGUID[strings.ToLower(name)]
+		if !ok {
+			continue // created by this plan
 		}
-		dn, err := df.d.ResolveGUID(df.ctx, o.GUID)
+		dn, err := df.d.ResolveGUID(df.ctx, g)
 		if errors.Is(err, ad.ErrNotFound) {
 			continue // groups() already said so
 		}
 		if err != nil {
-			return fmt.Errorf("plan: resolve group %s: %w", o.Name, err)
+			return fmt.Errorf("plan: resolve group %s: %w", name, err)
 		}
 		sd, err := df.d.ReadSD(df.ctx, dn)
 		if err != nil {
-			return fmt.Errorf("plan: read security descriptor of group %s: %w", o.Name, err)
+			return fmt.Errorf("plan: read security descriptor of group %s: %w", name, err)
 		}
 		if da == "" {
 			dom, err := df.d.DomainSID(df.ctx)
@@ -1677,7 +1681,7 @@ func (df *differ) guards() error {
 			da = dom + "-512"
 		}
 		syncSID, auditSID := df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)]
-		target := "group " + o.Name
+		target := "group " + name
 		if !drift.IsPrivileged(sd.Owner, da) {
 			owner := sd.Owner
 			if owner == "" {

@@ -102,12 +102,43 @@ func (s *driftSource) desired(ctx context.Context) (drift.Desired, error) {
 
 // compare lists the differences between the latest version and live state.
 func (s *driftSource) compare(ctx context.Context) ([]drift.Finding, []drift.CheckError, error) {
+	_, f, ce, err := s.compareWant(ctx)
+	return f, ce, err
+}
+
+// compareWant is compare that also returns the desired state compared.
+func (s *driftSource) compareWant(ctx context.Context) (drift.Desired, []drift.Finding, []drift.CheckError, error) {
 	want, err := s.desired(ctx)
 	if err != nil {
-		return nil, nil, err
+		return drift.Desired{}, nil, nil, err
 	}
 	f, ce := drift.Compare(ctx, want, ad.AdminReader(s.adm), plan.AdminHostReader(s.host), true)
-	return f, ce, nil
+	return want, f, ce, nil
+}
+
+// revertAliases names the objects a revert change acts on as findings name
+// them: the SID of a logon-right change's account, and the desired name of
+// the PSO a pso change's DN resolves to (a renamed PSO keeps its registry
+// name in findings).
+func (s *driftSource) revertAliases(ctx context.Context, want drift.Desired) func(plan.Change) []string {
+	return func(c plan.Change) []string {
+		switch {
+		case c.Kind == "logon-right":
+			sid, _ := s.adm.SIDOf(ctx, c.Target)
+			return []string{sid}
+		case c.Kind == "pso" && c.Op != nil && c.Op.DN != "":
+			g, err := s.adm.GUIDOf(ctx, c.Op.DN)
+			if err != nil {
+				return nil
+			}
+			for _, p := range want.PSOs {
+				if p.GUID == g {
+					return []string{p.Name}
+				}
+			}
+		}
+		return nil
+	}
 }
 
 const driftUsage = "usage: adhibp drift [revert -m <reason> [--yes]|adopt [<object> <attribute>…|all] -m <reason> [--yes] [--discard-edits]]"
@@ -254,9 +285,19 @@ func (e *env) driftRevert(c *common, yes bool) int {
 	if err != nil {
 		return e.finish(cmd, hintRegistry(err))
 	}
-	findings, errs, err := src.compare(ctx)
+	want, findings, errs, err := src.compareWant(ctx)
 	if err != nil {
 		return e.finish(cmd, err)
+	}
+	// Safety net: revert only fixes drift. A change with no current finding
+	// on its object is outside what drift compares; refuse the whole plan.
+	if bad := unmatchedChanges(p.Changes, findings, src.revertAliases(ctx, want)); len(bad) > 0 {
+		fmt.Fprintln(e.errOut, "drift revert: the revert plan holds changes that match no difference drift reports:")
+		for _, c := range bad {
+			fmt.Fprintf(e.errOut, "  %s %s %s: %s\n", c.Action, c.Kind, c.Target, c.Detail)
+		}
+		fmt.Fprintln(e.errOut, "nothing applied; run adhibp plan to review them and adhibp apply to make them")
+		return 1
 	}
 	if len(p.Changes) == 0 {
 		printWarnings(e.out, p)
@@ -304,6 +345,71 @@ func (e *env) driftRevert(c *common, yes bool) int {
 		return 1 // desiredAfterApply reported its own error
 	}
 	return 0
+}
+
+// revertFindingKinds maps a plan change kind to the finding kinds that
+// can call for it on the same object.
+var revertFindingKinds = map[string][]string{
+	"ace":         {"ace", "group"}, // group: a guard ACE
+	"owner":       {"group"},
+	"pso":         {"pso"},
+	"group":       {"group"},
+	"gmsa":        {"gmsa"},
+	"spn":         {"gmsa"},
+	"service":     {"service"},
+	"path":        {"path"},
+	"logon-right": {"logon-right"},
+	"eventlog":    {"eventsource"},
+}
+
+// revertBookkeeping are the change actions that only record or forget a
+// registry row (no directory or host change).
+var revertBookkeeping = map[string]bool{"forget": true, "register": true}
+
+// revertObject normalises a change target or finding object for matching:
+// "group X", "PSO X" and "Application/X" name the object X.
+func revertObject(s string) string {
+	l := strings.ToLower(s)
+	for _, p := range []string{"group ", "pso ", "application/"} {
+		if strings.HasPrefix(l, p) {
+			return l[len(p):]
+		}
+	}
+	return l
+}
+
+// unmatchedChanges returns the changes of a revert plan that no current
+// finding calls for: a finding of a compatible kind on the same object.
+// aliases (may be nil) gives further names a finding may use for the
+// change's object. Registry-only changes (forget, register) are not
+// checked.
+func unmatchedChanges(changes []plan.Change, findings []drift.Finding, aliases func(plan.Change) []string) []plan.Change {
+	have := map[string]bool{} // kind|object
+	for _, f := range findings {
+		have[f.Kind+"|"+revertObject(f.Object)] = true
+	}
+	var out []plan.Change
+	for _, c := range changes {
+		if revertBookkeeping[c.Action] {
+			continue
+		}
+		objs := []string{revertObject(c.Target)}
+		if aliases != nil {
+			for _, a := range aliases(c) {
+				objs = append(objs, revertObject(a))
+			}
+		}
+		ok := false
+		for _, k := range revertFindingKinds[c.Kind] {
+			for _, obj := range objs {
+				ok = ok || (obj != "" && have[k+"|"+obj])
+			}
+		}
+		if !ok {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // printWarnings prints the plan's warnings as Render does, for the

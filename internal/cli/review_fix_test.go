@@ -1,0 +1,109 @@
+package cli
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
+)
+
+// installedScopeOnly is installedRevert with an extra audit scope group
+// the config does not manage; it carries a non-tier-0 owner and an explicit
+// member-write delegation.
+func installedScopeOnly(t *testing.T) (*harness, string) {
+	t.Helper()
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	h.adm.AddGroupNamed("Tier0-Ops", "CN=Users,"+testDomainDN)
+	raw := string(h.configBytes())
+	k := strings.Index(raw, "scope:\n")
+	line := raw[k+len("scope:\n"):]
+	line = line[:strings.Index(line, "\n")+1] // "<indent>- PSO-Baseline\n"
+	h.editConfig("scope:\n"+line, "scope:\n"+line+strings.Replace(line, "PSO-Baseline", "Tier0-Ops", 1))
+	h.host.Paths[h.root+`\adhibp.yaml`] = plan.FakePath{}
+	if code := h.apply("first install"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	dn := "CN=Tier0-Ops,CN=Users," + testDomainDN
+	help := h.adm.AddPrincipal("HelpDesk")
+	h.addACE(dn, ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.AttrMember, SID: help})
+	sd, _ := h.adm.ReadSD(context.Background(), dn)
+	sd.Owner = help
+	h.adm.SetSD(dn, sd)
+	return h, dn
+}
+
+// C1: drift and drift revert leave an audit-scope-only group alone.
+func TestDriftRevertLeavesScopeOnlyGroup(t *testing.T) {
+	h, dn := installedScopeOnly(t)
+	if code, out := h.drift(); code != 0 || !strings.Contains(out, "0 differences") {
+		t.Fatalf("drift: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 0 || !strings.Contains(out, "nothing to revert") {
+		t.Fatalf("revert: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	sd, _ := h.adm.ReadSD(context.Background(), dn)
+	if sd.Owner == ad.FakeDomainSID+"-512" || len(sd.DACL.ACEs) != 1 {
+		t.Fatalf("scope-only group changed: owner %s, ACEs %+v", sd.Owner, sd.DACL.ACEs)
+	}
+}
+
+// C1 safety net: a revert change no finding calls for is refused.
+func TestUnmatchedChanges(t *testing.T) {
+	findings := []drift.Finding{
+		{Kind: "pso", Object: "PSO-Baseline", Attribute: "min_length"},
+		{Kind: "group", Object: "PSO-Rotate", Attribute: "owner"},
+		{Kind: "group", Object: "PSO-Rotate", Attribute: "guard"},
+		{Kind: "ace", Object: "domain head", Attribute: "extra ace"},
+		{Kind: "logon-right", Object: "S-1-5-21-9", Attribute: "SeServiceLogonRight"},
+	}
+	changes := []plan.Change{
+		{Kind: "pso", Action: "update", Target: "PSO-Baseline"},
+		{Kind: "owner", Action: "set", Target: "group PSO-Rotate"},
+		{Kind: "ace", Action: "remove", Target: "group PSO-Rotate"},
+		{Kind: "ace", Action: "revoke", Target: "domain head"},
+		{Kind: "logon-right", Action: "grant", Target: "gmsa-hibp-sync$"},
+		{Kind: "ace", Action: "forget", Target: "read PSO on CN=x for y"},
+		// Unmatched: a scope-only group, a PSO with nothing drifted.
+		{Kind: "owner", Action: "set", Target: "group Tier0-Ops"},
+		{Kind: "pso", Action: "update", Target: "PSO-Rotate"},
+	}
+	alias := func(c plan.Change) []string {
+		if c.Kind == "logon-right" {
+			return []string{"S-1-5-21-9"}
+		}
+		return nil
+	}
+	got := unmatchedChanges(changes, findings, alias)
+	if len(got) != 2 || got[0].Target != "group Tier0-Ops" || got[1].Target != "PSO-Rotate" {
+		t.Fatalf("unmatched %+v", got)
+	}
+}
+
+// C1 safety net, end to end: a revert plan change with no finding (a
+// service description, which drift does not compare) refuses the revert.
+func TestDriftRevertRefusesUnmatchedChange(t *testing.T) {
+	h, p := driftedPSO(t)
+	for name, s := range h.host.Services {
+		s.Description = "edited by hand"
+		h.host.Services[name] = s
+		break
+	}
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(h.err.String(), "match no difference drift reports") ||
+		!strings.Contains(h.err.String(), "update service ") || !strings.Contains(h.err.String(), "nothing applied") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if got := h.psoByGUID(p.GUID).Settings.MinLength; got != 12 {
+		t.Fatalf("refused revert changed min_length to %d", got)
+	}
+	if len(h.versions()) != 1 {
+		t.Fatal("refused revert recorded a version")
+	}
+}
