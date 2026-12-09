@@ -155,3 +155,13 @@ func TestCompareHostNotReadable(t *testing.T) {
 		t.Fatal()
 	}
 }
+
+func TestComparePathReparsePoint(t *testing.T) {
+	h := hostFake()
+	h.Err = map[string]error{`C:\d\root`: ErrReparsePoint}
+	f, e := runHost(t, h, false)
+	if len(e) != 0 || len(f) != 1 || f[0].Kind != "path" || f[0].Attribute != "reparse point" ||
+		f[0].Expected != "a plain file or folder" || f[0].Found != "reparse point" || !f[0].Hourly {
+		t.Fatalf("%v %v", f, e)
+	}
+}

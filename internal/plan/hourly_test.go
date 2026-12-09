@@ -22,3 +22,9 @@ func TestHourlyReadable(t *testing.T) {
 		}
 	}
 }
+
+func TestHourlyReadableFlagToken(t *testing.T) {
+	if !drift.HourlyReadable("O:BAD:PAI(A;CIOI;FR;;;{sync})") || drift.HourlyReadable("O:BAD:PAI(A;CIIO;FR;;;{sync})") {
+		t.Fatal("flag token parsing")
+	}
+}

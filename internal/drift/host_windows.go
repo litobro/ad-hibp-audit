@@ -79,13 +79,38 @@ func (syncReader) Service(name string) (ServiceWant, error) {
 }
 
 func (syncReader) PathSDDL(path string) (string, error) {
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	// Open the path itself: a reparse point is not followed.
+	hd, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	switch {
 	case errors.Is(err, windows.ERROR_FILE_NOT_FOUND), errors.Is(err, windows.ERROR_PATH_NOT_FOUND):
 		return "", os.ErrNotExist
 	case denied(err):
 		return "", ad.ErrNotReadable
 	case err != nil:
+		return "", err
+	}
+	defer windows.CloseHandle(hd)
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(hd, &fi); err != nil {
+		if denied(err) {
+			return "", ad.ErrNotReadable
+		}
+		return "", err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return "", ErrReparsePoint
+	}
+	sd, err := windows.GetSecurityInfo(hd, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if denied(err) {
+		return "", ad.ErrNotReadable
+	}
+	if err != nil {
 		return "", err
 	}
 	n, err := NormalizeSD(SDBytes(sd), true)

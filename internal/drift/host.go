@@ -15,6 +15,10 @@ const (
 	attrLogonRight = "log on as a service"
 )
 
+// ErrReparsePoint is returned by a HostReader for a path that is a symlink,
+// junction or other reparse point: its ACL is not read, Compare reports it.
+var ErrReparsePoint = errors.New("drift: path is a reparse point")
+
 // notReadable reports whether a host read was refused (access denied).
 func notReadable(err error) bool {
 	return errors.Is(err, ad.ErrNotReadable) || errors.Is(err, fs.ErrPermission)
@@ -114,6 +118,9 @@ func (c *comparer) path(h HostReader, w PathWant) {
 	case errors.Is(err, os.ErrNotExist):
 		c.addHost(Finding{Object: w.Path, Attribute: "exists", Expected: "present", Found: "missing", Kind: "path"}, w.Hourly)
 		return
+	case errors.Is(err, ErrReparsePoint):
+		c.addHost(Finding{Object: w.Path, Attribute: "reparse point", Expected: "a plain file or folder", Found: "reparse point", Kind: "path"}, w.Hourly)
+		return
 	case err != nil:
 		c.hostErr("path "+w.Path+" acl", err)
 		return
@@ -145,7 +152,7 @@ func HourlyReadable(sddlTemplate string) bool {
 		}
 		f := strings.Split(rest[open+1:open+end], ";")
 		rest = rest[open+end+1:]
-		if len(f) < 6 || f[0] != "A" || f[5] != "{sync}" || strings.Contains(f[1], "IO") {
+		if len(f) < 6 || f[0] != "A" || f[5] != "{sync}" || hasFlag(f[1], "IO") {
 			continue
 		}
 		if sddlMask(f[2])&0x20000 != 0 {
@@ -218,4 +225,15 @@ func (f *FakeHostReader) EventSourceExists(name string) (bool, error) {
 		return false, err
 	}
 	return f.Sources[name], nil
+}
+
+// hasFlag reports whether the SDDL ACE flags field holds the two-character
+// token flag.
+func hasFlag(flags, flag string) bool {
+	for i := 0; i+2 <= len(flags); i += 2 {
+		if flags[i:i+2] == flag {
+			return true
+		}
+	}
+	return false
 }
