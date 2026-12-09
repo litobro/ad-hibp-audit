@@ -54,10 +54,6 @@ type ObjectReader interface {
 	ReadSDByGUID(ctx context.Context, g GUID) (*SecurityDescriptor, error)
 	ReadGroupAttrs(ctx context.Context, g GUID) (GroupAttrs, error)
 	ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error)
-	// Visible reads g at base scope with no attribute but objectGUID: nil
-	// when the bound identity sees the object, ErrNotFound when it does not
-	// (deleted, or hidden by missing List Contents on its parent).
-	Visible(ctx context.Context, g GUID) error
 }
 
 var _ ObjectReader = (*ldapDir)(nil)
@@ -220,11 +216,6 @@ func (d *ldapDir) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) {
 		p.AppliesToGUIDs = append(p.AppliesToGUIDs, ag)
 	}
 	return p, nil
-}
-
-func (d *ldapDir) Visible(ctx context.Context, g GUID) error {
-	_, err := d.byGUID(ctx, g, []string{"objectGUID"})
-	return err
 }
 
 func (d *ldapDir) ReadSDByGUID(ctx context.Context, g GUID) (*SecurityDescriptor, error) {

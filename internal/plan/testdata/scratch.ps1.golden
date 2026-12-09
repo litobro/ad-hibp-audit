@@ -373,7 +373,7 @@ Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRh
 Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZXIsQ049U3lzdGVtLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Mask 131220 -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
 
 # --- 36. grant ace Password Settings Container [DA]
-Add-AdhibpAce -Path (D 'Q049UGFzc3dvcmQgU2V0dGluZ3MgQ29udGFpbmVyLENOPVN5c3RlbSxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Mask 4 -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
+Add-AdhibpAce -Path (D 'Q049UGFzc3dvcmQgU2V0dGluZ3MgQ29udGFpbmVyLENOPVN5c3RlbSxEQz1jb3JwLERDPWNvbnRvc28sREM9Y29t') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Mask 131076 -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
 
 # --- 37. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {

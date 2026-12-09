@@ -675,33 +675,46 @@ func TestCompareTargetMissing(t *testing.T) {
 	}
 }
 
-// I1b: a PSO the sync identity cannot find is a not_readable row unless it
-// can see the Password Settings Container itself; then it is missing.
-func TestComparePSONotFoundNeedsVisibleContainer(t *testing.T) {
+// N2: a PSO the sync identity cannot find is missing only when the
+// Password Settings Container still holds its List Contents grant; without
+// the grant the PSO rows are not_readable and the grant is reported missing.
+func pscFixture(withGrant bool) (*ad.Fake, Desired) {
 	f, d := fixture()
-	psc := f.AddOU("CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com")
+	psc := ad.GUID{0x50}
+	list := ad.ACE{Type: ad.AceAccessAllowed, Mask: 0x20004, SID: syncSID}
+	sd := sdWith(daSID, ad.ACE{Type: ad.AceAccessAllowed, Mask: fullControl, SID: daSID})
+	if withGrant {
+		sd.DACL.ACEs = append(sd.DACL.ACEs, list)
+	}
+	f.SetSD(psc, sd)
 	d.PSOContainer = psc
+	d.Targets = append(d.Targets, TargetWant{GUID: psc, Name: "Password Settings Container", ACEs: []string{list.SDDL()}})
 	gone := ad.GUID{0x77}
-	d.PSOs = append(d.PSOs, PSOWant{GUID: gone, Name: "PSO-Rotate", Settings: baseline})
+	d.PSOs = append(d.PSOs, PSOWant{Role: "rotate", GUID: gone, Name: "PSO-Rotate", Settings: baseline})
 	d.Targets = append(d.Targets, TargetWant{GUID: gone, Name: "PSO PSO-Rotate", ACEs: []string{acePSORead.SDDL()}})
+	return f, d
+}
 
-	f.HideObject(psc)
+func TestComparePSONotFoundWithContainerGrantIsMissing(t *testing.T) {
+	f, d := pscFixture(true)
+	got := one(t, f, d)
+	if got.Key != "pso|PSO-Rotate|exists" || got.Found != "missing" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestComparePSONotFoundWithoutContainerGrantIsNotReadable(t *testing.T) {
+	f, d := pscFixture(false)
 	fs, errs := run(t, f, d)
+	if len(fs) != 1 || fs[0].Attribute != "ace" || fs[0].Object != "Password Settings Container" || fs[0].Found != "missing" {
+		t.Fatalf("findings %+v", fs)
+	}
 	want := []CheckError{
 		{Row: "ace PSO PSO-Rotate security_descriptor", Detail: "not_readable"},
 		{Row: "pso PSO-Rotate exists", Detail: "not_readable"},
 	}
-	if len(fs) != 0 || !reflect.DeepEqual(errs, want) {
-		t.Fatalf("container hidden: findings %+v errors %+v", fs, errs)
-	}
-
-	f2, d2 := fixture()
-	psc2 := f2.AddOU("CN=Password Settings Container,CN=System,DC=corp,DC=contoso,DC=com")
-	d2.PSOContainer = psc2
-	d2.PSOs = append(d2.PSOs, PSOWant{GUID: gone, Name: "PSO-Rotate", Settings: baseline})
-	got := one(t, f2, d2)
-	if got.Key != "pso|PSO-Rotate|exists" || got.Found != "missing" {
-		t.Fatalf("container visible: %+v", got)
+	if !reflect.DeepEqual(errs, want) {
+		t.Fatalf("errors %+v", errs)
 	}
 }
 

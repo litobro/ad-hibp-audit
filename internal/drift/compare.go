@@ -191,6 +191,36 @@ func (c *comparer) readErr(g ad.GUID, kind, name, attr string, err error) bool {
 	return true
 }
 
+// containerGranted reports whether the Password Settings Container's DACL
+// holds, as explicit ACEs, every ACE desired state wants there (the sync
+// identity's List Contents and Read Control).
+func (c *comparer) containerGranted() (bool, error) {
+	sd, err := c.readSD(c.want.PSOContainer)
+	if err != nil {
+		return false, err
+	}
+	if sd.DACL == nil {
+		return true, nil // a NULL DACL grants everything; the target row reports it
+	}
+	have := map[string]bool{}
+	for _, e := range sd.DACL.ACEs {
+		if e.Raw == nil && e.Flags&ad.AceInherited == 0 {
+			have[aceKey(e)] = true
+		}
+	}
+	for _, t := range c.want.Targets {
+		if t.GUID != c.want.PSOContainer {
+			continue
+		}
+		for _, a := range t.ACEs {
+			if !have[strings.ToUpper(a)] {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 func (c *comparer) readSD(g ad.GUID) (*ad.SecurityDescriptor, error) {
 	if r, ok := c.sds[g]; ok {
 		return r.sd, r.err
@@ -205,15 +235,16 @@ func (c *comparer) pso(w PSOWant) {
 	if errors.Is(err, ad.ErrNotFound) && !c.seen[w.GUID] && c.want.PSOContainer != (ad.GUID{}) {
 		// Not found may mean not visible: without List Contents on the
 		// Password Settings Container the sync identity sees no PSO there.
-		// It is a missing PSO only when the container itself is visible.
-		switch cerr := c.r.Visible(c.ctx, c.want.PSOContainer); {
-		case errors.Is(cerr, ad.ErrNotFound) || errors.Is(cerr, ad.ErrNotReadable):
+		// It is a missing PSO only while the container still holds that
+		// grant; otherwise its rows cannot be checked (and the container's
+		// own row reports the grant missing).
+		if granted, gerr := c.containerGranted(); !granted {
+			detail := DetailNotReadable
+			if gerr != nil && !errors.Is(gerr, ad.ErrNotFound) && !errors.Is(gerr, ad.ErrNotReadable) {
+				detail = gerr.Error()
+			}
 			c.invisible[w.GUID] = true
-			c.errs = append(c.errs, CheckError{Row: "pso " + w.Name + " exists", Detail: DetailNotReadable})
-			return
-		case cerr != nil:
-			c.invisible[w.GUID] = true
-			c.errs = append(c.errs, CheckError{Row: "pso " + w.Name + " exists", Detail: cerr.Error()})
+			c.errs = append(c.errs, CheckError{Row: "pso " + w.Name + " exists", Detail: detail})
 			return
 		}
 	}

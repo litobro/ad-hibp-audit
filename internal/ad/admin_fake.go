@@ -644,17 +644,6 @@ func (f *FakeAdmin) MoveGroup(dn, newParent string) string {
 	return newDN
 }
 
-// Visible also knows gMSAs, PSOs and OUs.
-func (f *FakeAdmin) Visible(ctx context.Context, g GUID) error {
-	if f.hiddenAttr(g, hiddenObject) != "" {
-		return ErrNotFound
-	}
-	if _, err := f.ResolveGUID(ctx, g); err == nil {
-		return nil
-	}
-	return f.Fake.Visible(ctx, g)
-}
-
 func (f *FakeAdmin) ReadSDByGUID(ctx context.Context, g GUID) (*SecurityDescriptor, error) {
 	dn, err := f.ResolveGUID(ctx, g)
 	if err != nil {

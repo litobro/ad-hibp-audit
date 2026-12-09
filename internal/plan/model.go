@@ -178,7 +178,9 @@ const (
 	rightReadPSO           = "read PSO"
 	// rightListPSOContainer lets the sync gMSA see the PSOs in the
 	// Password Settings Container (object visibility needs List Contents on
-	// the parent; hardened domains remove the default list access).
+	// the parent; hardened domains remove the default list access) and read
+	// the container's DACL (Read Control), so the hourly check can tell a
+	// deleted PSO from one it cannot see.
 	rightListPSOContainer = "list PSO container"
 	// rightUnexpirePassword was granted on the domain head by early v2
 	// builds; Reset Password on the include OUs replaced it.
@@ -192,7 +194,7 @@ var rightCatalog = map[string]ACESpec{
 	rightWritePwdLastSet:   {Right: rightWritePwdLastSet, Mask: ad.RightDSWriteProperty, ObjectType: ad.AttrPwdLastSet, InheritUsers: true},
 	rightResetPassword:     {Right: rightResetPassword, Mask: ad.RightDSControlAccess, ObjectType: ad.RightResetPassword, InheritUsers: true},
 	rightReadPSO:           {Right: rightReadPSO, Mask: ad.RightGenericRead},
-	rightListPSOContainer:  {Right: rightListPSOContainer, Mask: ad.RightDSListChildren},
+	rightListPSOContainer:  {Right: rightListPSOContainer, Mask: ad.RightDSListChildren | ad.RightReadControl},
 	rightUnexpirePassword:  {Right: rightUnexpirePassword, Mask: ad.RightDSControlAccess, ObjectType: ad.MustGUID("ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501")},
 }
 
@@ -207,8 +209,8 @@ func grant(right, targetDN, targetName, trustee string) ACESpec {
 // audit gMSA's replication rights on the domain head, member write on the
 // shadow groups (sync) and the rotate group (audit), pwdLastSet write and
 // Reset Password inherited to users of each pwdLastSet target (audit), and
-// read on each managed PSO and List Contents on the Password Settings
-// Container (sync, for the hourly drift check). It is the one
+// read on each managed PSO and List Contents plus Read Control on the
+// Password Settings Container (sync, for the hourly drift check). It is the one
 // source for grant, revoke and the desired state. Group and PSO DNs are
 // those the plan found or will create.
 func WantedACEs(m *model) []ACESpec {

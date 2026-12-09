@@ -500,38 +500,6 @@ func (f *Fake) guidOfLocked(dn string) GUID {
 	return GUID{}
 }
 
-// hiddenObject is the Hide attribute that makes an object invisible to
-// Visible (as to an identity without List Contents on its parent).
-const hiddenObject = "(object)"
-
-// HideObject makes Visible report g as not found.
-func (f *Fake) HideObject(g GUID) { f.Hide(g, hiddenObject) }
-
-// Visible reports whether g is an object of this fake that is not hidden.
-func (f *Fake) Visible(_ context.Context, g GUID) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.rd.hiddenOf(g, hiddenObject) != "" {
-		return ErrNotFound
-	}
-	_, u := f.users[g]
-	_, p := f.rd.psos[g]
-	_, sd := f.rd.sds[g]
-	_, ga := f.rd.groups[g]
-	_, gm := f.rd.gmsas[g]
-	found := u || p || sd || ga || gm
-	for _, gr := range f.groups {
-		found = found || gr.guid == g
-	}
-	for _, og := range f.ous {
-		found = found || og == g
-	}
-	if !found {
-		return ErrNotFound
-	}
-	return nil
-}
-
 func (f *Fake) ReadSDByGUID(_ context.Context, g GUID) (*SecurityDescriptor, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

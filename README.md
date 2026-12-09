@@ -70,7 +70,7 @@ controls the host, or controls the audit service's gMSA, can do the same.
 |---|---|
 | **Sync gMSA** (default `gmsa-hibp-sync`) | Password retrievable by the host's computer account. Write `member` on the shadow (baseline) groups. Start and query status of the `adhibp-audit` service. Default read access elsewhere. |
 | **Audit gMSA** (default `gmsa-hibp-aud`) | Password retrievable by the host's computer account and by itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the rotate group. Write the `pwdLastSet` property and *Reset Password* on user objects in the audit scope's OUs (inherited ACEs): a flag restarts the password clock by writing `pwdLastSet = 0` then `-1` (a lone `-1` on a password that is not expired is ignored), and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user. The audit never sets a password. A `-1` that fails for any reason other than access denied is retried once. If the `-1` is refused, or fails twice, the password is left expired (must change at next sign-in), the account is still flagged, 1107 `unexpire_failed` is raised at severity 7 (before the group add, so a failed add cannot hide it) and the unexpire brake trips for the rest of the run (see below). |
-| **Sync gMSA, additionally** | For the hourly drift check: Read (`GenericRead`) on each managed PSO, and List Contents (this object only) on the Password Settings Container (`CN=Password Settings Container,CN=System,<domain>`), so the PSOs are visible to it where hardened domains remove the default list access. These are the only rights release 2 adds; no write right is added. `plan` grants them (the container grant is [DA]) before it revokes anything. |
+| **Sync gMSA, additionally** | For the hourly drift check: Read (`GenericRead`) on each managed PSO, and List Contents plus Read Control (`0x20004`, this object only) on the Password Settings Container (`CN=Password Settings Container,CN=System,<domain>`), so the PSOs are visible to it where hardened domains remove the default list access and it can read the container's DACL. These are the only rights release 2 adds; no write right is added. `plan` grants them (the container grant is [DA]) before it revokes anything. |
 | **Services** | `adhibp-sync` and `adhibp-audit`. Both get "Log on as a service" granted locally. `plan` warns if a GPO defines that right, because the GPO overwrites local grants. |
 
 `apply` also creates the baseline and rotate groups and PSOs, the state
@@ -522,8 +522,8 @@ the release 2 rules to objects that already exist, so it may contain changes
 v2.1.x never proposed. Review each one before `adhibp apply`:
 
 - `grant ace` on each of the two managed PSOs: the sync gMSA's read grant,
-  and `grant ace Password Settings Container [DA]`: its List Contents grant
-  there. The hourly drift check needs both.
+  and `grant ace Password Settings Container [DA]`: its List Contents and
+  Read Control grant there. The hourly drift check needs both.
 - `revoke ace` for an ACE naming the sync or audit gMSA that the config does
   not call for, for example a historical Unexpire-Password grant on the
   domain head (`[DA]`). Confirm nothing else relies on it.
@@ -545,12 +545,13 @@ unchanged and no version is recorded, so `adhibp apply -m "upgrade"` after
 the upgrade is enough.
 
 **Password Settings Container visibility.** The sync identity reads each
-managed PSO by its objectGUID; `apply` grants it List Contents on the
-Password Settings Container so it can see them. When a PSO read finds
-nothing, the hourly check reads the container itself: if the sync identity
-cannot see the container either, the row is a 1402 `not_readable`
-(`pso <name> exists`), not a 1400 `exists`. Only a PSO that is missing while
-the container is visible is a 1400 `exists`.
+managed PSO by its objectGUID; `apply` grants it List Contents and Read
+Control on the Password Settings Container so it can see them and read the
+container's DACL. When a PSO read finds nothing, the hourly check reads that
+DACL: if the grant is still there, the PSO was deleted (1400 `exists`); if
+the grant is gone (or the DACL cannot be read), the container's grant is
+reported missing (1400 `ace`) and the PSO rows are 1402 `not_readable`
+(`pso <name> exists`), not a 1400 `exists`.
 
 ## Events
 

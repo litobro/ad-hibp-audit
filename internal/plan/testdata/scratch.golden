@@ -70,7 +70,7 @@ Changes (41; [DA] needs Domain Admin):
  35. grant ace PSO PSO-Rotate
        read PSO to gmsa-hibp-sync$ (A;;0x20094;;;<gmsa-hibp-sync$>)
  36. grant ace Password Settings Container [DA]
-       list PSO container to gmsa-hibp-sync$ (A;;0x4;;;<gmsa-hibp-sync$>)
+       list PSO container to gmsa-hibp-sync$ (A;;0x20004;;;<gmsa-hibp-sync$>)
  37. create eventlog Application/adhibp
        register the Event Log source
  38. grant logon-right gmsa-hibp-sync$

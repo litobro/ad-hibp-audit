@@ -99,22 +99,22 @@ func TestRevokeMatchesTargetsByGUID(t *testing.T) {
 	}
 }
 
-// I1a: the sync gMSA gets List Contents on the Password Settings Container
+// I1a/N2: the sync gMSA gets List Contents and Read Control on the Password Settings Container
 // (a [DA] grant), tracked by desired state and revoke like other wanted ACEs.
 func TestPlanGrantsPSCListContents(t *testing.T) {
 	e := newEnv(t)
 	psc := ad.PSOContainer(domainDN)
 	p := e.build(t)
 	c := find(p, "ace", "grant", "Password Settings Container")
-	if c == nil || !c.NeedsDA || c.Op.ACE.TargetDN != psc || c.Op.ACE.Mask != 0x4 || c.Op.ACE.Trustee != syncSAM ||
-		c.Op.ACE.ObjectType != (ad.GUID{}) || c.Op.ACE.InheritUsers || !strings.Contains(c.Detail, "(A;;0x4;;;<"+syncSAM+">)") {
+	if c == nil || !c.NeedsDA || c.Op.ACE.TargetDN != psc || c.Op.ACE.Mask != 0x20004 || c.Op.ACE.Trustee != syncSAM ||
+		c.Op.ACE.ObjectType != (ad.GUID{}) || c.Op.ACE.InheritUsers || !strings.Contains(c.Detail, "(A;;0x20004;;;<"+syncSAM+">)") {
 		t.Fatalf("grant %+v\n%s", c, render(p))
 	}
 	if err := e.apply(t, p); err != nil {
 		t.Fatal(err)
 	}
 	sync := e.sidOf(t, syncSAM)
-	list := ad.ACE{Type: ad.AceAccessAllowed, Mask: 0x4, SID: sync}
+	list := ad.ACE{Type: ad.AceAccessAllowed, Mask: 0x20004, SID: sync}
 	sd, _ := e.ad.ReadSD(context.Background(), psc)
 	if !sd.HasACE(list) {
 		t.Fatalf("PSC lacks List Contents: %+v", sd.DACL.ACEs)
