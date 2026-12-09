@@ -576,6 +576,44 @@ func (f *FakeAdmin) RemovePSO(g GUID) {
 	}
 }
 
+// RemoveGroup deletes a group, as if deleted by hand: its DN, SID name and
+// links go with it.
+func (f *FakeAdmin) RemoveGroup(dn string) {
+	f.Fake.mu.Lock()
+	gr := f.Fake.groups[CanonicalDN(dn)]
+	delete(f.Fake.groups, CanonicalDN(dn))
+	if gr != nil {
+		delete(f.Fake.rd.groups, gr.guid)
+	}
+	f.Fake.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.sids, strings.ToLower(cnOfDN(dn)))
+	delete(f.sds, CanonicalDN(dn))
+	for _, p := range f.psos {
+		kept := p.AppliesTo[:0]
+		for _, a := range p.AppliesTo {
+			if CanonicalDN(a) != CanonicalDN(dn) {
+				kept = append(kept, a)
+			}
+		}
+		p.AppliesTo = kept
+	}
+}
+
+// RemoveGMSA deletes a gMSA (sAMAccountName with $), as if deleted by
+// hand. ACEs naming its SID stay where they are, as in AD.
+func (f *FakeAdmin) RemoveGMSA(sam string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if g, ok := f.gmsas[strings.ToLower(sam)]; ok {
+		delete(f.sds, CanonicalDN(g.DN))
+		delete(f.gmsaX, g.GUID)
+	}
+	delete(f.gmsas, strings.ToLower(sam))
+	delete(f.sids, strings.ToLower(sam))
+}
+
 // RenameGroup renames a group (CN and sAMAccountName) in place: same
 // objectGUID and SID, new DN; linked PSOs follow. It returns the new DN.
 func (f *FakeAdmin) RenameGroup(dn, newName string) string {

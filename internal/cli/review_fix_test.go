@@ -82,7 +82,7 @@ func TestUnmatchedChanges(t *testing.T) {
 		}
 		return nil
 	}
-	got := unmatchedChanges(changes, findings, alias)
+	got := unmatchedChanges(&plan.Plan{Changes: changes}, findings, alias)
 	if len(got) != 2 || got[0].Target != "group Tier0-Ops" || got[1].Target != "PSO-Rotate" {
 		t.Fatalf("unmatched %+v", got)
 	}
@@ -208,5 +208,63 @@ func TestPickAdoptUsesRole(t *testing.T) {
 	items, _, err := pickAdopt([]string{"PSO-Rotate", "precedence"}, f, want)
 	if err != nil || len(items) != 1 || items[0].path != "domains[0].policies.rotate.precedence" || items[0].inherited {
 		t.Fatalf("items %+v err %v", items, err)
+	}
+}
+
+// N1: revert restores a managed object deleted by hand, and drift is clean
+// afterwards.
+func TestDriftRevertRestoresDeleted(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		del  func(h *harness)
+	}{
+		{"pso", func(h *harness) { h.adm.RemovePSO(h.basePSO().GUID) }},
+		{"group", func(h *harness) { h.adm.RemoveGroup("CN=PSO-Rotate,CN=Users," + testDomainDN) }},
+		{"gmsa", func(h *harness) { h.adm.RemoveGMSA("gmsa-hibp-aud$") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := installedRevert(t)
+			c.del(h)
+			if code, out := h.drift(); code != 1 || !strings.Contains(out, " exists: expected present, found missing") {
+				t.Fatalf("drift before: exit %d: %s\n%s", code, out, h.err.String())
+			}
+			code, out := h.driftRevert("", "--yes", "-m", "restore")
+			if code != 0 {
+				t.Fatalf("revert: exit %d: %s\n%s", code, out, h.err.String())
+			}
+			if code, out := h.drift(); code != 0 {
+				t.Fatalf("drift after: exit %d: %s\n%s", code, out, h.err.String())
+			}
+		})
+	}
+}
+
+// N1: a PSO adopted under a name other than its group's (registry name
+// Legacy-Rotate, group PSO-Rotate), deleted by hand, is restored by revert:
+// the create is matched to the finding through the role's group.
+func TestDriftRevertRestoresAdoptedNamePSO(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	gdn := "CN=PSO-Rotate,CN=Users," + testDomainDN
+	h.adm.AddGroupNamed("PSO-Rotate", "CN=Users,"+testDomainDN)
+	legacy := h.adm.AddPSO("Legacy-Rotate", ad.PSOSettings{Precedence: 10}, gdn)
+	h.host.Paths[h.root+`\adhibp.yaml`] = plan.FakePath{}
+	if code := h.apply("first install"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	if code, out := h.drift(); code != 0 {
+		t.Fatalf("drift after install: exit %d: %s", code, out)
+	}
+	h.adm.RemovePSO(legacy)
+	if code, out := h.drift(); code != 1 || !strings.Contains(out, "pso Legacy-Rotate exists") {
+		t.Fatalf("drift: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	code, out := h.driftRevert("", "--yes", "-m", "restore")
+	if code != 0 || !strings.Contains(out, "create pso PSO-Rotate") {
+		t.Fatalf("revert: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if code, out := h.drift(); code != 0 {
+		t.Fatalf("drift after revert: exit %d: %s\n%s", code, out, h.err.String())
 	}
 }

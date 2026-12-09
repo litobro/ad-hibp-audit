@@ -134,6 +134,16 @@ func (s *driftSource) revertAliases(ctx context.Context, want drift.Desired) fun
 		case c.Kind == "logon-right":
 			sid, _ := s.adm.SIDOf(ctx, c.Target)
 			return []string{sid}
+		case c.Kind == "pso" && c.Action == "create":
+			// A PSO made again for a role: the desired PSO of that role
+			// (by the group it applies to) names it as its findings do.
+			for _, p := range want.PSOs {
+				for _, a := range p.AppliesTo {
+					if strings.EqualFold(a.Name, c.Target) {
+						return []string{p.Name}
+					}
+				}
+			}
 		case c.Kind == "pso" && c.Op != nil && c.Op.DN != "":
 			g, err := s.adm.GUIDOf(ctx, c.Op.DN)
 			if err != nil {
@@ -307,7 +317,7 @@ func (e *env) driftRevert(c *common, yes bool) int {
 	}
 	// Safety net: revert only fixes drift. A change with no current finding
 	// on its object is outside what drift compares; refuse the whole plan.
-	if bad := unmatchedChanges(p.Changes, findings, src.revertAliases(ctx, want)); len(bad) > 0 {
+	if bad := unmatchedChanges(p, findings, src.revertAliases(ctx, want)); len(bad) > 0 {
 		fmt.Fprintln(e.errOut, "drift revert: the revert plan holds changes that match no difference drift reports:")
 		for _, c := range bad {
 			fmt.Fprintf(e.errOut, "  %s %s %s: %s\n", c.Action, c.Kind, c.Target, c.Detail)
@@ -395,33 +405,96 @@ func revertObject(s string) string {
 }
 
 // unmatchedChanges returns the changes of a revert plan that no current
-// finding calls for: a finding of a compatible kind on the same object.
-// aliases (may be nil) gives further names a finding may use for the
-// change's object. Registry-only changes (forget, register) are not
-// checked.
-func unmatchedChanges(changes []plan.Change, findings []drift.Finding, aliases func(plan.Change) []string) []plan.Change {
+// finding calls for. A change is matched when:
+//   - a finding of a compatible kind is on the same object (aliases, which
+//     may be nil, gives further names a finding may use for the object:
+//     the registry name of a PSO, the SID of a logon-right account);
+//   - it is on an object a matched create in the same plan makes again (the
+//     grants, link and retrievers of a PSO, group or gMSA deleted by hand);
+//   - it names, as trustee, account or SDDL token, a gMSA that has an
+//     exists finding (everything a recreated gMSA needs again).
+//
+// Registry-only changes (forget, register) are not checked.
+func unmatchedChanges(p *plan.Plan, findings []drift.Finding, aliases func(plan.Change) []string) []plan.Change {
 	have := map[string]bool{} // kind|object
+	missingGMSA := map[string]bool{}
 	for _, f := range findings {
 		have[f.Kind+"|"+revertObject(f.Object)] = true
-	}
-	var out []plan.Change
-	for _, c := range changes {
-		if revertBookkeeping[c.Action] {
-			continue
+		if f.Kind == "gmsa" && f.Attribute == "exists" {
+			missingGMSA[strings.ToLower(f.Object)] = true
 		}
+	}
+	objects := func(c plan.Change) []string {
 		objs := []string{revertObject(c.Target)}
 		if aliases != nil {
 			for _, a := range aliases(c) {
 				objs = append(objs, revertObject(a))
 			}
 		}
-		ok := false
+		return objs
+	}
+	direct := func(c plan.Change) bool {
 		for _, k := range revertFindingKinds[c.Kind] {
-			for _, obj := range objs {
-				ok = ok || (obj != "" && have[k+"|"+obj])
+			for _, obj := range objects(c) {
+				if obj != "" && have[k+"|"+obj] {
+					return true
+				}
 			}
 		}
-		if !ok {
+		return false
+	}
+	// Objects a matched create makes again.
+	recreated := map[string]bool{}
+	for _, c := range p.Changes {
+		if c.Action == "create" && (c.Kind == "pso" || c.Kind == "group" || c.Kind == "gmsa") && direct(c) {
+			for _, obj := range objects(c) {
+				recreated[obj] = true
+			}
+		}
+	}
+	tokens := map[string]string{"{sync}": strings.ToLower(p.SyncGMSA), "{audit}": strings.ToLower(p.AuditGMSA)}
+	namesMissing := func(c plan.Change) bool {
+		if len(missingGMSA) == 0 || c.Op == nil {
+			return false
+		}
+		names := []string{c.Op.Account}
+		names = append(names, c.Op.Retrievers...)
+		var sddl []string
+		if c.Op.ACE != nil {
+			names = append(names, c.Op.ACE.Trustee)
+		}
+		if c.Op.Service != nil {
+			acct := c.Op.Service.Account
+			names = append(names, acct[strings.LastIndex(acct, `\`)+1:])
+			sddl = append(sddl, c.Op.Service.SDDL)
+		}
+		if c.Op.Path != nil {
+			sddl = append(sddl, c.Op.Path.SDDL)
+		}
+		for _, n := range names {
+			if missingGMSA[strings.ToLower(n)] {
+				return true
+			}
+		}
+		for _, t := range sddl {
+			for tok, sam := range tokens {
+				if sam != "" && missingGMSA[sam] && strings.Contains(t, tok) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var out []plan.Change
+	for _, c := range p.Changes {
+		if revertBookkeeping[c.Action] || direct(c) || namesMissing(c) {
+			continue
+		}
+		dep := false
+		for _, obj := range objects(c) {
+			dep = dep || recreated[obj]
+		}
+		if !dep {
 			out = append(out, c)
 		}
 	}
