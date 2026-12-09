@@ -42,6 +42,11 @@ func (r *memReg) Register(kind, name string, g ad.GUID, adopted bool) error {
 	return nil
 }
 
+func (r *memReg) Unregister(kind, name string) error {
+	r.objs = slices.DeleteFunc(r.objs, func(o state.Object) bool { return o.Kind == kind && o.Name == name })
+	return nil
+}
+
 type env struct {
 	cfgPath string
 	cfg     *config.Config

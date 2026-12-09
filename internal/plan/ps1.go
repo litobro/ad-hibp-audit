@@ -65,6 +65,40 @@ function Add-AdhibpAce([string]$Path, [string]$Sam, [string]$Rights, [guid]$Obje
     Set-Acl -Path "AD:\$Path" -AclObject $acl
 }
 
+# Removes every explicit ACE on $Path that is exactly this one (type, flags,
+# mask, object flags and types, trustee). Inherited entries never match.
+function Remove-AdhibpAce([string]$Path, [string]$Sid, [int]$Type, [int]$Flags, [long]$Mask, [int]$ObjectFlags, [guid]$ObjectType, [guid]$InheritedObjectType) {
+    $acl = Get-Acl -Path "AD:\$Path"
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
+    $dacl = $raw.DiscretionaryAcl
+    $removed = 0
+    for ($i = $dacl.Count - 1; $i -ge 0; $i--) {
+        $a = $dacl[$i]
+        if (-not ($a -is [System.Security.AccessControl.KnownAce])) { continue }
+        if ([int]$a.AceType -ne $Type -or [int]$a.AceFlags -ne $Flags -or ([long]$a.AccessMask -band 0xFFFFFFFFL) -ne $Mask -or
+            $a.SecurityIdentifier.Value -ne $Sid) { continue }
+        if ($a -is [System.Security.AccessControl.ObjectAce]) {
+            if ([int]$a.ObjectAceFlags -ne $ObjectFlags) { continue }
+            if (($ObjectFlags -band 1) -and $a.ObjectAceType -ne $ObjectType) { continue }
+            if (($ObjectFlags -band 2) -and $a.InheritedObjectAceType -ne $InheritedObjectType) { continue }
+        } elseif ($ObjectFlags -ne 0) { continue }
+        $dacl.RemoveAce($i)
+        $removed++
+    }
+    if ($removed -eq 0) { return }
+    $b = New-Object byte[] $raw.BinaryLength
+    $raw.GetBinaryForm($b, 0)
+    $acl.SetSecurityDescriptorBinaryForm($b, [System.Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
+function Set-AdhibpOwner([string]$Path, [string]$Sid) {
+    $acl = Get-Acl -Path "AD:\$Path"
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier $Sid))
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
 function Set-AdhibpPso([string]$DN, [string]$Name, [string]$Container, [hashtable]$Attrs, [string]$GroupDN) {
     $dn = $DN
     if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {
@@ -370,14 +404,35 @@ func (e *emitter) op(op *Op) error {
 			"    Set-ADObject -Identity $dn -Add @{ 'msDS-PSOAppliesTo' = $g }\n}\n", e.v(op.DN), e.v(op.GroupDN))
 	case opACE:
 		a := op.ACE
-		rights := "WriteProperty"
-		if a.Mask == ad.RightDSControlAccess {
+		var rights string
+		switch a.Mask {
+		case ad.RightDSWriteProperty:
+			rights = "WriteProperty"
+		case ad.RightDSControlAccess:
 			rights = "ExtendedRight"
-		} else if a.Mask != ad.RightDSWriteProperty {
+		case ad.RightGenericRead:
+			rights = "GenericRead"
+		default:
 			return fmt.Errorf("no PowerShell rendering for access mask %#x", a.Mask)
 		}
 		fmt.Fprintf(e, "Add-AdhibpAce -Path %s -Sam %s -Rights %s -ObjectType %s -InheritUsers %s\n",
 			e.v(a.TargetDN), e.v(a.Trustee), psq(rights), psq(a.ObjectType.String()), psBool(a.InheritUsers))
+	case opRevokeACE, opRemoveACE:
+		a := op.Entry
+		if a == nil || a.Raw != nil {
+			return errors.New("no PowerShell rendering for an ACE this build cannot decode; use adhibp apply")
+		}
+		fmt.Fprintf(e, "Remove-AdhibpAce -Path %s -Sid %s -Type %d -Flags %d -Mask %d -ObjectFlags %d -ObjectType %s -InheritedObjectType %s\n",
+			e.v(op.DN), e.v(a.SID), a.Type, a.Flags, a.Mask, a.ObjectFlags, psq(a.ObjectType.String()), psq(a.InheritedObjectType.String()))
+		if op.Type == opRevokeACE && op.Name != "" {
+			fmt.Fprintf(e, "# adhibp apply also forgets the registry row %s.\n", e.comment(op.Name))
+		}
+	case opSetOwner:
+		fmt.Fprintf(e, "Set-AdhibpOwner -Path %s -Sid %s\n", e.v(op.DN), e.v(op.SID))
+	case opGMSAEnable:
+		fmt.Fprintf(e, "Enable-ADAccount -Identity %s\n", e.v(op.DN))
+	case opClearSPN:
+		fmt.Fprintf(e, "Set-ADObject -Identity %s -Clear servicePrincipalName\n", e.v(op.DN))
 	case opEventSource:
 		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName Application -Source %s\n}\n", psq(op.Name), psq(op.Name))
 	case opPath:

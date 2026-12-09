@@ -60,6 +60,9 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 	if p.ResetLedger != opts.ResetLedger {
 		return fmt.Errorf("%w (the plan was made with reset-ledger=%t, apply was given %t)", ErrStalePlan, p.ResetLedger, opts.ResetLedger)
 	}
+	if p.RevertGuards != opts.RevertGuards {
+		return fmt.Errorf("%w (the plan was made with revert-guards=%t, apply was given %t)", ErrStalePlan, p.RevertGuards, opts.RevertGuards)
+	}
 	fresh, m, err := build(ctx, cfg, cfgHash, d, reg, host, opts)
 	if err != nil {
 		return err
@@ -251,7 +254,7 @@ func (x *executor) run(c Change) error {
 			return err
 		}
 		ace := a.ace(sid)
-		present := sd.HasACE(ace)
+		present := hasExact(sd, ace)
 		if !present {
 			nsd, err := sd.WithAddedACE(ace)
 			if err != nil {
@@ -267,6 +270,44 @@ func (x *executor) run(c Change) error {
 		}
 		// An ACE that was already there is not ours: uninstall leaves it.
 		return x.register(KindACE, a.registryName(), g, present)
+
+	case opRevokeACE, opRemoveACE:
+		if op.Entry == nil {
+			return errors.New("change has no ACE")
+		}
+		sd, err := readDACL(ctx, d, op.DN)
+		if err != nil {
+			return err
+		}
+		nsd, n, err := sd.WithoutACE(*op.Entry)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w (%s no longer holds %s)", ErrStalePlan, op.DN, op.Entry.SDDL())
+		}
+		if err := d.WriteDACL(ctx, op.DN, nsd); err != nil {
+			return err
+		}
+		if op.Type == opRevokeACE && op.Name != "" {
+			u, ok := x.reg.(Unregisterer)
+			if !ok {
+				return fmt.Errorf("the ACE is removed, but the registry cannot forget %q", op.Name)
+			}
+			if err := u.Unregister(KindACE, op.Name); err != nil {
+				return fmt.Errorf("forget %s %q: %w", KindACE, op.Name, err)
+			}
+		}
+		return nil
+
+	case opSetOwner:
+		return d.SetOwner(ctx, op.DN, op.SID)
+
+	case opGMSAEnable:
+		return d.SetEnabled(ctx, op.DN, true)
+
+	case opClearSPN:
+		return d.ClearSPNs(ctx, op.DN)
 
 	case opEventSource:
 		if err := x.host.InstallEventSource(op.Name); err != nil {

@@ -48,6 +48,40 @@ function Add-AdhibpAce([string]$Path, [string]$Sam, [string]$Rights, [guid]$Obje
     Set-Acl -Path "AD:\$Path" -AclObject $acl
 }
 
+# Removes every explicit ACE on $Path that is exactly this one (type, flags,
+# mask, object flags and types, trustee). Inherited entries never match.
+function Remove-AdhibpAce([string]$Path, [string]$Sid, [int]$Type, [int]$Flags, [long]$Mask, [int]$ObjectFlags, [guid]$ObjectType, [guid]$InheritedObjectType) {
+    $acl = Get-Acl -Path "AD:\$Path"
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $raw.DiscretionaryAcl) { throw "$Path has a NULL DACL; fix it by hand first" }
+    $dacl = $raw.DiscretionaryAcl
+    $removed = 0
+    for ($i = $dacl.Count - 1; $i -ge 0; $i--) {
+        $a = $dacl[$i]
+        if (-not ($a -is [System.Security.AccessControl.KnownAce])) { continue }
+        if ([int]$a.AceType -ne $Type -or [int]$a.AceFlags -ne $Flags -or ([long]$a.AccessMask -band 0xFFFFFFFFL) -ne $Mask -or
+            $a.SecurityIdentifier.Value -ne $Sid) { continue }
+        if ($a -is [System.Security.AccessControl.ObjectAce]) {
+            if ([int]$a.ObjectAceFlags -ne $ObjectFlags) { continue }
+            if (($ObjectFlags -band 1) -and $a.ObjectAceType -ne $ObjectType) { continue }
+            if (($ObjectFlags -band 2) -and $a.InheritedObjectAceType -ne $InheritedObjectType) { continue }
+        } elseif ($ObjectFlags -ne 0) { continue }
+        $dacl.RemoveAce($i)
+        $removed++
+    }
+    if ($removed -eq 0) { return }
+    $b = New-Object byte[] $raw.BinaryLength
+    $raw.GetBinaryForm($b, 0)
+    $acl.SetSecurityDescriptorBinaryForm($b, [System.Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
+function Set-AdhibpOwner([string]$Path, [string]$Sid) {
+    $acl = Get-Acl -Path "AD:\$Path"
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier $Sid))
+    Set-Acl -Path "AD:\$Path" -AclObject $acl
+}
+
 function Set-AdhibpPso([string]$DN, [string]$Name, [string]$Container, [hashtable]$Attrs, [string]$GroupDN) {
     $dn = $DN
     if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {
@@ -304,21 +338,27 @@ Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam 
 # --- 33. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
 Add-AdhibpAce -Path (D 'T1U9U3RhZmYsREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLWF1ZCQ=') -Rights 'ExtendedRight' -ObjectType '00299570-246d-11d0-a768-00aa006e0529' -InheritUsers $true
 
-# --- 34. create eventlog Application/adhibp
+# --- 34. grant ace PSO PSO-Baseline
+Add-AdhibpAce -Path (D 'Q049UFNPLUJhc2VsaW5lLENOPVBhc3N3b3JkIFNldHRpbmdzIENvbnRhaW5lcixDTj1TeXN0ZW0sREM9Y29ycCxEQz1jb250b3NvLERDPWNvbQ==') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'GenericRead' -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
+
+# --- 35. grant ace PSO PSO-Rotate
+Add-AdhibpAce -Path (D 'Q049UFNPLVJvdGF0ZSxDTj1QYXNzd29yZCBTZXR0aW5ncyBDb250YWluZXIsQ049U3lzdGVtLERDPWNvcnAsREM9Y29udG9zbyxEQz1jb20=') -Sam (D 'Z21zYS1oaWJwLXN5bmMk') -Rights 'GenericRead' -ObjectType '00000000-0000-0000-0000-000000000000' -InheritUsers $false
+
+# --- 36. create eventlog Application/adhibp
 if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {
     New-EventLog -LogName Application -Source 'adhibp'
 }
 
-# --- 35. grant logon-right gmsa-hibp-sync$
+# --- 37. grant logon-right gmsa-hibp-sync$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLXN5bmMk')), 'SeServiceLogonRight')
 
-# --- 36. grant logon-right gmsa-hibp-aud$
+# --- 38. grant logon-right gmsa-hibp-aud$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLWF1ZCQ=')), 'SeServiceLogonRight')
 
-# --- 37. create service adhibp-sync
+# --- 39. create service adhibp-sync
 Set-AdhibpService -Name 'adhibp-sync' -DisplayName (D 'YWRoaWJwIHN5bmM=') -Description (D 'YWRoaWJwOiBzaGFkb3cgZ3JvdXAgc3luYywgaGFzaCBzdG9yZSB1cGRhdGVzLCBvdXRwdXRzIGFuZCBzdGF0dXM=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2Ugc3luYyAtLXN0YXR1cy1ncm91cCBTLTEtNS0yMS0xMDAwLTIwMDAtMzAwMC0xMTAy') -Account (D 'Q09SUFxnbXNhLWhpYnAtc3luYyQ=') -Start 'auto-delayed' -Sddl (D '') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
-# --- 38. create service adhibp-audit
+# --- 40. create service adhibp-audit
 Set-AdhibpService -Name 'adhibp-audit' -DisplayName (D 'YWRoaWJwIGF1ZGl0') -Description (D 'YWRoaWJwOiBicmVhY2hlZC1wYXNzd29yZCBhdWRpdCAoc3RhcnRlZCBieSBhZGhpYnAtc3luYyk=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2UgYXVkaXQ=') -Account (D 'Q09SUFxnbXNhLWhpYnAtYXVkJA==') -Start 'demand' -Sddl (D 'RDooQTs7Q0NMQ1NXUlBXUERUTE9DUlJDOzs7U1kpKEE7O0NDRENMQ1NXUlBXUERUTE9DUlNEUkNXRFdPOzs7QkEpKEE7O0NDTENTV0xPUkM7OztJVSkoQTs7Q0NMQ1NXTE9SQzs7O1NVKShBOztMQ1JQOzs7e3N5bmN9KQ==') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
 Write-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'
