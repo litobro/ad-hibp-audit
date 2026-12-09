@@ -23,6 +23,7 @@ var commands = map[string]subcommand{
 	"hashes":    cli.Hashes,
 	"history":   cli.History,
 	"diff":      cli.Diff,
+	"drift":     cli.Drift,
 	"show":      cli.Show,
 	"import-v1": cli.ImportV1,
 	"init":      cli.Init,
