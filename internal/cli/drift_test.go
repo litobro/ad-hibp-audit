@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
@@ -760,25 +761,52 @@ func TestDriftAdoptRequiresReason(t *testing.T) {
 }
 
 func TestDriftAdoptMixedRoundTrip(t *testing.T) {
-	h := installedRevert(t)
-	h.setBase(func(s *ad.PSOSettings) {
-		s.MaxAge = 0
-		s.LockoutDuration = 0
-		s.MinAge = 36 * time.Hour
-		s.LockoutWindow = 90 * time.Minute
-		s.History = 14
-	})
-	code, out := h.driftAdopt("", "--yes", "-m", "x", "all")
-	if code != 0 {
-		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	for _, c := range []struct {
+		name   string
+		maxAge time.Duration
+		yaml   string
+	}{{"never", 0, `max_age: "0"`}, {"days", 14 * 24 * time.Hour, `max_age: "14d"`}} {
+		t.Run(c.name, func(t *testing.T) {
+			h := installedRevert(t)
+			h.setBase(func(s *ad.PSOSettings) {
+				s.MaxAge = c.maxAge
+				s.LockoutDuration = 0
+				s.MinAge = 36 * time.Hour
+				s.LockoutWindow = 90 * time.Minute
+				s.History = 14
+			})
+			code, out := h.driftAdopt("", "--yes", "-m", "x", "all")
+			if code != 0 {
+				t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+			}
+			b := string(h.configBytes())
+			for _, w := range []string{c.yaml, `min_age: "36h"`, "window: 90m", "history: 14"} {
+				if !strings.Contains(b, w) {
+					t.Fatalf("no %q in:\n%s", w, b)
+				}
+			}
+			if code, out := h.drift(); code != 0 {
+				t.Fatalf("drift after adopt: exit %d: %s", code, out)
+			}
+			cfg, _, sha, err := h.cfgOf()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := plan.BuildWith(context.Background(), cfg, sha, h.adm, h.historyReg(), h.host, plan.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(p.Changes) != 0 {
+				t.Fatalf("fresh plan has %d changes: %+v", len(p.Changes), p.Changes)
+			}
+		})
 	}
-	if code, out := h.drift(); code != 0 {
-		t.Fatalf("drift after adopt: exit %d: %s", code, out)
-	}
-	h.reset()
-	if code := runPlan(h.args(), h.e); code != 0 || strings.Contains(h.out.String(), "update ") {
-		t.Fatalf("plan: exit %d:\n%s", code, h.out.String())
-	}
+}
+
+// cfgOf loads the config file as plan would.
+func (h *harness) cfgOf() (*config.Config, []byte, string, error) {
+	c := common{root: h.root}
+	return c.loadConfig()
 }
 
 func TestDriftAdoptNamesInheritingPSO(t *testing.T) {
