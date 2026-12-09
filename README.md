@@ -453,14 +453,21 @@ shown in full whatever `account_names` says. A managed object deleted since
 apply is an `exists` difference and a renamed group a `name` difference (both
 found by the objectGUID in `apply.db`); a problem that would stop `plan` (a
 ledger reset needed, a precedence tie) is a `could not check: plan: ...` line,
-not an abort. Exit 0 none, 1 differences, 2 usage error, 3 only check errors,
-4 the check could not run at all (no applied version yet, history
-unavailable, no connection to a DC).
+not an abort; when it leaves nothing to compare at all, `drift` prints
+`not compared: <reason>` instead of a count and exits 4. Exit 0 none, 1
+differences, 2 usage error, 3 only check errors, 4 the check could not run
+(no applied version yet, history unavailable, no connection to a DC,
+nothing compared).
 
 `drift revert` refuses (exit 1, nothing applied) when its plan holds a change
 that no current difference on the same object calls for (for example a
 service description edited by hand, which drift does not compare): it lists
-those changes; review them with `plan` and make them with `apply`.
+those changes; review them with `plan` and make them with `apply`. The
+check matches by kind and object, not by attribute: any change on an object
+that has a difference passes, even one unrelated to that difference, and the
+changes that restore a deleted PSO, group or gMSA (its grants, link, path
+ACLs, logon right) pass with its `exists` difference. Read the rendered plan
+before confirming.
 
 **`adhibp drift revert -m <reason> [--yes]`** plans the last applied version
 against live state, prints the plan (including removal of extra gMSA ACEs and
@@ -524,6 +531,9 @@ v2.1.x never proposed. Review each one before `adhibp apply`:
 - `grant ace` on each of the two managed PSOs: the sync gMSA's read grant,
   and `grant ace Password Settings Container [DA]`: its List Contents and
   Read Control grant there. The hourly drift check needs both.
+- `grant ace` of the audit gMSA's pwdLastSet write and Reset Password on an
+  include OU nested in another include OU: v2.1.x took the inherited copy
+  from the parent as enough; release 2 wants the explicit grant on each.
 - `revoke ace` for an ACE naming the sync or audit gMSA that the config does
   not call for, for example a historical Unexpire-Password grant on the
   domain head (`[DA]`). Confirm nothing else relies on it.

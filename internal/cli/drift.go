@@ -191,11 +191,20 @@ func runDrift(args []string, e *env) int {
 		return e.cannotRun("drift", err)
 	}
 	defer src.adm.Close()
-	findings, errs, err := src.compare(ctx)
+	want, findings, errs, err := src.compareWant(ctx)
 	if err != nil {
 		return e.cannotRun("drift", err)
 	}
 	latest := src.latest
+	if notCompared(want, errs) {
+		// The desired state could not be derived at all: nothing was
+		// compared, so "0 differences" would be false.
+		fmt.Fprintln(e.out, e.desiredLine(plan.DesiredPath(src.host.Root()), latest.ID))
+		for _, ce := range errs {
+			fmt.Fprintf(e.out, "not compared: %s: %s\n", ce.Row, ce.Detail)
+		}
+		return driftCannotRun
+	}
 
 	fmt.Fprintln(e.out, e.desiredLine(plan.DesiredPath(src.host.Root()), latest.ID))
 	for _, f := range findings {
@@ -213,6 +222,21 @@ func runDrift(args []string, e *env) int {
 		fmt.Fprintf(e.out, "could not check: %s: %s\n", ce.Row, ce.Detail)
 	}
 	return driftExit(len(findings), len(errs))
+}
+
+// notCompared reports whether the desired state came back empty because
+// of a plan-level problem (DesiredStateAdmin's "plan" row): no object was
+// compared.
+func notCompared(want drift.Desired, errs []drift.CheckError) bool {
+	if len(want.PSOs)+len(want.Groups)+len(want.Targets)+len(want.GMSAs) > 0 {
+		return false
+	}
+	for _, ce := range errs {
+		if ce.Row == "plan" {
+			return true
+		}
+	}
+	return false
 }
 
 // cannotRun prints err and returns driftCannotRun (2 for a usage error).

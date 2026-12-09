@@ -143,12 +143,13 @@ func TestDriftConnectFailureExit4(t *testing.T) {
 	}
 }
 
-// I3: a plan-level refusal is a check error (exit 3), not an abort.
-func TestDriftPlanErrorExit3(t *testing.T) {
+// I3 / minor (a): a plan-level refusal that leaves nothing to compare is
+// "not compared: <reason>" and exit 4, never "0 differences".
+func TestDriftPlanErrorNotCompared(t *testing.T) {
 	h := installedDrift(t)
 	h.adm.AddPSO("Other", ad.PSOSettings{Precedence: 20})
 	code, out := h.drift()
-	if code != 3 || !strings.Contains(out, "could not check: plan: ") {
+	if code != 4 || !strings.Contains(out, "not compared: plan: ") || strings.Contains(out, "differences") {
 		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
 	}
 }
