@@ -61,3 +61,32 @@ func mustGMSA(h *harness, sam string) ad.GMSAInfo {
 	}
 	return g
 }
+
+// I2: drift revert never removes an ACE it cannot parse (here a callback
+// deny ACE, type 0x0C) on a managed group: it stays, the plan warns, and
+// the revert reports it as one to remove by hand.
+func TestDriftRevertKeepsUnparsedGroupACE(t *testing.T) {
+	h := installedRevert(t)
+	want, _ := h.desired()
+	rotate := want.PSOs[1].AppliesTo[0]
+	raw := ad.ACE{Type: 0x0c, Raw: []byte{0x0c, 0, 0x0c, 0, 1, 2, 3, 4, 5, 6, 7, 8}}
+	h.addACE(rotate, raw)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || strings.Contains(out, "remove ace group") ||
+		!strings.Contains(out, "not reverted: remove the unparsed ACE on ") || !strings.Contains(out, "remove it by hand") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	sd, err := h.adm.ReadSD(context.Background(), rotate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := false
+	for _, e := range sd.DACL.ACEs {
+		if e.Raw != nil && e.Type == 0x0c {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatalf("unparsed ACE removed: %+v", sd.DACL.ACEs)
+	}
+}

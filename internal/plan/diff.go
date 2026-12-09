@@ -1641,7 +1641,8 @@ func (df *differ) aceRow(t revokeTarget, sam string, e ad.ACE) string {
 // membership, DACL or owner, by the same rules as drift
 // (drift.IsPrivileged, drift.GuardHole). Without Options.RevertGuards each
 // is a warning; with it (drift revert) the owner is set to Domain Admins
-// and each such ACE is removed.
+// and each such ACE is removed. An ACE this package cannot parse is always
+// a warning: revert never removes it.
 func (df *differ) guards() error {
 	var da string
 	for _, o := range df.objs {
@@ -1689,10 +1690,13 @@ func (df *differ) guards() error {
 			if !hole {
 				continue
 			}
-			who, right := e.SID, guardRight(e)
 			if e.Raw != nil {
-				who, right = shown, "unknown rights"
+				// Never removed, even by drift revert: what it grants (or,
+				// for a callback deny, denies) cannot be told.
+				df.warn("%s: explicit ACE adhibp cannot parse (%s); drift revert does not remove it: check it and remove it by hand", target, shown)
+				continue
 			}
+			who, right := e.SID, guardRight(e)
 			if df.opts.RevertGuards {
 				entry := e
 				df.add(Change{Kind: "ace", Action: "remove", Target: target,

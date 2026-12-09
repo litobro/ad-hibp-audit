@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -225,7 +226,9 @@ func revertHints(findings []drift.Finding) []string {
 		default:
 			l = fmt.Sprintf("%s %s %s (not fixed by the revert; check by hand)", f.Kind, f.Object, f.Attribute)
 		}
-		out = append(out, "not reverted: "+l)
+		if l = "not reverted: " + l; !slices.Contains(out, l) {
+			out = append(out, l) // an unparsed ACE can be two findings
+		}
 	}
 	return out
 }

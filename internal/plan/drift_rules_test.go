@@ -649,3 +649,25 @@ func TestApplyRegistryUnregister(t *testing.T) {
 		t.Fatalf("registry %+v %v", objs, err)
 	}
 }
+
+// An explicit ACE on a managed group that cannot be parsed (a callback deny,
+// type 0x0C) is a warning, never a remove ace change, even with
+// RevertGuards.
+func TestPlanRevertGuardsKeepsUnparsedACE(t *testing.T) {
+	e := installed(t)
+	e.addACE(t, "CN=PSO-Rotate,"+usersCN, ad.ACE{Type: 0x0C, Raw: []byte{0x0C, 0, 0x0C, 0, 1, 2, 3, 4, 5, 6, 7, 8}})
+	for _, o := range []Options{{}, {RevertGuards: true}} {
+		p := e.buildWith(t, o)
+		if len(p.Changes) != 0 {
+			t.Fatalf("%+v: plan:\n%s", o, render(p))
+		}
+		ok := false
+		for _, w := range p.Warnings {
+			ok = ok || (strings.HasPrefix(w, "group PSO-Rotate: explicit ACE adhibp cannot parse (unparsed ACE type 0x0c") &&
+				strings.HasSuffix(w, "remove it by hand"))
+		}
+		if !ok {
+			t.Fatalf("%+v: warnings %q", o, p.Warnings)
+		}
+	}
+}
