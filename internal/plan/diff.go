@@ -726,6 +726,15 @@ func (df *differ) group(name string, create bool) error {
 		if reg == nil {
 			df.adopt(KindGroup, name, dn, g, true)
 		}
+		if create {
+			a, err := df.d.ReadGroupAttrs(df.ctx, g)
+			if err != nil {
+				return fmt.Errorf("plan: read group %s: %w", name, err)
+			}
+			if a.GroupType != ad.GroupTypeGlobalSecurity {
+				df.warn("group %s is not a global security group (PSOs apply only to global security groups)", name)
+			}
+		}
 		df.groupDN[strings.ToLower(name)] = dn
 		df.groupGUID[strings.ToLower(name)] = g
 		return nil

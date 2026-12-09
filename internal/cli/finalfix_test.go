@@ -90,3 +90,48 @@ func TestDriftRevertKeepsUnparsedGroupACE(t *testing.T) {
 		t.Fatalf("unparsed ACE removed: %+v", sd.DACL.ACEs)
 	}
 }
+
+// I3: every managed group is expected to be a global security group (PSOs
+// apply only to those), whatever its live groupType when desired.json is
+// written.
+func TestGroupTypeExpectedGlobalSecurity(t *testing.T) {
+	h := installedDrift(t)
+	want, _ := h.desired()
+	var rot drift.GroupWant
+	for _, g := range want.Groups {
+		if g.Name == "PSO-Rotate" {
+			rot = g
+		}
+	}
+	if rot.Name == "" {
+		t.Fatalf("no rotate group in %+v", want.Groups)
+	}
+	a, err := h.adm.ReadGroupAttrs(context.Background(), rot.GUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.GroupType = -2147483644 // domain local security
+	h.adm.SetGroupAttrs(rot.GUID, a)
+
+	code, out := h.drift()
+	if code != 1 || !strings.Contains(out, "group PSO-Rotate group_type: expected -2147483646, found -2147483644") {
+		t.Fatalf("drift: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	code, out = h.cmdOut(runPlan)
+	if code != 0 || !strings.Contains(out, "group PSO-Rotate is not a global security group (PSOs apply only to global security groups)") {
+		t.Fatalf("plan: exit %d: %s\n%s", code, out, h.err.String())
+	}
+	h.editConfig("min_length: 15", "min_length: 16")
+	if code := h.apply("second"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	want, _ = h.desired()
+	for _, g := range want.Groups {
+		if g.GroupType != ad.GroupTypeGlobalSecurity {
+			t.Fatalf("desired.json group %s group_type %d", g.Name, g.GroupType)
+		}
+	}
+	if code, out := h.drift(); code != 1 || !strings.Contains(out, "group_type") {
+		t.Fatalf("drift after apply: exit %d: %s", code, out)
+	}
+}

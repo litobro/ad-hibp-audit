@@ -14,9 +14,9 @@ import (
 
 // DesiredState derives what the hourly drift check compares (design 6.2)
 // from the config, the registry and the directory, as plan resolves them:
-// it runs right after a successful apply, so every managed object exists
-// and live values the config does not hold (a group's groupType) are the
-// applied ones. version and cfgSHA identify the config version applied.
+// it runs right after a successful apply, so every managed object exists.
+// Every managed group is expected to be a global security group, whatever
+// its live groupType. version and cfgSHA identify the config version applied.
 func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string) (drift.Desired, error) {
 	df, err := runDiffer(ctx, cfg, d, reg, host, Options{})
 	if err != nil {
@@ -85,11 +85,9 @@ func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		if !ok {
 			return drift.Desired{}, fmt.Errorf("plan: desired state: group %s does not exist yet", name)
 		}
-		a, err := d.ReadGroupAttrs(ctx, g)
-		if err != nil {
-			return drift.Desired{}, fmt.Errorf("plan: desired state: group %s: %w", name, err)
-		}
-		out.Groups = append(out.Groups, drift.GroupWant{GUID: g, Name: name, GroupType: a.GroupType})
+		// Always a global security group (PSOs apply to no other kind),
+		// never the live value: a changed type stays drift after apply.
+		out.Groups = append(out.Groups, drift.GroupWant{GUID: g, Name: name, GroupType: ad.GroupTypeGlobalSecurity})
 	}
 
 	// Targets: every object WantedACEs grants on, with all its ACEs; then

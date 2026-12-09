@@ -298,6 +298,10 @@ func GMSARetrievers(b []byte) (sids []string, exact bool, err error) {
 	return sids, exact, nil
 }
 
+// GroupTypeGlobalSecurity is the groupType of a global security group, the
+// only kind of group a PSO applies to.
+const GroupTypeGlobalSecurity int32 = groupTypeGlobalSecurity
+
 // AdminReader returns a's ObjectReader for the administrator's drift
 // commands: ReadGMSAState is a.ReadGMSAStateAdmin.
 func AdminReader(a Admin) ObjectReader { return adminReader{a} }

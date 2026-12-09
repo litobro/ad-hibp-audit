@@ -418,7 +418,7 @@ rotate groups is not drift: the sync and audit own it.
 | Row | Compared |
 |---|---|
 | Each managed PSO | every setting the config sets, precedence, `reversible`, `msDS-PSOAppliesTo` (a PSO applied to anything else drifts), name, existence |
-| Each managed group | name, group type, owner (must be tier 0), the guard rules below |
+| Each managed group | name, group type (must be global security, the only kind a PSO applies to; `plan` warns otherwise), owner (must be tier 0), the guard rules below |
 | Each granted ACE | present; and no extra ACE for the sync or audit gMSA on the same objects (domain head, registry objects, include OUs) |
 | Each gMSA | who may retrieve the password, enabled, SPNs |
 | Host | service account, start type, binary path, service security descriptor, folder and file ACLs, "log on as a service" rights, the event source |
