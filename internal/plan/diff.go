@@ -610,7 +610,7 @@ func (df *differ) gmsas() error {
 			}
 			want[s] = r
 		}
-		st, err := df.d.ReadGMSAState(df.ctx, info.GUID)
+		st, err := df.d.ReadGMSAStateAdmin(df.ctx, info.GUID)
 		if err != nil {
 			return fmt.Errorf("plan: read gMSA %s: %w", id.SAM, err)
 		}

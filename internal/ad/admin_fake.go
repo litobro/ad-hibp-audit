@@ -32,7 +32,10 @@ type FakeAdmin struct {
 	failOn    map[string]error
 	adminCnt  map[string]bool // lower group DN
 	inexact   map[string]bool // lower gMSA sAMAccountName
-	gmsaX     map[GUID]*gmsaExtra
+	// noMembership marks gMSAs whose msDS-GroupMSAMembership is absent
+	// (lower sAMAccountName), see ClearGMSAMembership.
+	noMembership map[string]bool
+	gmsaX        map[GUID]*gmsaExtra
 	// ServerName is what Server returns.
 	ServerName string
 	// AdminCalls records writes, e.g. "create-group:CN=X,...".
@@ -51,7 +54,7 @@ func NewFakeAdmin(domainDN string) *FakeAdmin {
 	f := &FakeAdmin{Fake: NewFake(), domainDN: domainDN, sids: map[string]string{}, gmsas: map[string]*GMSAInfo{},
 		psos: map[string]*PSOInfo{}, ous: map[string]fakeOU{}, sds: map[string]*SecurityDescriptor{},
 		protected: map[string]bool{}, changed: map[GUID]int{}, nextRID: 1100, failOn: map[string]error{},
-		adminCnt: map[string]bool{}, inexact: map[string]bool{}, gmsaX: map[GUID]*gmsaExtra{}, ServerName: "dc1.corp.contoso.com"}
+		adminCnt: map[string]bool{}, inexact: map[string]bool{}, noMembership: map[string]bool{}, gmsaX: map[GUID]*gmsaExtra{}, ServerName: "dc1.corp.contoso.com"}
 	f.AddOU(domainDN) // the domain head
 	return f
 }
@@ -188,6 +191,20 @@ func (f *FakeAdmin) SetAdminCount(dn string) {
 
 // SetGMSAInexact makes the gMSA's membership descriptor report drift
 // (e.g. an extra deny ACE or the wrong mask) without changing its SIDs.
+// ClearGMSAMembership removes msDS-GroupMSAMembership from a gMSA, as
+// clearing PrincipalsAllowedToRetrieveManagedPassword does: FindGMSA and
+// ReadGMSAStateAdmin then read no retrievers (not in apply's form), and
+// ReadGMSAState reports the attribute as not readable, as LDAP does for an
+// absent attribute. SetGMSARetrievers writes it again.
+func (f *FakeAdmin) ClearGMSAMembership(sam string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if g, ok := f.gmsas[strings.ToLower(sam)]; ok {
+		g.Retrievers = nil
+		f.noMembership[strings.ToLower(sam)] = true
+	}
+}
+
 func (f *FakeAdmin) SetGMSAInexact(sam string) {
 	f.mu.Lock()
 	f.inexact[strings.ToLower(sam)] = true
@@ -251,7 +268,7 @@ func (f *FakeAdmin) FindGMSA(_ context.Context, sam string) (GMSAInfo, error) {
 	}
 	c := *g
 	c.Retrievers = slices.Clone(g.Retrievers)
-	c.RetrieversExact = !f.inexact[strings.ToLower(sam)]
+	c.RetrieversExact = !f.inexact[strings.ToLower(sam)] && !f.noMembership[strings.ToLower(sam)]
 	return c, nil
 }
 
@@ -275,6 +292,7 @@ func (f *FakeAdmin) SetGMSARetrievers(_ context.Context, dn string, sids []strin
 		if strings.EqualFold(g.DN, dn) {
 			g.Retrievers = slices.Clone(sids)
 			delete(f.inexact, strings.ToLower(g.SAM))
+			delete(f.noMembership, strings.ToLower(g.SAM))
 			f.changed[g.GUID]++
 			f.AdminCalls = append(f.AdminCalls, "set-retrievers:"+g.SAM)
 			return nil
@@ -562,8 +580,19 @@ func (f *FakeAdmin) ReadSDByGUID(ctx context.Context, g GUID) (*SecurityDescript
 }
 
 func (f *FakeAdmin) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error) {
+	return f.readGMSAState(ctx, g, false)
+}
+
+// ReadGMSAStateAdmin is ReadGMSAState with an absent msDS-GroupMSAMembership
+// read as no retrievers.
+func (f *FakeAdmin) ReadGMSAStateAdmin(ctx context.Context, g GUID) (GMSAState, error) {
+	return f.readGMSAState(ctx, g, true)
+}
+
+func (f *FakeAdmin) readGMSAState(ctx context.Context, g GUID, absentIsEmpty bool) (GMSAState, error) {
 	f.mu.Lock()
 	var st *GMSAState
+	absent := false
 	for _, x := range f.gmsas {
 		if x.GUID == g {
 			st = &GMSAState{DN: x.DN, SAM: x.SAM, Retrievers: slices.Clone(x.Retrievers), Enabled: true,
@@ -571,6 +600,7 @@ func (f *FakeAdmin) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error
 			if e := f.gmsaX[g]; e != nil {
 				st.Enabled, st.SPNs = !e.disabled, slices.Clone(e.spns)
 			}
+			absent = f.noMembership[strings.ToLower(x.SAM)]
 		}
 	}
 	f.mu.Unlock()
@@ -579,6 +609,12 @@ func (f *FakeAdmin) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error
 	}
 	if a := f.hiddenAttr(g, "msDS-GroupMSAMembership", "userAccountControl"); a != "" {
 		return GMSAState{}, notReadable(a, st.DN)
+	}
+	if absent {
+		if !absentIsEmpty {
+			return GMSAState{}, notReadable("msDS-GroupMSAMembership", st.DN)
+		}
+		st.Retrievers, st.RetrieversExact = nil, false
 	}
 	f.Fake.mu.Lock()
 	if f.Fake.rd.inexact[g] {

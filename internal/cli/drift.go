@@ -146,7 +146,7 @@ func (s *driftSource) compare(ctx context.Context) ([]drift.Finding, []drift.Che
 	if err != nil {
 		return nil, nil, err
 	}
-	f, ce := drift.Compare(ctx, want, s.adm, adminHostReader(s.host), true)
+	f, ce := drift.Compare(ctx, want, ad.AdminReader(s.adm), adminHostReader(s.host), true)
 	return f, ce, nil
 }
 
@@ -524,7 +524,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	if err != nil {
 		return e.finish(cmd, err)
 	}
-	findings, _ := drift.Compare(ctx, want, src.adm, adminHostReader(src.host), true)
+	findings, _ := drift.Compare(ctx, want, ad.AdminReader(src.adm), adminHostReader(src.host), true)
 	items, left, err := pickAdopt(args, findings, want)
 	if err != nil {
 		return e.finish(cmd, err)

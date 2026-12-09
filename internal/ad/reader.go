@@ -100,9 +100,16 @@ func parseGMSAEntry(e *ldap.Entry) (GMSAInfo, error) {
 }
 
 // parseGMSAState parses a gMSA entry read with gmsaStateAttrs. Unlike
-// parseGMSAEntry it requires msDS-GroupMSAMembership and userAccountControl.
-func parseGMSAState(e *ldap.Entry) (GMSAState, error) {
-	for _, a := range []string{"msDS-GroupMSAMembership", "userAccountControl"} {
+// parseGMSAEntry it requires userAccountControl, and msDS-GroupMSAMembership
+// unless absentIsEmpty: LDAP returns an attribute that was cleared exactly
+// as one the bound identity cannot read, so only an administrator (who can
+// read it) may take absent as no retrievers.
+func parseGMSAState(e *ldap.Entry, absentIsEmpty bool) (GMSAState, error) {
+	req := []string{"userAccountControl"}
+	if !absentIsEmpty {
+		req = append(req, "msDS-GroupMSAMembership")
+	}
+	for _, a := range req {
 		if !hasAttr(e, a) {
 			return GMSAState{}, notReadable(a, e.DN)
 		}
@@ -180,7 +187,19 @@ func (d *ldapDir) ReadGMSAState(ctx context.Context, g GUID) (GMSAState, error) 
 	if err != nil {
 		return GMSAState{}, err
 	}
-	return parseGMSAState(e)
+	return parseGMSAState(e, false)
+}
+
+// ReadGMSAStateAdmin is ReadGMSAState for plan, apply and the drift
+// commands, run as an administrator: an absent msDS-GroupMSAMembership
+// (PrincipalsAllowedToRetrieveManagedPassword cleared) reads as no
+// retrievers, so plan rewrites it. The hourly check keeps ReadGMSAState.
+func (d *ldapDir) ReadGMSAStateAdmin(ctx context.Context, g GUID) (GMSAState, error) {
+	e, err := d.byGUID(ctx, g, gmsaStateAttrs)
+	if err != nil {
+		return GMSAState{}, err
+	}
+	return parseGMSAState(e, true)
 }
 
 func (d *ldapDir) SetOwner(ctx context.Context, dn, sid string) error {

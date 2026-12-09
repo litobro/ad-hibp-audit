@@ -22,8 +22,24 @@ func TestReadGMSAStateMissingAttributeNotReadable(t *testing.T) {
 	e := ldap.NewEntry("CN=svc,CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com", map[string][]string{
 		"sAMAccountName": {"svc$"}, "userAccountControl": {"4096"},
 	})
-	_, err := parseGMSAState(e)
+	_, err := parseGMSAState(e, false)
 	if !errors.Is(err, ErrNotReadable) {
+		t.Fatalf("err = %v, want ErrNotReadable", err)
+	}
+}
+
+// The administrator's read takes an absent msDS-GroupMSAMembership as no
+// retrievers (cleared), not as unreadable; userAccountControl stays required.
+func TestReadGMSAStateAdminAbsentMembershipIsEmpty(t *testing.T) {
+	e := ldap.NewEntry("CN=svc,CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com", map[string][]string{
+		"sAMAccountName": {"svc$"}, "userAccountControl": {"4096"},
+	})
+	st, err := parseGMSAState(e, true)
+	if err != nil || len(st.Retrievers) != 0 || st.RetrieversExact || !st.Enabled {
+		t.Fatalf("got %+v, %v", st, err)
+	}
+	e = ldap.NewEntry("CN=svc,DC=corp,DC=contoso,DC=com", map[string][]string{"sAMAccountName": {"svc$"}})
+	if _, err := parseGMSAState(e, true); !errors.Is(err, ErrNotReadable) {
 		t.Fatalf("err = %v, want ErrNotReadable", err)
 	}
 }
@@ -55,13 +71,13 @@ func TestParseGMSAEntryEnabledAndSPNs(t *testing.T) {
 			"servicePrincipalName":    {"HTTP/a.corp.contoso.com", "HTTP/a"},
 		})
 	}
-	st, err := parseGMSAState(mk("4096"))
+	st, err := parseGMSAState(mk("4096"), false)
 	if err != nil || !st.Enabled || st.SAM != "svc$" || st.DN == "" ||
 		!slices.Equal(st.SPNs, []string{"HTTP/a.corp.contoso.com", "HTTP/a"}) ||
 		!slices.Equal(st.Retrievers, []string{"S-1-5-21-1-2-3-1100"}) {
 		t.Fatalf("got %+v, %v", st, err)
 	}
-	st, err = parseGMSAState(mk("4098"))
+	st, err = parseGMSAState(mk("4098"), false)
 	if err != nil || st.Enabled {
 		t.Fatalf("4098: got %+v, %v", st, err)
 	}
@@ -203,13 +219,13 @@ func TestParseGMSAStateRetrieversExact(t *testing.T) {
 		})
 	}
 	ace := ACE{Type: AceAccessAllowed, Mask: gmsaRetrieveMask, SID: "S-1-5-21-1-2-3-1100"}
-	st, err := parseGMSAState(mk(&SecurityDescriptor{Owner: sidBuiltinAdmins, DACL: &ACL{Revision: aclRevision, ACEs: []ACE{ace}}}))
+	st, err := parseGMSAState(mk(&SecurityDescriptor{Owner: sidBuiltinAdmins, DACL: &ACL{Revision: aclRevision, ACEs: []ACE{ace}}}), false)
 	if err != nil || !st.RetrieversExact {
 		t.Fatalf("exact: %+v, %v", st, err)
 	}
 	odd := ace
 	odd.Mask = 0x10000000
-	st, err = parseGMSAState(mk(&SecurityDescriptor{Owner: sidBuiltinAdmins, DACL: &ACL{Revision: aclRevision, ACEs: []ACE{odd}}}))
+	st, err = parseGMSAState(mk(&SecurityDescriptor{Owner: sidBuiltinAdmins, DACL: &ACL{Revision: aclRevision, ACEs: []ACE{odd}}}), false)
 	if err != nil || st.RetrieversExact || !slices.Equal(st.Retrievers, []string{ace.SID}) {
 		t.Fatalf("inexact: %+v, %v", st, err)
 	}
