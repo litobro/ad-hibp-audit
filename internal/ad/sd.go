@@ -508,6 +508,41 @@ func (sd *SecurityDescriptor) WithAddedACE(want ACE) (*SecurityDescriptor, error
 	return out, nil
 }
 
+// Equal reports whether a and b are the same ACE: type, flags, mask, object
+// flags and types (where present), and trustee; an undecoded ACE equals
+// only the same bytes.
+func (a ACE) Equal(b ACE) bool {
+	if a.Raw != nil || b.Raw != nil {
+		return a.Raw != nil && b.Raw != nil && string(a.Raw) == string(b.Raw)
+	}
+	return a.Type == b.Type && a.Flags == b.Flags && a.Mask == b.Mask && a.ObjectFlags == b.ObjectFlags &&
+		(a.ObjectFlags&AceObjectTypePresent == 0 || a.ObjectType == b.ObjectType) &&
+		(a.ObjectFlags&AceInheritedObjectTypePresent == 0 || a.InheritedObjectType == b.InheritedObjectType) &&
+		strings.EqualFold(a.SID, b.SID)
+}
+
+// WithoutACE returns a DACL-only descriptor for writing back with the
+// DACL_SECURITY_INFORMATION flag: the explicit ACEs in order, minus every
+// one Equal to want (inherited ACEs are dropped; the directory recomputes
+// them). removed counts the ACEs taken out; it is 0 when want is not an
+// explicit ACE of sd. A NULL DACL is refused.
+func (sd *SecurityDescriptor) WithoutACE(want ACE) (out *SecurityDescriptor, removed int, err error) {
+	if sd.DACL == nil {
+		return nil, 0, ErrNilDACL
+	}
+	out = &SecurityDescriptor{Control: sd.Control & (SEDACLProtected | SEDACLAutoInherited), DACL: &ACL{Revision: aclRevisionDS}}
+	for _, a := range sd.DACL.ACEs {
+		switch {
+		case a.Flags&AceInherited != 0:
+		case a.Equal(want):
+			removed++
+		default:
+			out.DACL.ACEs = append(out.DACL.ACEs, a)
+		}
+	}
+	return out, removed, nil
+}
+
 // DACLProtected reports whether inheritance from the parent is blocked.
 func (sd *SecurityDescriptor) DACLProtected() bool { return sd.Control&SEDACLProtected != 0 }
 

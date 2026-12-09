@@ -50,7 +50,7 @@ const (
 func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
 	c := &comparer{ctx: ctx, want: want, r: r, found: map[string]Finding{},
 		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{},
-		wantedAny: map[string]bool{}, domainPrefix: domainPrefix(want.DomainAdminsSID)}
+		wantedAny: map[string]bool{}}
 	for _, t := range want.Targets {
 		for _, a := range t.ACEs {
 			c.wantedAny[strings.ToUpper(a)] = true
@@ -87,9 +87,6 @@ type comparer struct {
 	// wantedAny holds every wanted ACE of every target (upper-cased SDDL):
 	// an inherited adhibp ACE matching one is adhibp's own nested grant.
 	wantedAny map[string]bool
-	// domainPrefix is the managed domain's SID without the RID ("" when
-	// Desired has no Domain Admins SID).
-	domainPrefix string
 }
 
 func (c *comparer) run() {
@@ -245,25 +242,30 @@ func (c *comparer) group(w GroupWant) {
 	}
 }
 
-// privileged reports whether sid is a tier-0 trustee: SYSTEM; the
+func (c *comparer) privileged(sid string) bool { return IsPrivileged(sid, c.want.DomainAdminsSID) }
+
+// IsPrivileged reports whether sid is a tier-0 trustee: SYSTEM; the
 // built-in Administrators, Account, Server, Print or Backup Operators; the
-// managed domain's Domain Admins; or Domain Admins (512), Schema Admins
-// (518), Enterprise Admins (519) or Group Policy Creator Owners (520) of the
-// managed domain only. The same RIDs of another domain are not privileged,
-// so this does not use ad.IsPrivilegedSID (RID-only).
-func (c *comparer) privileged(sid string) bool {
+// managed domain's Domain Admins (domainAdminsSID); or Domain Admins (512),
+// Schema Admins (518), Enterprise Admins (519) or Group Policy Creator
+// Owners (520) of the managed domain only (the domain prefix of
+// domainAdminsSID). The same RIDs of another domain are not privileged, so
+// this does not use ad.IsPrivilegedSID (RID-only). plan uses it for its
+// guard warnings and changes, so drift and plan never disagree.
+func IsPrivileged(sid, domainAdminsSID string) bool {
 	switch strings.ToUpper(sid) {
 	case "S-1-5-18", "S-1-5-32-544", "S-1-5-32-548", "S-1-5-32-549", "S-1-5-32-550", "S-1-5-32-551":
 		return true
 	}
-	if c.want.DomainAdminsSID != "" && strings.EqualFold(sid, c.want.DomainAdminsSID) {
+	if domainAdminsSID != "" && strings.EqualFold(sid, domainAdminsSID) {
 		return true
 	}
-	if c.domainPrefix == "" {
+	prefix := domainPrefix(domainAdminsSID)
+	if prefix == "" {
 		return false
 	}
 	i := strings.LastIndex(sid, "-")
-	if i < 0 || !strings.EqualFold(sid[:i], c.domainPrefix) {
+	if i < 0 || !strings.EqualFold(sid[:i], prefix) {
 		return false
 	}
 	switch sid[i+1:] {
@@ -297,40 +299,48 @@ func unparsed(e ad.ACE) string {
 	return fmt.Sprintf("unparsed ACE type %#02x %x", e.Type, e.Raw)
 }
 
-// guardHole returns the display of e when it is an explicit ACE that lets
-// a non-tier-0 trustee other than the adhibp identities change the group's
-// membership, DACL or owner, else "". Inherited ACEs (domain-wide
-// delegations) and inherit-only ACEs (they grant nothing on the group
-// itself) are ignored. An ACE this package cannot decode (callback types,
-// application data) fails closed: its trustee cannot be ruled out.
 func (c *comparer) guardHole(e ad.ACE) string {
+	_, found := GuardHole(e, c.want.SyncSID, c.want.AuditSID, c.want.DomainAdminsSID)
+	return found
+}
+
+// GuardHole reports whether e is an explicit ACE that lets a non-tier-0
+// trustee other than the adhibp identities (syncSID, auditSID) change a
+// managed group's membership, DACL or owner, and returns its display.
+// Inherited ACEs (domain-wide delegations) and inherit-only ACEs (they
+// grant nothing on the group itself) are ignored. An ACE this package
+// cannot decode (callback types, application data) fails closed: its
+// trustee cannot be ruled out. plan uses it for its guard warnings and
+// changes.
+func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, string) {
 	if e.Flags&(ad.AceInherited|ad.AceInheritOnly) != 0 {
-		return ""
+		return false, ""
 	}
 	if e.Raw != nil {
-		return unparsed(e)
+		return true, unparsed(e)
 	}
 	if e.Type != ad.AceAccessAllowed && e.Type != ad.AceAccessAllowedObject {
-		return ""
+		return false, ""
 	}
-	if c.privileged(e.SID) || c.isAdhibp(e.SID) {
-		return ""
+	if IsPrivileged(e.SID, domainAdminsSID) || isSID(e.SID, syncSID) || isSID(e.SID, auditSID) {
+		return false, ""
 	}
 	if e.Mask&(ad.RightWriteDAC|ad.RightWriteOwner|ad.RightGenericAll|ad.RightGenericWrite) != 0 {
-		return e.SDDL()
+		return true, e.SDDL()
 	}
 	if e.Mask&(ad.RightDSWriteProperty|ad.RightDSSelf) != 0 {
 		typed := e.Type == ad.AceAccessAllowedObject && e.ObjectFlags&ad.AceObjectTypePresent != 0
 		if !typed || e.ObjectType == ad.AttrMember || e.ObjectType == attrMembership || !harmlessWriteTypes[e.ObjectType] {
-			return e.SDDL()
+			return true, e.SDDL()
 		}
 	}
-	return ""
+	return false, ""
 }
 
+func isSID(sid, want string) bool { return want != "" && strings.EqualFold(sid, want) }
+
 func (c *comparer) isAdhibp(sid string) bool {
-	return (c.want.SyncSID != "" && strings.EqualFold(sid, c.want.SyncSID)) ||
-		(c.want.AuditSID != "" && strings.EqualFold(sid, c.want.AuditSID))
+	return isSID(sid, c.want.SyncSID) || isSID(sid, c.want.AuditSID)
 }
 
 // aceKey is the SDDL of e with the inherited marker cleared, upper-cased:

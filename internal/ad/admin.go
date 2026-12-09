@@ -16,6 +16,10 @@ import (
 type Admin interface {
 	Directory
 	GroupFinder
+	ObjectReader
+	// DomainSID is the objectSid of the domain head (the managed domain's
+	// SID; Domain Admins is DomainSID-512).
+	DomainSID(ctx context.Context) (string, error)
 	// DomainDN is the domain naming context, e.g. DC=corp,DC=contoso,DC=com.
 	DomainDN() string
 	// Server is the DNS name of the domain controller this connection is

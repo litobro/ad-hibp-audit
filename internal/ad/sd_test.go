@@ -234,3 +234,32 @@ func TestWithAddedACEType0x10IsNotDeny(t *testing.T) {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
+
+func TestWithoutACE(t *testing.T) {
+	sid := "S-1-5-21-1-2-3-1105"
+	want := ACE{Type: AceAccessAllowedObject, Mask: RightDSControlAccess, ObjectFlags: AceObjectTypePresent, ObjectType: RightReplGetChanges, SID: sid}
+	broader := want
+	broader.Mask |= RightDSWriteProperty
+	inherited := want
+	inherited.Flags = AceInherited
+	other := ACE{Type: AceAccessAllowed, Mask: RightGenericRead, SID: sid}
+	sd := &SecurityDescriptor{Control: SEDACLProtected, Owner: "S-1-5-32-544", DACL: &ACL{Revision: aclRevisionDS,
+		ACEs: []ACE{other, want, broader, inherited, want}}}
+	out, n, err := sd.WithoutACE(want)
+	if err != nil || n != 2 {
+		t.Fatalf("removed %d, err %v", n, err)
+	}
+	if len(out.DACL.ACEs) != 2 || !out.DACL.ACEs[0].Equal(other) || !out.DACL.ACEs[1].Equal(broader) || out.Control&SEDACLProtected == 0 || out.Owner != "" {
+		t.Fatalf("out %+v", out)
+	}
+	if _, n, _ := sd.WithoutACE(ACE{Type: AceAccessAllowed, Mask: RightGenericRead, SID: "S-1-5-21-1-2-3-9"}); n != 0 {
+		t.Fatal("removed an ACE of another trustee")
+	}
+	if _, _, err := (&SecurityDescriptor{}).WithoutACE(want); err != ErrNilDACL {
+		t.Fatalf("NULL DACL: %v", err)
+	}
+	raw := ACE{Type: 0x0B, Raw: []byte{0x0B, 0, 8, 0, 1, 2, 3, 4}}
+	if !raw.Equal(ACE{Raw: []byte{0x0B, 0, 8, 0, 1, 2, 3, 4}}) || raw.Equal(want) {
+		t.Fatal("raw ACE equality")
+	}
+}

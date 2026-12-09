@@ -65,7 +65,7 @@ func (f *FakeAdmin) newGUID() GUID {
 
 func (f *FakeAdmin) newSID(sam string) string {
 	f.nextRID++
-	s := fmt.Sprintf("S-1-5-21-1000-2000-3000-%d", f.nextRID)
+	s := fmt.Sprintf("%s-%d", FakeDomainSID, f.nextRID)
 	f.sids[strings.ToLower(sam)] = s
 	return s
 }
@@ -216,6 +216,13 @@ func cnOfDN(dn string) string {
 	_, v, _ := strings.Cut(first, "=")
 	return v
 }
+
+// FakeDomainSID is the domain SID of every FakeAdmin; the SIDs it hands
+// out are below it.
+const FakeDomainSID = "S-1-5-21-1000-2000-3000"
+
+// DomainSID returns FakeDomainSID.
+func (f *FakeAdmin) DomainSID(context.Context) (string, error) { return FakeDomainSID, nil }
 
 func (f *FakeAdmin) SIDOf(_ context.Context, sam string) (string, error) {
 	f.mu.Lock()

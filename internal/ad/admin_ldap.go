@@ -56,6 +56,15 @@ func sidOf(e *ldap.Entry) (string, error) {
 	return s, err
 }
 
+// DomainSID reads the objectSid of the domain head.
+func (d *ldapDir) DomainSID(ctx context.Context) (string, error) {
+	e, err := d.one(ctx, d.baseDN, ldap.ScopeBaseObject, "(objectClass=*)", []string{"objectSid"})
+	if err != nil {
+		return "", err
+	}
+	return sidOf(e)
+}
+
 func (d *ldapDir) SIDOf(ctx context.Context, sam string) (string, error) {
 	e, err := d.one(ctx, d.baseDN, ldap.ScopeWholeSubtree, "(sAMAccountName="+ldap.EscapeFilter(sam)+")", []string{"objectSid"})
 	if err != nil {
