@@ -194,52 +194,70 @@ func runDrift(args []string, e *env) int {
 	return driftExit(len(findings), len(errs))
 }
 
-// notReverted lists the findings no change of the revert plan fixes, as
-// "not reverted: ..." lines.
-func notReverted(findings []drift.Finding, changes []plan.Change) []string {
-	// A renamed PSO or group: the plan names it by its live name.
-	alias := map[string]string{}
-	for _, f := range findings {
-		if f.Attribute == "name" {
-			alias[strings.ToLower(f.Object)] = f.Found
-		}
-	}
-	covered := func(f drift.Finding) bool {
-		for _, c := range changes {
-			switch {
-			case f.Kind == "logon-right" && c.Kind == "logon-right",
-				f.Kind == "eventsource" && c.Kind == "eventlog":
-				return true
-			}
-			t := strings.TrimPrefix(c.Target, "group ")
-			if !strings.EqualFold(t, f.Object) && !strings.EqualFold(t, alias[strings.ToLower(f.Object)]) {
-				continue
-			}
-			switch f.Attribute {
-			case "extra ace", "guard":
-				// One change per ACE: it must name this one.
-				if strings.Contains(c.Detail, f.Found) {
-					return true
-				}
-			default:
-				return true
-			}
-		}
-		return false
-	}
+// revertHints turns the findings left after a revert (or found when
+// there was nothing to revert) into "not reverted: ..." lines, with what
+// to do by hand.
+func revertHints(findings []drift.Finding) []string {
 	var out []string
 	for _, f := range findings {
+		var l string
 		switch {
 		case f.Attribute == "name" && (f.Kind == "pso" || f.Kind == "group"):
-			out = append(out, fmt.Sprintf("not reverted: rename %s back by hand", f.Object))
-		case covered(f):
+			l = fmt.Sprintf("rename %s back by hand", f.Object)
 		case strings.HasPrefix(f.Found, "unparsed ACE"):
-			out = append(out, fmt.Sprintf("not reverted: remove the unparsed ACE on %s by hand", f.Object))
+			l = fmt.Sprintf("remove the unparsed ACE on %s by hand", f.Object)
+		case f.Attribute == "applies_to":
+			l = fmt.Sprintf("remove the extra applies-to entries on %s by hand", f.Object)
+		case f.Attribute == "extra ace" && inheritedSDDL(f.Found):
+			l = fmt.Sprintf("%s %s extra ace %s: inherited; fixed at its source if it is listed above", f.Kind, f.Object, f.Found)
 		default:
-			out = append(out, fmt.Sprintf("not reverted: %s %s %s (no change planned; check by hand)", f.Kind, f.Object, f.Attribute))
+			l = fmt.Sprintf("%s %s %s (not fixed by the revert; check by hand)", f.Kind, f.Object, f.Attribute)
 		}
+		out = append(out, "not reverted: "+l)
 	}
 	return out
+}
+
+// inheritedSDDL reports whether an ACE string "(type;flags;...)" carries
+// the ID (inherited) flag.
+func inheritedSDDL(s string) bool {
+	parts := strings.Split(strings.TrimPrefix(s, "("), ";")
+	if len(parts) < 2 {
+		return false
+	}
+	f := parts[1]
+	for k := 0; k+1 < len(f); k += 2 {
+		if f[k:k+2] == "ID" {
+			return true
+		}
+	}
+	return false
+}
+
+// printFindings lists the current differences, as drift does.
+func (e *env) printFindings(findings []drift.Finding, errs []drift.CheckError) {
+	for _, f := range findings {
+		fmt.Fprintf(e.out, "drifted: %s %s %s: expected %s, found %s\n", f.Kind, f.Object, f.Attribute, f.Expected, f.Found)
+	}
+	for _, ce := range errs {
+		fmt.Fprintf(e.out, "could not check: %s: %s\n", ce.Row, ce.Detail)
+	}
+}
+
+// printHints lists what is left and returns the exit code: 1 when
+// something is left, else 0.
+func (e *env) printHints(findings []drift.Finding, errs []drift.CheckError) int {
+	left := revertHints(findings)
+	for _, l := range left {
+		fmt.Fprintln(e.out, l)
+	}
+	for _, ce := range errs {
+		fmt.Fprintf(e.out, "could not check: %s: %s\n", ce.Row, ce.Detail)
+	}
+	if len(left) > 0 {
+		return 1
+	}
+	return 0
 }
 
 // driftRevert re-applies the latest version against live state, fixing only
@@ -266,27 +284,15 @@ func (e *env) driftRevert(c *common, yes bool) int {
 	if err != nil {
 		return e.finish(cmd, err)
 	}
-	left := notReverted(findings, p.Changes)
-	report := func() {
-		for _, l := range left {
-			fmt.Fprintln(e.out, l)
-		}
-		for _, ce := range errs {
-			fmt.Fprintf(e.out, "could not check: %s: %s\n", ce.Row, ce.Detail)
-		}
-	}
 	if len(p.Changes) == 0 {
+		printWarnings(e.out, p)
 		fmt.Fprintf(e.out, "nothing to revert (version %d)\n", v.ID)
-		report()
-		if len(left) > 0 {
-			return 1
-		}
-		return 0
+		return e.printHints(findings, errs)
 	}
 	if err := p.Render(e.out); err != nil {
 		return e.finish(cmd, err)
 	}
-	report()
+	e.printFindings(findings, errs)
 	if !yes {
 		fmt.Fprint(e.out, "apply these changes? [y/N] ")
 		if !confirm(e.in) {
@@ -314,8 +320,27 @@ func (e *env) driftRevert(c *common, yes bool) int {
 	if recErr != nil {
 		return e.finish(cmd, recErr)
 	}
-	if desErr != nil || len(left) > 0 {
-		return 1 // desiredAfterApply reported its error; left was listed
+	// What is left comes from a fresh compare, not from the plan.
+	after, afterErrs, err := src.compare(ctx)
+	if err != nil {
+		fmt.Fprintf(e.errOut, "could not compare again after the revert: %v; run adhibp drift\n", err)
+		return 1
+	}
+	if code := e.printHints(after, afterErrs); code != 0 || desErr != nil {
+		return 1 // desiredAfterApply reported its own error
 	}
 	return 0
+}
+
+// printWarnings prints the plan's warnings as Render does, for the
+// empty-plan path where the plan itself is not rendered.
+func printWarnings(w io.Writer, p *plan.Plan) {
+	ws := append(append([]string(nil), p.Warnings...), p.ExpiryWarnings...)
+	if len(ws) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "Warnings (%d):\n", len(ws))
+	for _, s := range ws {
+		fmt.Fprintf(w, "  ! %s\n", s)
+	}
 }

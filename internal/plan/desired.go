@@ -58,13 +58,25 @@ func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 	if len(m.psoTargets) != len(roles) {
 		return drift.Desired{}, fmt.Errorf("plan: desired state: %d managed PSOs, want %d", len(m.psoTargets), len(roles))
 	}
+	// A PSO is named by its registry row, not its live name: a rename is
+	// drift, and writing desired.json again must not hide it.
+	regName := map[ad.GUID]string{}
+	for _, o := range df.objs {
+		if o.Kind == KindPSO {
+			regName[o.GUID] = o.Name
+		}
+	}
 	for i, p := range roles {
 		t := m.psoTargets[i]
 		g, err := guidOf(t.DN)
 		if err != nil {
 			return drift.Desired{}, err
 		}
-		out.PSOs = append(out.PSOs, drift.PSOWant{GUID: g, Name: t.Name, Settings: psoSettings(p),
+		name := t.Name
+		if n, ok := regName[g]; ok {
+			name = n
+		}
+		out.PSOs = append(out.PSOs, drift.PSOWant{GUID: g, Name: name, Settings: psoSettings(p),
 			Fields: append([]string(nil), drift.PSOFields...), AppliesTo: []string{m.groupDN[strings.ToLower(p.Group)]}})
 	}
 

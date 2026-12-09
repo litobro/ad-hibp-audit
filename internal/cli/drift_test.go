@@ -308,6 +308,8 @@ func TestDriftRevertIgnoresUnappliedEdits(t *testing.T) {
 
 func TestDriftRevertNothing(t *testing.T) {
 	h := installedRevert(t)
+	_, before := h.desired()
+	writes := h.desiredWrites()
 	code, out := h.driftRevert("", "--yes", "-m", "undo")
 	if code != 0 || !strings.Contains(out, "nothing to revert") {
 		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
@@ -315,10 +317,15 @@ func TestDriftRevertNothing(t *testing.T) {
 	if len(h.versions()) != 1 || h.event(events.EvAdminAction) != nil {
 		t.Fatal("nothing to revert recorded something")
 	}
+	if _, after := h.desired(); string(after.Data) != string(before.Data) || h.desiredWrites() != writes {
+		t.Fatal("desired.json rewritten")
+	}
 }
 
 func TestDriftRevertDeclined(t *testing.T) {
 	h, p := driftedPSO(t)
+	_, before := h.desired()
+	writes := h.desiredWrites()
 	code, out := h.driftRevert("n\n", "-m", "undo")
 	if code != 1 || !strings.Contains(out, "[y/N]") {
 		t.Fatalf("exit %d: %s", code, out)
@@ -328,6 +335,9 @@ func TestDriftRevertDeclined(t *testing.T) {
 	}
 	if len(h.versions()) != 1 || h.event(events.EvAdminAction) != nil {
 		t.Fatal("declined revert recorded something")
+	}
+	if _, after := h.desired(); string(after.Data) != string(before.Data) || h.desiredWrites() != writes {
+		t.Fatal("desired.json rewritten")
 	}
 }
 
@@ -366,7 +376,7 @@ func TestDriftRevertRecordsKind(t *testing.T) {
 }
 
 func TestDriftRevertPartial(t *testing.T) {
-	h, p := driftedPSO(t)
+	h, _ := driftedPSO(t)
 	before := h.configBytes()
 	h.e.openAdmin = func(context.Context, string, string) (ad.Admin, error) {
 		return failUpdate{Admin: h.adm}, nil
@@ -384,7 +394,6 @@ func TestDriftRevertPartial(t *testing.T) {
 	if !strings.Contains(h.err.String(), "adhibp drift") {
 		t.Fatalf("stderr %q", h.err.String())
 	}
-	_ = p
 }
 
 // A renamed group is a finding no change can fix: it is listed after the
@@ -423,30 +432,93 @@ func TestDriftRevertListsUnparsedTargetACE(t *testing.T) {
 	}
 }
 
-func TestNotReverted(t *testing.T) {
+func TestRevertHints(t *testing.T) {
 	fs := []drift.Finding{
 		{Kind: "pso", Object: "PSO-A", Attribute: "min_length", Found: "12"},
 		{Kind: "group", Object: "G", Attribute: "guard", Found: "unparsed ACE type 0x0b 0b"},
-		{Kind: "group", Object: "G", Attribute: "guard", Found: "(A;;WD;;;S-1-5-21-9)"},
-		{Kind: "ace", Object: "domain head", Attribute: "extra ace", Found: "unparsed ACE type 0x0b 0c"},
-		{Kind: "group", Object: "H", Attribute: "guard", Found: "NULL DACL"},
-		{Kind: "logon-right", Object: "S-1-5-21-7", Attribute: "logon right"},
-		{Kind: "group", Object: "G", Attribute: "name", Found: "G2"},
+		{Kind: "pso", Object: "PSO-A", Attribute: "applies_to", Found: "CN=G,DC=x; CN=Other,DC=x"},
+		{Kind: "ace", Object: "OU=Staff", Attribute: "extra ace", Found: "(A;CIIOID;RP;;;S-1-5-21-9)"},
+		{Kind: "ace", Object: "OU=Staff", Attribute: "extra ace", Found: "(A;CI;RP;;;S-1-5-21-9)"},
+		{Kind: "pso", Object: "PSO-B", Attribute: "name", Found: "PSO-C"},
 	}
-	cs := []plan.Change{
-		{Kind: "pso", Action: "update", Target: "PSO-A"},
-		{Kind: "ace", Action: "remove", Target: "group G", Detail: "x can unknown rights (explicit ACE, not tier 0): unparsed ACE type 0x0b 0b"},
-		{Kind: "logon-right", Action: "grant", Target: "gmsa-hibp-sync$"},
-	}
-	got := notReverted(fs, cs)
 	want := []string{
-		"not reverted: group G guard (no change planned; check by hand)",
-		"not reverted: remove the unparsed ACE on domain head by hand",
-		"not reverted: group H guard (no change planned; check by hand)",
-		"not reverted: rename G back by hand",
+		"not reverted: pso PSO-A min_length (not fixed by the revert; check by hand)",
+		"not reverted: remove the unparsed ACE on G by hand",
+		"not reverted: remove the extra applies-to entries on PSO-A by hand",
+		"not reverted: ace OU=Staff extra ace (A;CIIOID;RP;;;S-1-5-21-9): inherited; fixed at its source if it is listed above",
+		"not reverted: ace OU=Staff extra ace (not fixed by the revert; check by hand)",
+		"not reverted: rename PSO-B back by hand",
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %q", got)
+	if got := revertHints(fs); !slices.Equal(got, want) {
+		t.Fatalf("got\n%s", strings.Join(got, "\n"))
+	}
+}
+
+func (h *harness) renamePSO(name string) ad.PSOInfo {
+	h.t.Helper()
+	p := h.firstPSO()
+	q := p
+	q.Name = name
+	h.adm.SetPSO(p.GUID, q)
+	return p
+}
+
+func TestDriftListsPSORename(t *testing.T) {
+	h := installedDrift(t)
+	p := h.renamePSO("PSO-Renamed")
+	code, out := h.drift()
+	if code != 1 || !strings.Contains(out, "pso "+p.Name+" name: expected "+p.Name+", found PSO-Renamed") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+}
+
+func TestDriftRevertListsPSORename(t *testing.T) {
+	h := installedRevert(t)
+	p := h.renamePSO("PSO-Renamed")
+	q := h.psoByGUID(p.GUID)
+	q.Settings.MinLength = 12
+	h.adm.SetPSO(p.GUID, q)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "not reverted: rename "+p.Name+" back by hand") || !strings.Contains(out, "applied 1 changes") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if h.psoByGUID(p.GUID).Settings.MinLength != 15 {
+		t.Fatal("setting not reverted")
+	}
+	d, _ := h.desired()
+	if d.Version != 2 || !slices.ContainsFunc(d.PSOs, func(w drift.PSOWant) bool { return w.GUID == p.GUID && w.Name == p.Name }) {
+		t.Fatalf("desired.json PSOs %+v (version %d)", d.PSOs, d.Version)
+	}
+	if code, out := h.drift(); code != 1 || !strings.Contains(out, "pso "+p.Name+" name") {
+		t.Fatalf("rename hidden after revert: exit %d: %s", code, out)
+	}
+}
+
+// A change on an object does not hide another difference on it: the
+// findings are taken again after the revert.
+func TestDriftRevertListsExtraAppliesTo(t *testing.T) {
+	h, p := driftedPSO(t)
+	q := h.psoByGUID(p.GUID)
+	q.AppliesTo = append(q.AppliesTo, "CN=Other,"+testDomainDN)
+	h.adm.SetPSO(p.GUID, q)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "not reverted: remove the extra applies-to entries on "+p.Name+" by hand") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if h.psoByGUID(p.GUID).Settings.MinLength != 15 {
+		t.Fatal("setting not reverted")
+	}
+}
+
+func TestDriftRevertNothingShowsWarnings(t *testing.T) {
+	h := installedRevert(t)
+	p := h.firstPSO()
+	p.AppliesTo = append(p.AppliesTo, "CN=Other,"+testDomainDN)
+	h.adm.SetPSO(p.GUID, p)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "nothing to revert") || !strings.Contains(out, "! PSO "+p.Name+" also applies to CN=Other,") ||
+		!strings.Contains(out, "not reverted: remove the extra applies-to entries on "+p.Name+" by hand") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
 	}
 }
 

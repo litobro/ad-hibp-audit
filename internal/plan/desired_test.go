@@ -347,3 +347,30 @@ func TestLedgerLossDriftState(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+// A renamed PSO keeps the name its registry row records, so drift sees the
+// rename and writing desired.json again does not clear it.
+func TestDesiredStateNamesPSOFromRegistry(t *testing.T) {
+	e := installed(t)
+	ctx := context.Background()
+	ps, err := e.ad.ListPSOs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p ad.PSOInfo
+	for _, x := range ps {
+		if x.Name == "PSO-Rotate" {
+			p = x
+		}
+	}
+	p.Name = "PSO-Renamed"
+	e.ad.SetPSO(p.GUID, p)
+	d := e.desired(t)
+	var names []string
+	for _, w := range d.PSOs {
+		names = append(names, w.Name)
+	}
+	if !slices.Contains(names, "PSO-Rotate") || slices.Contains(names, "PSO-Renamed") {
+		t.Fatalf("PSO names %q", names)
+	}
+}
