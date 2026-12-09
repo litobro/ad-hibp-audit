@@ -3,11 +3,14 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 )
 
@@ -144,7 +147,7 @@ func TestDriftExitCodes(t *testing.T) {
 
 func TestDriftSubcommandsNotYet(t *testing.T) {
 	h := installedDrift(t)
-	for _, sub := range []string{"revert", "adopt"} {
+	for _, sub := range []string{"adopt"} {
 		code, out := h.drift(sub)
 		if code != 2 || !strings.Contains(out+h.err.String(), "not available yet") {
 			t.Fatalf("%s: exit %d %s", sub, code, out)
@@ -152,5 +155,310 @@ func TestDriftSubcommandsNotYet(t *testing.T) {
 	}
 	if code, _ := h.drift("bogus"); code != 2 {
 		t.Fatalf("bogus: exit %d", code)
+	}
+	if code, _ := h.drift("-m", "x"); code != 2 {
+		t.Fatalf("-m without a subcommand: exit %d", code)
+	}
+}
+
+// installedRevert is installed with adhibp.yaml visible to the fake host
+// from the first apply, so it is registered as it is on a real install and
+// a revert plan holds only the drift.
+func installedRevert(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	h.host.Paths[h.root+`\adhibp.yaml`] = plan.FakePath{}
+	if code := h.apply("first install"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	return h
+}
+
+func (h *harness) driftRevert(in string, args ...string) (int, string) {
+	h.t.Helper()
+	h.reset()
+	h.e.in = strings.NewReader(in)
+	code := runDrift(h.args(append([]string{"revert"}, args...)...), h.e)
+	return code, h.out.String()
+}
+
+// addACE appends an explicit ACE to dn's DACL behind apply's back.
+func (h *harness) addACE(dn string, a ad.ACE) {
+	h.t.Helper()
+	sd, err := h.adm.ReadSD(context.Background(), dn)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	sd.DACL.ACEs = append(sd.DACL.ACEs, a)
+	h.adm.SetSD(dn, sd)
+}
+
+func (h *harness) sidOf(sam string) string {
+	h.t.Helper()
+	s, err := h.adm.SIDOf(context.Background(), sam)
+	if err != nil {
+		h.t.Fatalf("SID of %s: %v", sam, err)
+	}
+	return s
+}
+
+func (h *harness) psoByGUID(g ad.GUID) ad.PSOInfo {
+	h.t.Helper()
+	p, err := h.adm.ReadPSOByGUID(context.Background(), g)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return p
+}
+
+// driftedPSO lowers min_length on the first PSO behind apply's back.
+func driftedPSO(t *testing.T) (*harness, ad.PSOInfo) {
+	t.Helper()
+	h := installedRevert(t)
+	p := h.firstPSO()
+	p.Settings.MinLength = 12
+	h.adm.SetPSO(p.GUID, p)
+	return h, p
+}
+
+func TestDriftRevertRestoresPSOSetting(t *testing.T) {
+	h, p := driftedPSO(t)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if !strings.Contains(out, "update pso "+p.Name) {
+		t.Fatalf("plan not rendered: %s", out)
+	}
+	if got := h.psoByGUID(p.GUID).Settings.MinLength; got != 15 {
+		t.Fatalf("min_length %d after revert", got)
+	}
+	if code, out := h.drift(); code != 0 {
+		t.Fatalf("drift after revert: exit %d: %s", code, out)
+	}
+}
+
+func TestDriftRevertRemovesGuardACE(t *testing.T) {
+	h := installedRevert(t)
+	help := h.adm.AddPrincipal("HelpDesk")
+	group := h.firstPSO().AppliesTo[0]
+	guard := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.AttrMember, SID: help}
+	h.addACE(group, guard)
+	sd, _ := h.adm.ReadSD(context.Background(), group)
+	sd.Owner = help
+	h.adm.SetSD(group, sd)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if !strings.Contains(out, "remove ace group ") || !strings.Contains(out, "set owner group ") {
+		t.Fatalf("plan: %s", out)
+	}
+	sd, _ = h.adm.ReadSD(context.Background(), group)
+	if sd.HasACE(guard) || sd.Owner != ad.FakeDomainSID+"-512" {
+		t.Fatalf("after revert: owner %s, guard kept %t", sd.Owner, sd.HasACE(guard))
+	}
+}
+
+func TestDriftRevertRevokesExtraGMSAACE(t *testing.T) {
+	h := installedRevert(t)
+	aud := h.sidOf("gmsa-hibp-aud$")
+	deny := ad.ACE{Type: ad.AceAccessDeniedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.RightReplGetChangesAll, SID: aud}
+	extra := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSControlAccess, ObjectFlags: ad.AceObjectTypePresent,
+		ObjectType: ad.MustGUID("ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501"), SID: aud}
+	h.addACE(testDomainDN, deny)
+	h.addACE(testDomainDN, extra)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if !strings.Contains(out, "remove ace domain head") || !strings.Contains(out, "revoke ace domain head") {
+		t.Fatalf("plan: %s", out)
+	}
+	sd, _ := h.adm.ReadSD(context.Background(), testDomainDN)
+	if slices.ContainsFunc(sd.DACL.ACEs, deny.Equal) || slices.ContainsFunc(sd.DACL.ACEs, extra.Equal) {
+		t.Fatalf("ACEs kept: %+v", sd.DACL.ACEs)
+	}
+}
+
+func TestDriftRevertIgnoresUnappliedEdits(t *testing.T) {
+	h, p := driftedPSO(t)
+	v1 := h.versions()[0]
+	h.editConfig("min_length: 15", "min_length: 16")
+	before := h.configBytes()
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if got := h.psoByGUID(p.GUID).Settings.MinLength; got != 15 {
+		t.Fatalf("min_length %d: revert used the file, not the version", got)
+	}
+	if string(h.configBytes()) != string(before) {
+		t.Fatal("adhibp.yaml changed")
+	}
+	vs := h.versions()
+	if string(vs[0].Config) != string(v1.Config) || vs[0].SHA256 != v1.SHA256 {
+		t.Fatal("recorded config is not the version's")
+	}
+}
+
+func TestDriftRevertNothing(t *testing.T) {
+	h := installedRevert(t)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 0 || !strings.Contains(out, "nothing to revert") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if len(h.versions()) != 1 || h.event(events.EvAdminAction) != nil {
+		t.Fatal("nothing to revert recorded something")
+	}
+}
+
+func TestDriftRevertDeclined(t *testing.T) {
+	h, p := driftedPSO(t)
+	code, out := h.driftRevert("n\n", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "[y/N]") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if got := h.psoByGUID(p.GUID).Settings.MinLength; got != 12 {
+		t.Fatalf("declined revert changed min_length to %d", got)
+	}
+	if len(h.versions()) != 1 || h.event(events.EvAdminAction) != nil {
+		t.Fatal("declined revert recorded something")
+	}
+}
+
+func TestDriftRevertRequiresReason(t *testing.T) {
+	h, p := driftedPSO(t)
+	if code, _ := h.driftRevert("", "--yes"); code == 0 {
+		t.Fatal("no reason accepted")
+	}
+	if got := h.psoByGUID(p.GUID).Settings.MinLength; got != 12 {
+		t.Fatal("changed without a reason")
+	}
+}
+
+func TestDriftRevertRecordsKind(t *testing.T) {
+	h, _ := driftedPSO(t)
+	v1 := h.versions()[0]
+	if code, out := h.driftRevert("y\n", "-m", "undo"); code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	vs := h.versions()
+	if len(vs) != 2 || vs[0].ID != 2 || vs[0].Kind != "drift_revert" || vs[0].Reason != "undo" || string(vs[0].Config) != string(v1.Config) || vs[0].SHA256 != v1.SHA256 {
+		t.Fatalf("versions %+v", vs[0])
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["action"] != "drift_revert" || ev.Fields["config_version"] != "2" || ev.Fields["reason"] != "undo" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+	for _, e := range h.events {
+		if e.ID == events.EvAdminAction && e.Fields["action"] != "drift_revert" {
+			t.Fatalf("other 1900: %+v", e)
+		}
+	}
+	if d, _ := h.desired(); d.Version != 2 {
+		t.Fatalf("desired.json version %d", d.Version)
+	}
+}
+
+func TestDriftRevertPartial(t *testing.T) {
+	h, p := driftedPSO(t)
+	before := h.configBytes()
+	h.e.openAdmin = func(context.Context, string, string) (ad.Admin, error) {
+		return failUpdate{Admin: h.adm}, nil
+	}
+	if code, out := h.driftRevert("", "--yes", "-m", "undo"); code != 1 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["action"] != "drift_revert" || ev.Fields["outcome"] != "partial" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+	if len(h.versions()) != 1 || string(h.configBytes()) != string(before) {
+		t.Fatal("partial revert recorded a version or touched the file")
+	}
+	if !strings.Contains(h.err.String(), "adhibp drift") {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+	_ = p
+}
+
+// A renamed group is a finding no change can fix: it is listed after the
+// plan. (The administrator's compare names PSOs by their live name, so a
+// PSO rename shows only in the hourly check.)
+func TestDriftRevertListsRename(t *testing.T) {
+	h := installedRevert(t)
+	ctx := context.Background()
+	dn := h.firstPSO().AppliesTo[0]
+	g, err := h.adm.GUIDOf(ctx, dn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := h.adm.ReadGroupAttrs(ctx, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := a.Name
+	a.Name = "renamed"
+	h.adm.SetGroupAttrs(g, a)
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "nothing to revert") || !strings.Contains(out, "not reverted: rename "+name+" back by hand") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if len(h.versions()) != 1 {
+		t.Fatal("version recorded")
+	}
+}
+
+func TestDriftRevertListsUnparsedTargetACE(t *testing.T) {
+	h := installedRevert(t)
+	h.addACE(testDomainDN, ad.ACE{Type: 0x0b, Raw: []byte{0x0b, 0, 8, 0, 1, 2, 3, 4}})
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "not reverted: remove the unparsed ACE on domain head by hand") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+}
+
+func TestNotReverted(t *testing.T) {
+	fs := []drift.Finding{
+		{Kind: "pso", Object: "PSO-A", Attribute: "min_length", Found: "12"},
+		{Kind: "group", Object: "G", Attribute: "guard", Found: "unparsed ACE type 0x0b 0b"},
+		{Kind: "group", Object: "G", Attribute: "guard", Found: "(A;;WD;;;S-1-5-21-9)"},
+		{Kind: "ace", Object: "domain head", Attribute: "extra ace", Found: "unparsed ACE type 0x0b 0c"},
+		{Kind: "group", Object: "H", Attribute: "guard", Found: "NULL DACL"},
+		{Kind: "logon-right", Object: "S-1-5-21-7", Attribute: "logon right"},
+		{Kind: "group", Object: "G", Attribute: "name", Found: "G2"},
+	}
+	cs := []plan.Change{
+		{Kind: "pso", Action: "update", Target: "PSO-A"},
+		{Kind: "ace", Action: "remove", Target: "group G", Detail: "x can unknown rights (explicit ACE, not tier 0): unparsed ACE type 0x0b 0b"},
+		{Kind: "logon-right", Action: "grant", Target: "gmsa-hibp-sync$"},
+	}
+	got := notReverted(fs, cs)
+	want := []string{
+		"not reverted: group G guard (no change planned; check by hand)",
+		"not reverted: remove the unparsed ACE on domain head by hand",
+		"not reverted: group H guard (no change planned; check by hand)",
+		"not reverted: rename G back by hand",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// Findings left after an applied revert are listed and make the exit 1.
+func TestDriftRevertAppliedWithLeftover(t *testing.T) {
+	h, p := driftedPSO(t)
+	h.addACE(testDomainDN, ad.ACE{Type: 0x0b, Raw: []byte{0x0b, 0, 8, 0, 1, 2, 3, 4}})
+	code, out := h.driftRevert("", "--yes", "-m", "undo")
+	if code != 1 || !strings.Contains(out, "not reverted: remove the unparsed ACE on domain head by hand") || !strings.Contains(out, "applied 1 changes") {
+		t.Fatalf("exit %d: %s\n%s", code, out, h.err.String())
+	}
+	if h.psoByGUID(p.GUID).Settings.MinLength != 15 || h.versions()[0].Kind != "drift_revert" {
+		t.Fatal("revert not applied")
 	}
 }
