@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/service"
@@ -50,10 +49,6 @@ func parsePauseDuration(s string) (time.Duration, error) {
 	return d, nil
 }
 
-func hasControlRune(s string) bool {
-	return strings.ContainsFunc(s, unicode.IsControl)
-}
-
 func runPause(args []string, e *env) int {
 	const use = "usage: adhibp pause <duration> -m <reason>   (duration: 90m, 36h, 2d; at most 7d)"
 	var c common
@@ -76,8 +71,8 @@ func runPause(args []string, e *env) int {
 	}
 	// The reason is published in snapshot.json, whose validator rejects
 	// control characters: the sync would then see an invalid snapshot.
-	if hasControlRune(reason) {
-		return e.finish("pause", usagef("the reason must not contain control characters (newline, tab, ...)"))
+	if state.HasControl(reason) {
+		return e.finish("pause", usagef("the reason must not contain control characters (newline, tab, line separator, ...)"))
 	}
 	db, err := c.openLedger(false)
 	if err != nil {

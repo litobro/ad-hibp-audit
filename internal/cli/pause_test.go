@@ -88,7 +88,7 @@ func TestPauseRequiresReason(t *testing.T) {
 
 func TestPauseRefusesControlCharactersInReason(t *testing.T) {
 	h := pausedHarness(t)
-	for _, r := range []string{"line one\nline two", "tab\there", "bell\a"} {
+	for _, r := range []string{"line one\nline two", "tab\there", "bell\a", "line\u2028sep", "para\u2029sep", "c1\u0085mid"} {
 		if code := runPause(h.args("4h", "-m", r), h.e); code != 2 {
 			t.Fatalf("%q: exit %d", r, code)
 		}

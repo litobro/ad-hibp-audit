@@ -46,7 +46,8 @@ func (a *AuditDB) Pause(now time.Time) (*PauseState, error) {
 
 // SetPause replaces the pause row and records a "pause" in pause_history, in
 // one transaction. It is an error if Until is not after Since, the span is
-// over MaxPause, or By or Reason is empty.
+// over MaxPause, or By or Reason is empty or holds a control character
+// (HasControl).
 func (a *AuditDB) SetPause(p PauseState) error {
 	switch {
 	case !p.Until.After(p.Since):
@@ -55,6 +56,10 @@ func (a *AuditDB) SetPause(p PauseState) error {
 		return fmt.Errorf("state: pause is longer than %s", MaxPause)
 	case p.By == "" || p.Reason == "":
 		return errors.New("state: pause needs a by and a reason")
+	case HasControl(p.By) || HasControl(p.Reason):
+		// The snapshot validator refuses them: the sync would find every
+		// snapshot unusable for as long as the pause lasts.
+		return errors.New("state: pause by and reason must not contain control characters")
 	}
 	tx, err := a.db.Begin()
 	if err != nil {

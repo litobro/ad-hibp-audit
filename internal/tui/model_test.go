@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -480,7 +481,7 @@ func TestNoActionsWithoutRunner(t *testing.T) {
 // TestNoControlCharactersReachTheScreen: text from the pipe, event files and
 // history cannot inject terminal escapes or other control characters.
 func TestNoControlCharactersReachTheScreen(t *testing.T) {
-	const evil = "x\x1b[2J\x1b]0;owned\x07\x9b31m\u009b32m\r\n\x00\x7fy"
+	const evil = "x\x1b[2J\x1b]0;owned\x07\x9b31m\u009b32m\r\n\x00\x7f\u2028\u2029\u200b\u200f\u202e\u2066\u2069\ufeffy"
 	src := sampleSource()
 	src.status.Version += evil
 	src.status.Mode += evil
@@ -514,7 +515,7 @@ func TestNoControlCharactersReachTheScreen(t *testing.T) {
 			t.Fatalf("%s: escape byte on screen:\n%q", name, v)
 		}
 		for _, r := range v {
-			if r != '\n' && (r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0) {
+			if r != '\n' && (r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0 || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r)) {
 				t.Fatalf("%s: control character %U on screen:\n%q", name, r, v)
 			}
 		}

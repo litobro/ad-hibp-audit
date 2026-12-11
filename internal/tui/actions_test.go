@@ -202,6 +202,17 @@ func TestActionArgsAreVector(t *testing.T) {
 	}
 	wantIn(t, m.View(), "control characters")
 	wantNotIn(t, m.View(), "\x1b[2J")
+	// So are the separators and invisible format characters the snapshot
+	// validator or the screen would trip on.
+	for _, bad := range []string{"a\u2028b", "a\u2029b", "a\u0085b", "a\u200bb", "a\u202eb", "a\ufeffb"} {
+		m = press(t, m, "esc", "P")
+		nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(bad)})
+		m = nm.(Model)
+		m = press(t, m, "enter")
+		if m.act.stage != stageForm {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
 	if len(r.calls) != 1 {
 		t.Fatalf("calls = %q", r.calls)
 	}

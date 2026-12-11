@@ -203,7 +203,7 @@ func (s *Snapshot) validate(now time.Time) error {
 		if p.Until.After(s.WrittenAt.Add(MaxPause + snapshotSkew)) {
 			return fmt.Errorf("pause until %s is too far ahead", p.Until.Format(time.RFC3339))
 		}
-		if hasControl(p.By) || hasControl(p.Reason) {
+		if HasControl(p.By) || HasControl(p.Reason) {
 			return errors.New("control character in pause by or reason")
 		}
 	}
@@ -222,7 +222,7 @@ func (s *Snapshot) validate(now time.Time) error {
 			return fmt.Errorf("flag %d: duplicate guid", i)
 		}
 		seen[f.GUID] = true
-		if hasControl(f.SAM) || hasControl(f.Status) {
+		if HasControl(f.SAM) || HasControl(f.Status) {
 			return fmt.Errorf("flag %d: control character in sam or status", i)
 		}
 		if f.Status != StatusFlagged && f.Status != StatusEnforceFailed {
@@ -262,7 +262,11 @@ func (s *Snapshot) FlagOf(g ad.GUID) *Flag {
 	return nil
 }
 
-func hasControl(s string) bool {
+// HasControl reports whether s holds a C0 or C1 control character, DEL, or
+// a Unicode line or paragraph separator (U+2028, U+2029): the characters
+// the snapshot validator refuses. Text published in snapshot.json (a pause
+// reason, its author) is checked with it before it is written.
+func HasControl(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029 {
 			return true

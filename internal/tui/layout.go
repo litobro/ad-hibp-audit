@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -76,15 +77,18 @@ func day(t time.Time) string {
 }
 
 // clean drops control characters (C0, DEL, C1: ESC and CSI included) and
-// turns tabs and line breaks into spaces, so no text from the service, an
-// event file or the history can move the cursor or restyle the screen.
-// Unlike oneLine it keeps leading and repeated spaces (layout padding).
+// format characters (Unicode Cf: zero-width spaces and joiners, the
+// bidirectional overrides and isolates, the byte order mark), and turns
+// tabs, line breaks and the line and paragraph separators into spaces, so
+// no text from the service, an event file or the history can move the
+// cursor, reorder or hide text, or restyle the screen. Unlike oneLine it
+// keeps leading and repeated spaces (layout padding).
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\t' || r == '\n' || r == '\r':
+		case r == '\t' || r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029:
 			return ' '
-		case r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0:
+		case r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0 || unicode.Is(unicode.Cf, r):
 			return -1
 		}
 		return r

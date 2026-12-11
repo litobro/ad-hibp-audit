@@ -251,3 +251,29 @@ func TestExpirePause(t *testing.T) {
 		t.Fatalf("after expiry: %+v, %v, %v", p, exp, err)
 	}
 }
+
+// SetPause refuses what the snapshot validator refuses: a pause published
+// with a line separator would make every snapshot unusable to the sync.
+func TestSetPauseRefusesControlCharacters(t *testing.T) {
+	a, _ := newAudit(t)
+	for _, r := range []string{"a\nb", "a\tb", "a\u2028b", "a\u2029b", "a\u0085b", "a\x7fb"} {
+		p := samplePause()
+		p.Reason = r
+		if err := a.SetPause(p); err == nil {
+			t.Errorf("reason %q accepted", r)
+		}
+		p = samplePause()
+		p.By = r
+		if err := a.SetPause(p); err == nil {
+			t.Errorf("by %q accepted", r)
+		}
+	}
+	if r, err := a.PauseRow(); err != nil || r != nil {
+		t.Fatalf("row stored: %+v, %v", r, err)
+	}
+	for _, r := range []string{"a\u2028b", "a\nb", "ok", "caf\u00e9"} {
+		if got, want := HasControl(r), r != "ok" && r != "caf\u00e9"; got != want {
+			t.Errorf("HasControl(%q) = %v", r, got)
+		}
+	}
+}

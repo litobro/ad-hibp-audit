@@ -8,6 +8,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 // Field is one input of an action's form.
@@ -191,7 +193,7 @@ func validate(a Action, v map[string]string) string {
 		switch {
 		case f.Required && strings.TrimSpace(s) == "":
 			return label + " is required"
-		case strings.ContainsFunc(s, unicode.IsControl) || clean(s) != s:
+		case strings.ContainsFunc(s, unicode.IsControl) || state.HasControl(s) || clean(s) != s:
 			return label + " must not contain control characters"
 		case positional[f.Name] && strings.HasPrefix(strings.TrimSpace(s), "-"):
 			return label + " must not start with -"
