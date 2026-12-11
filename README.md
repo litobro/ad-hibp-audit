@@ -586,8 +586,9 @@ What stops while the pause is active:
   promotion, and it does not use up the backlog run.
 
 What continues: the hash refresh, the reports, the status pipe, drift checks,
-the heartbeat and the email digest. `adhibp status` and the dashboard show a
-leading `PAUSED until ... (since ...) by <caller>: <reason>` line.
+the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.
+The dashboard header shows a bare `PAUSED`, and its Dashboard tab a line
+`PAUSED until ... by <caller>: <reason>` (no `since`).
 
 The pause is stored in `audit.db` (the CLI writes it; the sync gMSA cannot
 pause or resume) and reaches the sync through `snapshot.json`, so it survives

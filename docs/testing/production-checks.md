@@ -616,8 +616,12 @@ config: `pause` and `resume`, the dashboard (`adhibp ui`) and the two Event
 Log channels. Use a test account that is in the audit scope and has a
 password you know is on the HIBP list (a breached test password set for this
 check), and the test config's own rotate group. Run it after check 8, on the
-upgraded test host, with the host in `auto` or `enforced` mode so the sync and
-audit would write. Use throwaway reason text without user names. Note the
+upgraded test host, with the host in `enforced` mode (or `auto` already promoted to
+`enforced`; check with `adhibp status`) so the sync and audit write. On a
+host that is not enforcing, steps 7 and 8 end in the dry-run outcome instead:
+the decision event carries `outcome=dry_run`, no 1100 flag is written and the
+account is not added to the rotate group. Check that outcome there, and treat
+step 6 as passed only if the outcome is `paused`, not `dry_run`. Use throwaway reason text without user names. Note the
 time of each step: the event lists below are read from the logs by time.
 
 ### Steps
@@ -648,7 +652,7 @@ time of each step: the event lists below are read from the logs by time.
 4. `adhibp pause 2h -m "check 9"`. It prints `paused until ...`; 1920 is in
    `adhibp-Operational` (severity 5, with `until`, `reason`, `caller` and
    `via=cli`) and a 1900 with `action=pause`. `adhibp status` leads with a
-   `PAUSED until ... by ...: check 9` line. `adhibp pause 8d -m x`, `adhibp
+   `PAUSED until ... (since ...) by ...: check 9` line. `adhibp pause 8d -m x`, `adhibp
    pause 2h` (no reason) and `adhibp pause 1h -m` with a newline in the
    reason each exit 2 and change nothing.
 5. `adhibp run sync`. The 1600 has `paused=true` and `dry_run=true`: no group
@@ -657,8 +661,7 @@ time of each step: the event lists below are read from the logs by time.
    test password, then `adhibp run audit --outside-window -m "check 9"`. The
    account is **not** flagged: it is not in the rotate group, `adhibp status
    <test account>` says "not flagged", the audit's decision event carries
-   `outcome=paused`, and no 1100 appears. The audit run is recorded, but the
-   clean-run count in `adhibp status` does not change. Restart the sync
+   `outcome=paused`, and no 1100 appears. Restart the sync
    service (`sc stop adhibp-sync`, then `sc start adhibp-sync`): `status` still
    shows the pause.
 7. `adhibp resume -m "check 9 done"`. 1921 with `detail=manual` and a 1900
@@ -679,7 +682,7 @@ time of each step: the event lists below are read from the logs by time.
    tab lists the test account, `h` shows the history (including your
    `pause` and `resume`), and the help lists the actions. Press `p`, fill in
    `1h` and `check 9 ui`, check the shown command line, press Enter to review
-   and `y` to run: the header shows `PAUSED`, the log has 1920 with `via=ui`
+   and `y` to run: the header shows a bare `PAUSED` and the Dashboard tab shows `PAUSED until ... by ...: check 9 ui` (no `since`), the log has 1920 with `via=ui`
    and a 1900 `action=pause` with `via=ui`. Press `P`, give a reason and
    confirm: 1921 `detail=manual` and a 1900 `action=resume` with `via=ui`. An
    action with an empty reason does not run. `adhibp apply`, `rollback` and
