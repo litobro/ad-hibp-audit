@@ -237,7 +237,7 @@ func (m Model) recentEvents(inner int) []string {
 		out = append(out, "events: "+oneLine(m.eventsErr.Error()))
 	}
 	for _, e := range m.events {
-		out = append(out, fmt.Sprintf("%s %d %s  %s", m.short(e.Time), e.ID, e.Name, e.Summary))
+		out = append(out, fmt.Sprintf("%s %d %s  %s", m.short(e.Time), e.ID, oneLine(e.Name), oneLine(e.Summary)))
 	}
 	if len(m.events) == 0 && m.eventsErr == nil {
 		out = append(out, "none")
@@ -252,9 +252,9 @@ func (m Model) flaggedView(w, h int) []string {
 	var out []string
 	switch {
 	case m.searching:
-		out = append(out, " / "+m.query+"_")
+		out = append(out, " / "+oneLine(m.query)+"_")
 	case m.query != "":
-		out = append(out, " filter: "+m.query+"   / change · esc clear · enter details")
+		out = append(out, " filter: "+oneLine(m.query)+"   / change · esc clear · enter details")
 	default:
 		out = append(out, " / search · ↑↓ move · enter details")
 	}
@@ -287,10 +287,10 @@ func (m Model) flaggedView(w, h int) []string {
 }
 
 func (m Model) userView(w int) []string {
-	out := []string{" " + trunc("Account "+m.userName, w-1), ""}
+	out := []string{" " + trunc("Account "+oneLine(m.userName), w-1), ""}
 	switch {
 	case m.userErr != nil:
-		out = append(out, " "+trunc("user "+m.userName+": "+oneLine(m.userErr.Error()), w-1))
+		out = append(out, " "+trunc("user "+oneLine(m.userName)+": "+oneLine(m.userErr.Error()), w-1))
 	case m.user == nil:
 		out = append(out, " loading…")
 	default:
@@ -420,9 +420,9 @@ func (m Model) eventsView(w, h int) []string {
 	inner := w - 2
 	var f []string
 	if m.idInput {
-		f = append(f, "id: "+m.idText+"_ (enter apply · esc clear)")
+		f = append(f, "id: "+oneLine(m.idText)+"_ (enter apply · esc clear)")
 	} else if m.idFilter != "" {
-		f = append(f, "id "+m.idFilter)
+		f = append(f, "id "+oneLine(m.idFilter))
 	}
 	if m.minSev > 0 {
 		f = append(f, "severity ≥ "+strconv.Itoa(m.minSev))
@@ -443,7 +443,7 @@ func (m Model) eventsView(w, h int) []string {
 	from := min(m.evOff, len(rows))
 	to := min(from+room, len(rows))
 	for _, e := range rows[from:to] {
-		out = append(out, " "+cols(widths, e.Time.Local().Format("01-02 15:04:05"), strconv.Itoa(e.ID), strconv.Itoa(e.Severity), e.Name, e.Summary))
+		out = append(out, " "+cols(widths, e.Time.Local().Format("01-02 15:04:05"), strconv.Itoa(e.ID), strconv.Itoa(e.Severity), oneLine(e.Name), oneLine(e.Summary)))
 	}
 	if len(rows) == 0 {
 		out = append(out, " no events")

@@ -466,3 +466,70 @@ func TestNoActionsWithoutRunner(t *testing.T) {
 	wantIn(t, v, "read-only")
 	wantNotIn(t, v, "unflag", "exception", "pause", "resume", "enforce", "run ")
 }
+
+// TestNoControlCharactersReachTheScreen: text from the pipe, event files and
+// history cannot inject terminal escapes or other control characters.
+func TestNoControlCharactersReachTheScreen(t *testing.T) {
+	const evil = "x\x1b[2J\x1b]0;owned\x07\x9b31m\u009b32m\r\n\x00\x7fy"
+	src := sampleSource()
+	src.status.Version += evil
+	src.status.Mode += evil
+	src.status.Pause.By += evil
+	src.status.Pause.Reason += evil
+	src.status.Jobs[0].Name += evil
+	src.status.Jobs[0].LastResult += evil
+	src.status.Errors = []string{evil}
+	src.status.Drift.Problem = evil
+	evilUser := "alice" + evil
+	src.flags[0].User = evilUser
+	src.flags[0].Status += evil
+	src.users = map[string]service.UserStatus{evilUser: {User: evilUser, Status: evil, Cleared: true, CloseReason: evil}}
+	src.drift.Problem = evil
+	src.drift.Open[0].Object += evil
+	src.drift.Open[0].Attribute += evil
+	src.drift.Open[0].Expected += evil
+	src.drift.Open[0].Found += evil
+	src.history[0].Caller += evil
+	src.history[0].Kind += evil
+	src.history[0].Reason += evil
+	src.history[0].Build += evil
+	src.events[0].Name += evil
+	src.events[0].Summary += evil
+	src.eventsErr = &Partial{Notes: []string{evil}}
+	src.flagsErr = &Partial{More: 1, Notes: []string{evil}}
+	check := func(name, v string) {
+		t.Helper()
+		// A raw 0x9b byte (8-bit CSI) must not survive either.
+		if i := strings.IndexAny(v, "\x1b\x07"); i >= 0 || strings.IndexByte(v, 0x9b) >= 0 {
+			t.Fatalf("%s: escape byte on screen:\n%q", name, v)
+		}
+		for _, r := range v {
+			if r != '\n' && (r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0) {
+				t.Fatalf("%s: control character %U on screen:\n%q", name, r, v)
+			}
+		}
+	}
+	m := newTestModel(t, src, false)
+	for _, k := range []string{"d", "f", "h", "v", "e"} {
+		m = press(t, m, k)
+		check(k, m.View())
+	}
+	// The user view, its error, and a search typed with control characters.
+	m = press(t, m, "f", "enter")
+	check("user view", m.View())
+	delete(src.users, evilUser)
+	m = press(t, m, "esc", "enter")
+	check("user error", m.View())
+	m = press(t, m, "esc", "/")
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\x1b[2J")})
+	check("search", nm.(Model).View())
+	// Errors that are not Partial.
+	src.statusErr, src.flagsErr, src.driftErr, src.eventsErr = errors.New(evil), errors.New(evil), errors.New(evil), errors.New(evil)
+	src.historyErr = errors.New(evil)
+	nm, cmd := m.Update(tickMsg(testNow))
+	m = run(t, nm.(Model), cmd)
+	for _, k := range []string{"d", "f", "h", "v", "e"} {
+		m = press(t, m, "esc", k)
+		check(k+" error", m.View())
+	}
+}

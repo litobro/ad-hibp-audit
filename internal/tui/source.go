@@ -213,13 +213,7 @@ func summary(je jsonEvent) string {
 }
 
 // oneLine folds whitespace, newlines included, to single spaces and drops
-// other control characters, so a field cannot break the screen.
+// other control characters (see clean), so a field cannot break the screen.
 func oneLine(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' || r == 0x7f || r >= 0x80 && r < 0xa0 {
-			return -1
-		}
-		return r
-	}, s)
-	return strings.Join(strings.Fields(s), " ")
+	return strings.Join(strings.Fields(clean(s)), " ")
 }

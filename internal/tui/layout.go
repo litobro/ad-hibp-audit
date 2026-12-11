@@ -75,11 +75,29 @@ func day(t time.Time) string {
 	return t.Local().Format("2006-01-02")
 }
 
-// trunc cuts s to w cells, ending a cut string with "…".
+// clean drops control characters (C0, DEL, C1: ESC and CSI included) and
+// turns tabs and line breaks into spaces, so no text from the service, an
+// event file or the history can move the cursor or restyle the screen.
+// Unlike oneLine it keeps leading and repeated spaces (layout padding).
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			return ' '
+		case r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0:
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// trunc cleans s (see clean) and cuts it to w cells, ending a cut string
+// with "…". Every cell and line of the screen goes through it.
 func trunc(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
+	s = clean(s)
 	if lipgloss.Width(s) <= w {
 		return s
 	}
