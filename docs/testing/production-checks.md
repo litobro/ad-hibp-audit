@@ -609,6 +609,111 @@ host. Use throwaway reason text without user names.
   run, or a right the sync identity gained beyond the PSO read. Stop and
   report back.
 
+## Check 9: pause, dashboard and Event Log channels
+
+Proves release 3 on **test objects only**, on the test host with a test
+config: `pause` and `resume`, the dashboard (`adhibp ui`) and the two Event
+Log channels. Use a test account that is in the audit scope and has a
+password you know is on the HIBP list (a breached test password set for this
+check), and the test config's own rotate group. Run it after check 8, on the
+upgraded test host, with the host in `auto` or `enforced` mode so the sync and
+audit would write. Use throwaway reason text without user names. Note the
+time of each step: the event lists below are read from the logs by time.
+
+### Steps
+
+1. `adhibp upgrade` to the release 3 build. Before the first apply, check
+   that the Event Log channels are not there yet and nothing is lost: new
+   events still appear in the **Application** log, source `adhibp`
+   (`adhibp run sync`, then `Get-WinEvent -LogName Application -MaxEvents 20`
+   shows a 1000 and 1001 from `adhibp`), and `Get-WinEvent -ListLog
+   adhibp-Operational` fails. If the test config has `legacy_application_log:
+   false`, the sync prints one line saying it writes to the Application log
+   until the channels exist. `adhibp plan` lists `eventlog create
+   adhibp-Operational` and `eventlog create adhibp-Admin`, and the warning
+   that `outputs.eventlog.legacy_application_log` is true. Review the rest of
+   the plan (see check 8), then `adhibp apply -m "check 9"`.
+2. After the apply, both logs exist in Event Viewer under Applications and
+   Services Logs (`adhibp-Operational`, `adhibp-Admin`), and in the registry
+   `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\adhibp-Operational`
+   has `File` (`%SystemRoot%\System32\winevt\Logs\adhibp-Operational.evtx`),
+   `MaxSize` (20971520) and `Sources` (`adhibp-op`, `adhibp-Operational`),
+   and its `adhibp-op` subkey has `EventMessageFile` (the .NET
+   `EventLogMessages.dll`) and `TypesSupported` 7; the same for `adhibp-Admin`
+   with source `adhibp-admin`. `adhibp plan` says "No changes".
+3. `adhibp run sync`. A 1000, 1001 and 1600 appear in `adhibp-Operational`
+   **and** in the Application log (source `adhibp`), with the same text.
+   `adhibp-Admin` holds only events of severity 7 or more (for example a
+   1300 or 1302 if the host raised one): no 1000, 1001 or 1600 is in it.
+4. `adhibp pause 2h -m "check 9"`. It prints `paused until ...`; 1920 is in
+   `adhibp-Operational` (severity 5, with `until`, `reason`, `caller` and
+   `via=cli`) and a 1900 with `action=pause`. `adhibp status` leads with a
+   `PAUSED until ... by ...: check 9` line. `adhibp pause 8d -m x`, `adhibp
+   pause 2h` (no reason) and `adhibp pause 1h -m` with a newline in the
+   reason each exit 2 and change nothing.
+5. `adhibp run sync`. The 1600 has `paused=true` and `dry_run=true`: no group
+   change is written, even if the test config has a user the sync would add.
+6. Breach a test account: set the test account's password to the breached
+   test password, then `adhibp run audit --outside-window -m "check 9"`. The
+   account is **not** flagged: it is not in the rotate group, `adhibp status
+   <test account>` says "not flagged", the audit's decision event carries
+   `outcome=paused`, and no 1100 appears. The audit run is recorded, but the
+   clean-run count in `adhibp status` does not change. Restart the sync
+   service (`sc stop adhibp-sync`, then `sc start adhibp-sync`): `status` still
+   shows the pause.
+7. `adhibp resume -m "check 9 done"`. 1921 with `detail=manual` and a 1900
+   with `action=resume`. `adhibp resume -m x` again exits 1 with "not paused".
+   `adhibp run audit --outside-window -m "check 9"`: now the test account is
+   flagged (1100, `status` shows the deadline) and it is in the rotate
+   group.
+8. Expiry: `adhibp unflag <test account> -m "check 9"`, then `adhibp pause 1h
+   -m "check 9 expiry"` and leave it for an hour. `adhibp status` shows no
+   `PAUSED` line after it ends. The next audit run (`adhibp run audit
+   --outside-window -m "check 9"`) raises 1921 with `detail=expired` and flags
+   the test account. `adhibp resume -m x` now exits 1 with "not paused: the
+   pause ended at ...". Optional, on a day when it is convenient: a pause
+   left running for 24 hours raises 1922 (severity 7) at the next sync tick,
+   in `adhibp-Operational` and `adhibp-Admin`.
+9. Dashboard as an **elevated administrator**: `adhibp ui` in an elevated
+   prompt. The tabs `d f h v e` switch, `?` shows the key help, the Flagged
+   tab lists the test account, `h` shows the history (including your
+   `pause` and `resume`), and the help lists the actions. Press `p`, fill in
+   `1h` and `check 9 ui`, check the shown command line, press Enter to review
+   and `y` to run: the header shows `PAUSED`, the log has 1920 with `via=ui`
+   and a 1900 `action=pause` with `via=ui`. Press `P`, give a reason and
+   confirm: 1921 `detail=manual` and a 1900 `action=resume` with `via=ui`. An
+   action with an empty reason does not run. `adhibp apply`, `rollback` and
+   `upgrade` are not offered.
+10. Dashboard as a **`status_group` member** who is not an administrator
+    (`runas`): `adhibp ui` shows the same screens, `?` says the view is
+    read-only, the keys `u x X R p P o s a H` do nothing, and the History tab says it
+    needs an elevated administrator. As an elevated administrator whose
+    prompt is not elevated, the result is the same.
+11. 80 by 24 over RDP: connect to the test host over RDP, open a plain
+    console window sized 80 by 24 (`mode con cols=80 lines=24`) and run
+    `adhibp ui`. Every tab fits, no line wraps, the footer is on the last row,
+    and the action forms and their confirmation fit on the screen.
+12. Remove the test objects (unflag the test account, restore its password,
+    remove the test exception if any). `adhibp plan` says "No changes".
+
+### Pass and fail
+
+- Pass: every step shows what it says; the same events are in
+  `adhibp-Operational` and (while legacy is true) the Application log; the
+  pause stopped every write and survived the service restart; nothing outside
+  the test objects was touched.
+- Fail: events missing from `adhibp-Operational` or the Application log, a
+  write (a flag, a group change) while paused, a pause that does not survive
+  the restart or does not end, an action in the dashboard without a 1900 or
+  with `via=cli`, actions offered to a non-administrator, or a screen that
+  breaks at 80 by 24. Stop and report back.
+
+### Cleanup
+
+The test account, group and exception only. The two event logs and their
+`.evtx` files stay with the install. `uninstall --plan` lists them, and the
+`.evtx` files are released only at the next reboot.
+
 ## Cutover
 
 Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
