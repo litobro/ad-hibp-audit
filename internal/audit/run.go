@@ -288,23 +288,19 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 // readPause reads the pause once, at the run's start. A pause whose Until
 // has passed is cleared here (1921 detail=expired) and the run goes ahead
 // unpaused; any other pause row pauses the whole run, even if it lapses
-// while the run is going.
+// while the run is going. The read and the clear are one transaction, so a
+// pause or resume the CLI writes at the same moment is never lost.
 func (r *runner) readPause() error {
-	p, err := r.d.Ledger.PauseRow()
+	active, expired, err := r.d.Ledger.ExpirePause(r.start, auditCaller)
 	if err != nil {
 		return fmt.Errorf("audit: reading pause: %w", err)
 	}
-	if p == nil {
-		return nil
-	}
-	if p.Until.After(r.start) {
+	switch {
+	case active != nil:
 		r.paused = true
-		return nil
+	case expired:
+		r.emit(events.EvResumed, 0, map[string]string{"detail": "expired", "run_id": r.runID})
 	}
-	if err := r.d.Ledger.ClearPause("expired", auditCaller, "", r.start); err != nil {
-		return fmt.Errorf("audit: clearing an expired pause: %w", err)
-	}
-	r.emit(events.EvResumed, 0, map[string]string{"detail": "expired", "run_id": r.runID})
 	return nil
 }
 

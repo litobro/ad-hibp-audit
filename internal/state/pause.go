@@ -103,6 +103,43 @@ func (a *AuditDB) ClearPause(action, by, reason string, at time.Time) error {
 	return tx.Commit()
 }
 
+// ExpirePause reads the pause row and, if its Until is not after at, deletes
+// it and records an "expired" change by by, all in one transaction, so a
+// pause or resume landing at the same moment is never lost or misrecorded.
+// It returns the row if it is still active, expired=true if it was cleared,
+// and (nil, false, nil) if there is no row.
+func (a *AuditDB) ExpirePause(at time.Time, by string) (active *PauseState, expired bool, err error) {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	var since, until int64
+	p := &PauseState{}
+	err = tx.QueryRow(`SELECT since, until, by, reason FROM pause WHERE id = 1`).Scan(&since, &until, &p.By, &p.Reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	p.Since, p.Until = fromTS(since), fromTS(until)
+	if p.Until.After(at) {
+		return p, false, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM pause WHERE id = 1`); err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,
+		ts(at), "expired", until, by, ""); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return nil, true, nil
+}
+
 // PauseChange is one pause_history row.
 type PauseChange struct {
 	At, Until          time.Time

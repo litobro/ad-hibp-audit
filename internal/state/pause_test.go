@@ -215,3 +215,39 @@ func TestReadSnapshotRejectsBadPause(t *testing.T) {
 		}
 	}
 }
+
+func TestExpirePause(t *testing.T) {
+	a, _ := newAudit(t)
+	// No row: nothing to do, no error.
+	if p, exp, err := a.ExpirePause(t0, "adhibp-audit"); err != nil || p != nil || exp {
+		t.Fatalf("no row: %+v, %v, %v", p, exp, err)
+	}
+	want := samplePause()
+	if err := a.SetPause(want); err != nil {
+		t.Fatal(err)
+	}
+	// Active row: returned and kept.
+	p, exp, err := a.ExpirePause(t0.Add(time.Hour), "adhibp-audit")
+	if err != nil || exp || p == nil || *p != want {
+		t.Fatalf("active: %+v, %v, %v", p, exp, err)
+	}
+	if r, _ := a.PauseRow(); r == nil {
+		t.Fatal("active row deleted")
+	}
+	// Lapsed row: deleted, with an expired history row.
+	p, exp, err = a.ExpirePause(t0.Add(2 * time.Hour), "adhibp-audit")
+	if err != nil || !exp || p != nil {
+		t.Fatalf("expired: %+v, %v, %v", p, exp, err)
+	}
+	if r, _ := a.PauseRow(); r != nil {
+		t.Fatalf("expired row kept: %+v", r)
+	}
+	h, _ := a.PauseHistory()
+	if len(h) != 2 || h[1].Action != "expired" || !h[1].Until.Equal(want.Until) || !h[1].At.Equal(t0.Add(2*time.Hour)) {
+		t.Fatalf("history %+v", h)
+	}
+	// A second call finds nothing.
+	if p, exp, err := a.ExpirePause(t0.Add(3 * time.Hour), "adhibp-audit"); err != nil || p != nil || exp {
+		t.Fatalf("after expiry: %+v, %v, %v", p, exp, err)
+	}
+}
