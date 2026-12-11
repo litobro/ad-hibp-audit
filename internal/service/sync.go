@@ -541,6 +541,11 @@ func (s *SyncService) StatusInfo(context.Context) Status {
 		st.CoverageGaps = &n
 	}
 	s.mu.Unlock()
+	if v, err := s.DriftInfo(context.Background()); err != nil {
+		st.Errors = append(st.Errors, "drift: "+err.Error())
+	} else {
+		st.Drift = &DriftSummary{Open: len(v.Open), CheckedAt: v.CheckedAt, Problem: v.Problem}
+	}
 	snap, err := s.snapshot()
 	switch {
 	case err != nil:
@@ -559,6 +564,54 @@ func (s *SyncService) StatusInfo(context.Context) Status {
 		st.Pause = &PauseInfo{Since: p.Since, Until: p.Until, By: p.By, Reason: p.Reason}
 	}
 	return st
+}
+
+// FlagsInfo answers the status pipe's "flags" operation from the audit
+// snapshot, newest flag first. No snapshot yet is an empty list.
+func (s *SyncService) FlagsInfo(context.Context) ([]FlagRow, error) {
+	snap, err := s.snapshot()
+	if err != nil {
+		return nil, fmt.Errorf("audit snapshot: %w", err)
+	}
+	rows := []FlagRow{}
+	if snap == nil {
+		return rows, nil
+	}
+	for _, f := range snap.OpenFlags {
+		rows = append(rows, FlagRow{User: f.SAM, Status: f.Status, FlaggedAt: f.FlaggedAt, Deadline: f.ExpiresAt, Offences: f.Offences})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].FlaggedAt.After(rows[j].FlaggedAt) })
+	return rows, nil
+}
+
+// DriftInfo answers the status pipe's "drift" operation from drift.json.
+// A missing file is an empty view with a zero CheckedAt. drift.json does not
+// record when the check ran, but the job rewrites it after every completed
+// check, so the file's modification time is the time of the last check.
+func (s *SyncService) DriftInfo(context.Context) (DriftView, error) {
+	path := s.Paths.DriftState()
+	st, err := drift.LoadState(path)
+	if err != nil {
+		return DriftView{}, err
+	}
+	v := DriftView{Version: st.Version, Problem: st.DesiredProblem, Open: make([]DriftRow, 0, len(st.Open))}
+	if fi, err := os.Stat(path); err == nil {
+		v.CheckedAt = fi.ModTime().UTC()
+	}
+	for _, o := range st.Open {
+		v.Open = append(v.Open, DriftRow{Object: o.Finding.Object, Attribute: o.Finding.Attribute, Expected: o.Finding.Expected, Found: o.Finding.Found, FirstSeen: o.FirstSeen})
+	}
+	sort.Slice(v.Open, func(i, j int) bool {
+		a, b := v.Open[i], v.Open[j]
+		if !a.FirstSeen.Equal(b.FirstSeen) {
+			return a.FirstSeen.Before(b.FirstSeen)
+		}
+		if a.Object != b.Object {
+			return a.Object < b.Object
+		}
+		return a.Attribute < b.Attribute
+	})
+	return v, nil
 }
 
 // UserInfo answers the status pipe's "user" operation: the account is found
@@ -619,7 +672,7 @@ func filetimeToTime(ft int64) time.Time {
 
 // Handler returns the pipe handler backed by this service.
 func (s *SyncService) Handler(secrets SecretStore) *Handler {
-	h := &Handler{Status: s.StatusInfo, User: s.UserInfo, RunJob: s.runJobRequest}
+	h := &Handler{Status: s.StatusInfo, User: s.UserInfo, Flags: s.FlagsInfo, Drift: s.DriftInfo, RunJob: s.runJobRequest}
 	if secrets != nil {
 		h.SetSecret = func(caller Caller, name, value, reason string) error {
 			if err := secrets.SetSMTPPassword(value); err != nil {
