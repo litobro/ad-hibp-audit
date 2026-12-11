@@ -225,7 +225,20 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	r := &runner{ctx: ctx, d: d, kind: kind}
 	r.start = r.now()
 	r.runID = newRunID(r.start)
-	r.emit(events.EvJobStart, 0, map[string]string{"job": "audit-" + kind.String(), "run_id": r.runID})
+	// The pause is read before the 1000 so the 1000 can say the run is
+	// paused; the 1921 of an expired pause follows the 1000.
+	expired, pauseErr := r.readPause()
+	start := map[string]string{"job": "audit-" + kind.String(), "run_id": r.runID}
+	if r.paused {
+		start["paused"] = "true"
+	}
+	r.emit(events.EvJobStart, 0, start)
+	if pauseErr != nil {
+		return r.finish(pauseErr)
+	}
+	if expired {
+		r.emit(events.EvResumed, 0, map[string]string{"detail": "expired", "run_id": r.runID})
+	}
 
 	var err error
 	if r.mode, r.cleanRuns, err = d.Ledger.Mode(); err != nil {
@@ -233,9 +246,6 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	}
 	if r.backlogDone, err = d.Ledger.BacklogDone(); err != nil {
 		return r.finish(fmt.Errorf("audit: reading backlog state: %w", err))
-	}
-	if err := r.readPause(); err != nil {
-		return r.finish(err)
 	}
 
 	if detail := r.checkStore(); detail != "" {
@@ -286,22 +296,18 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 }
 
 // readPause reads the pause once, at the run's start. A pause whose Until
-// has passed is cleared here (1921 detail=expired) and the run goes ahead
-// unpaused; any other pause row pauses the whole run, even if it lapses
-// while the run is going. The read and the clear are one transaction, so a
-// pause or resume the CLI writes at the same moment is never lost.
-func (r *runner) readPause() error {
+// has passed is cleared here and readPause reports expired (the caller
+// emits 1921 detail=expired) and the run goes ahead unpaused; any other
+// pause row pauses the whole run, even if it lapses while the run is going.
+// The read and the clear are one transaction, so a pause or resume the CLI
+// writes at the same moment is never lost.
+func (r *runner) readPause() (expired bool, err error) {
 	active, expired, err := r.d.Ledger.ExpirePause(r.start, auditCaller)
 	if err != nil {
-		return fmt.Errorf("audit: reading pause: %w", err)
+		return false, fmt.Errorf("audit: reading pause: %w", err)
 	}
-	switch {
-	case active != nil:
-		r.paused = true
-	case expired:
-		r.emit(events.EvResumed, 0, map[string]string{"detail": "expired", "run_id": r.runID})
-	}
-	return nil
+	r.paused = active != nil
+	return expired, nil
 }
 
 // reconnect swaps in a fresh directory connection before apply (I-7). The
@@ -334,13 +340,17 @@ func (r *runner) finish(err error) (Summary, error) {
 	}
 	r.sum.Errors += r.dropped
 	s := r.sum
-	r.emit(events.EvJobEnd, 0, map[string]string{
+	end := map[string]string{
 		"job": "audit-" + r.kind.String(), "run_id": r.runID, "mode": r.eventMode(true),
 		"counts": fmt.Sprintf("scanned=%d breached=%d flagged=%d cleared=%d queued=%d errors=%d",
 			s.Scanned, s.Breached, s.Flagged, s.Cleared, s.Queued, s.Errors),
 		"partial":  strconv.FormatBool(s.Partial),
 		"duration": r.now().Sub(r.start).Round(time.Second).String(),
-	})
+	}
+	if r.paused {
+		end["paused"] = "true"
+	}
+	r.emit(events.EvJobEnd, 0, end)
 	return s, err
 }
 

@@ -2627,3 +2627,41 @@ func TestAuditPausedPartialDefersClose(t *testing.T) {
 		t.Fatalf("deleted account's flag changed: %+v", f)
 	}
 }
+
+// A paused run says so on its start and end events (1000, 1001), as the
+// sync's 1600 does; an unpaused run's carry no paused field. The 1921 of an
+// expired pause follows the 1000.
+func TestAuditPausedMarksStartAndEnd(t *testing.T) {
+	e, _ := pausedEnv(t)
+	e.pause(runNow.Add(time.Hour))
+	e.mustRun(Nightly)
+	for _, id := range []int{events.EvJobStart, events.EvJobEnd} {
+		ev := e.bus.byID(id)
+		if len(ev) != 1 || ev[0].Fields["paused"] != "true" {
+			t.Fatalf("paused run: %d = %+v", id, ev)
+		}
+	}
+
+	e2 := newEnv(t)
+	e2.setMode(state.ModeEnforced, 1)
+	e2.pause(runNow.Add(-time.Minute))
+	e2.mustRun(Nightly)
+	for _, id := range []int{events.EvJobStart, events.EvJobEnd} {
+		ev := e2.bus.byID(id)
+		if len(ev) != 1 {
+			t.Fatalf("%d = %+v", id, ev)
+		}
+		if _, ok := ev[0].Fields["paused"]; ok {
+			t.Fatalf("unpaused run: %d has paused: %+v", id, ev[0])
+		}
+	}
+	var order []int
+	for _, ev := range e2.bus.ev {
+		if ev.ID == events.EvJobStart || ev.ID == events.EvResumed {
+			order = append(order, ev.ID)
+		}
+	}
+	if len(order) != 2 || order[0] != events.EvJobStart || order[1] != events.EvResumed {
+		t.Fatalf("order %v, want 1000 then 1921", order)
+	}
+}

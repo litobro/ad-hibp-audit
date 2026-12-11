@@ -583,7 +583,8 @@ What stops while the pause is active:
   every decision that would write is reported with `outcome=paused`, like a
   dry run. A paused nightly run still records `last_nightly`, but it does not
   change the clean-run count, the backlog or the `auto` to `enforced`
-  promotion, and it does not use up the backlog run.
+  promotion, and it does not use up the backlog run. Its start and end
+  events (1000, 1001) carry `paused=true`.
 
 What continues: the hash refresh, the reports, the status pipe, drift checks,
 the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.
