@@ -235,7 +235,7 @@ func TestExpirePause(t *testing.T) {
 		t.Fatal("active row deleted")
 	}
 	// Lapsed row: deleted, with an expired history row.
-	p, exp, err = a.ExpirePause(t0.Add(2 * time.Hour), "adhibp-audit")
+	p, exp, err = a.ExpirePause(t0.Add(2*time.Hour), "adhibp-audit")
 	if err != nil || !exp || p != nil {
 		t.Fatalf("expired: %+v, %v, %v", p, exp, err)
 	}
@@ -247,7 +247,7 @@ func TestExpirePause(t *testing.T) {
 		t.Fatalf("history %+v", h)
 	}
 	// A second call finds nothing.
-	if p, exp, err := a.ExpirePause(t0.Add(3 * time.Hour), "adhibp-audit"); err != nil || p != nil || exp {
+	if p, exp, err := a.ExpirePause(t0.Add(3*time.Hour), "adhibp-audit"); err != nil || p != nil || exp {
 		t.Fatalf("after expiry: %+v, %v, %v", p, exp, err)
 	}
 }
