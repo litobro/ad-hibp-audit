@@ -586,6 +586,9 @@ What stops while the pause is active:
   promotion, and it does not use up the backlog run. Its start and end
   events (1000, 1001) carry `paused=true`.
 
+A sync job or audit run already in progress finishes as it started; `pause`
+says so.
+
 What continues: the hash refresh, the reports, the status pipe, drift checks,
 the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.
 The dashboard header shows a bare `PAUSED`, and its Dashboard tab a line
