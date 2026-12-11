@@ -37,6 +37,7 @@ var commands = map[string]subcommand{
 	"status":    cli.Status,
 	"sync":      cli.Sync,
 	"test":      cli.Test,
+	"ui":        cli.UI,
 	"unflag":    cli.Unflag,
 	"uninstall": cli.Uninstall,
 	"upgrade":   cli.Upgrade,

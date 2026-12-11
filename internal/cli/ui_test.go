@@ -1,0 +1,140 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/service"
+	"github.com/litobro/ad-hibp-audit/internal/tui"
+)
+
+func TestUIRefusesWithoutTerminal(t *testing.T) {
+	h := newHarness(t)
+	if code := runUI(h.args(), h.e); code != 2 {
+		t.Fatalf("exit %d, want 2", code)
+	}
+	if !strings.Contains(h.err.String(), "terminal") {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+}
+
+func TestUIRejectsArguments(t *testing.T) {
+	h := newHarness(t)
+	h.e.isTTY = func() bool { return true }
+	if code := runUI(h.args("extra"), h.e); code != 2 {
+		t.Fatalf("exit %d, want 2", code)
+	}
+}
+
+func uiSourceFor(h *harness, admin bool) tui.Source {
+	h.e.isAdmin = func() bool { return admin }
+	return newUISource(h.e, &common{root: h.root})
+}
+
+func TestUISourcePipe(t *testing.T) {
+	h := newHarness(t)
+	flagged := 1
+	h.pipe = &service.Handler{
+		Status: func(context.Context) service.Status { return service.Status{Mode: "enforced", Flagged: &flagged} },
+		Flags: func(context.Context) ([]service.FlagRow, error) {
+			return []service.FlagRow{{User: "alice", Status: "flagged"}}, nil
+		},
+		User: func(_ context.Context, sam string) (service.UserStatus, error) {
+			return service.UserStatus{User: sam, Flagged: true, Offences: 2}, nil
+		},
+		Drift: func(context.Context) (service.DriftView, error) {
+			return service.DriftView{Version: 3, Open: []service.DriftRow{{Object: "adhibp-pso", Attribute: "a"}}}, nil
+		},
+	}
+	src := uiSourceFor(h, false)
+	ctx := context.Background()
+	st, err := src.Status(ctx)
+	if err != nil || st.Mode != "enforced" {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	fl, err := src.Flags(ctx)
+	if err != nil || len(fl) != 1 || fl[0].User != "alice" {
+		t.Fatalf("flags %+v %v", fl, err)
+	}
+	u, err := src.User(ctx, "alice")
+	if err != nil || u.Offences != 2 {
+		t.Fatalf("user %+v %v", u, err)
+	}
+	d, err := src.Drift(ctx)
+	if err != nil || d.Version != 3 || len(d.Open) != 1 {
+		t.Fatalf("drift %+v %v", d, err)
+	}
+	h.pipe = nil
+	if _, err := src.Status(ctx); err == nil {
+		t.Fatal("status with the pipe down: no error")
+	}
+}
+
+func TestUISourceFlagsTruncated(t *testing.T) {
+	h := newHarness(t)
+	var rows []service.FlagRow
+	for range 2000 {
+		rows = append(rows, service.FlagRow{User: strings.Repeat("u", 60), Status: "flagged"})
+	}
+	h.pipe = &service.Handler{Flags: func(context.Context) ([]service.FlagRow, error) { return rows, nil }}
+	got, err := uiSourceFor(h, true).Flags(context.Background())
+	var p *tui.Partial
+	if !errors.As(err, &p) || p.More == 0 || len(got)+p.More != 2000 {
+		t.Fatalf("rows %d err %v", len(got), err)
+	}
+}
+
+func TestUISourceHistoryNeedsAdmin(t *testing.T) {
+	h := installed(t)
+	_, err := uiSourceFor(h, false).History(context.Background())
+	if !errors.Is(err, tui.ErrHistoryNeedsAdmin) {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestUISourceHistoryRows(t *testing.T) {
+	h := installed(t)
+	rows, err := uiSourceFor(h, true).History(context.Background())
+	if err != nil {
+		var p *tui.Partial
+		if !errors.As(err, &p) {
+			t.Fatal(err)
+		}
+	}
+	if len(rows) == 0 || rows[0].Reason != "first install" || rows[0].Caller != `CORP\tester` || rows[0].Time.IsZero() {
+		t.Fatalf("rows %+v", rows)
+	}
+	if h.err.Len() != 0 {
+		t.Fatalf("the UI source wrote to stderr: %q", h.err.String())
+	}
+}
+
+func TestUISourceEvents(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	out := filepath.Join(t.TempDir(), "out")
+	h.withOutputs("syslog.corp.contoso.com:514", out)
+	write := func(dir, line string) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "events-2026-12-10.jsonl"), []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(h.paths().AuditEvents(), `{"id":1001,"name":"audit end","severity":3,"time":"2026-12-10T01:00:00Z"}`)
+	write(h.paths().CLIEvents(), `{"id":1900,"name":"admin action","severity":5,"time":"2026-12-10T02:00:00Z"}`)
+	write(out, `{"id":1600,"name":"paused","severity":5,"time":"2026-12-10T03:00:00Z"}`)
+	rows, err := uiSourceFor(h, true).Events(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || rows[0].ID != 1600 || rows[2].ID != 1001 || !rows[0].Time.Equal(time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)) {
+		t.Fatalf("rows %+v", rows)
+	}
+}

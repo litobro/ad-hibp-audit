@@ -32,6 +32,22 @@ func currentCaller() string {
 	return domain + `\` + account
 }
 
+// processIsAdmin reports whether the process token is elevated and a member
+// of BUILTIN\Administrators: the check the pipe server makes of its callers.
+func processIsAdmin() bool {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return false
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return false
+	}
+	// CheckTokenMembership needs an impersonation token; the zero token
+	// makes it use (an impersonation copy of) this thread's token.
+	member, err := windows.Token(0).IsMember(admins)
+	return err == nil && member
+}
+
 // domainJoined returns the host's DNS domain, or an error if it is in a workgroup.
 func domainJoined() (string, error) {
 	var n uint32

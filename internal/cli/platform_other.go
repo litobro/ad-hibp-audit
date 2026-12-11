@@ -19,6 +19,9 @@ func currentCaller() string {
 	return "unknown"
 }
 
+// processIsAdmin: there is no Administrators group off Windows.
+func processIsAdmin() bool { return false }
+
 func domainJoined() (string, error) { return "", errWindowsOnly }
 
 func dialStatusPipe() (io.ReadWriteCloser, error) { return nil, errWindowsOnly }

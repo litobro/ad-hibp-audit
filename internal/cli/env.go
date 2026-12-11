@@ -61,6 +61,9 @@ type env struct {
 	startErr error // set when startAudit failed (so run withdraws its override)
 	// isTTY reports whether stdin is a terminal.
 	isTTY func() bool
+	// isAdmin reports whether this process runs as an elevated member of
+	// BUILTIN\Administrators (always false off Windows).
+	isAdmin func() bool
 	// wizard asks the questions of `init` interactively, filling o.
 	wizard func(o *initOptions, in io.Reader, out io.Writer) error
 	// modWizard asks the questions of `init --modify`; validate checks one
@@ -104,6 +107,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 		dialPipe:     dialStatusPipe,
 		startAudit:   startAuditService,
 		isTTY:        stdinIsTTY,
+		isAdmin:      processIsAdmin,
 		wizard:       runWizard,
 		modWizard:    runModWizard,
 		startSync:    startSyncService,
@@ -119,6 +123,9 @@ func defaultEnv(out, errOut io.Writer) *env {
 	e.emit = e.deliverEvent
 	return e
 }
+
+// admin calls isAdmin; an env without one is not an administrator.
+func (e *env) admin() bool { return e.isAdmin != nil && e.isAdmin() }
 
 // common holds the flags every command shares.
 type common struct {
