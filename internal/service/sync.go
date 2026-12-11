@@ -205,6 +205,15 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	defer s.syncMu.Unlock()
 	dom := s.Cfg.Domain()
 	started := s.Now()
+	var ledger syncer.FlagReader = emptyFlags{}
+	snap, snapErr := s.snapshot()
+	if snapErr != nil {
+		s.logf("sync: audit snapshot unusable, no re-check detection; running dry: %v", snapErr)
+	} else if snap != nil {
+		ledger = snap
+		s.noteStillPaused(snap, started)
+	}
+
 	dc, err := s.PickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
 	if err != nil {
 		return fmt.Errorf("pick DC: %w", err)
@@ -219,15 +228,6 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 		return fmt.Errorf("open state.db: %w", err)
 	}
 	defer reg.Close()
-
-	var ledger syncer.FlagReader = emptyFlags{}
-	snap, snapErr := s.snapshot()
-	if snapErr != nil {
-		s.logf("sync: audit snapshot unusable, no re-check detection; running dry: %v", snapErr)
-	} else if snap != nil {
-		ledger = snap
-		s.noteStillPaused(snap, started)
-	}
 
 	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr, started), snapErr == nil && snap != nil && snap.Paused(started))
 	if n := len(res.Unreadable); n > 0 {
@@ -727,7 +727,9 @@ func (s *SyncService) WaitJobs() { s.jobWG.Wait() }
 // noteStillPaused emits 1922 at the first sync tick at or after each whole
 // 24 h since the pause began, while the pause is active. The last multiple
 // sent is kept in memory (stillSince, stillSent), so a service restart may
-// repeat one 1922.
+// repeat one 1922. It runs on every tick before the DC is picked, so a DC or
+// state.db outage does not lose it. An unreadable snapshot means no 1922 (the
+// pause cannot be read), and several missed multiples collapse into one 1922.
 func (s *SyncService) noteStillPaused(snap *state.Snapshot, now time.Time) {
 	if !snap.Paused(now) {
 		return

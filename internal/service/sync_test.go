@@ -729,3 +729,28 @@ func (e *syncEnv) writePausedSnapAt(t *testing.T, since, until time.Time) {
 	t.Helper()
 	e.writePausedSnap(t, &state.SnapshotPause{Since: since, Until: until, By: `CORP\admin`, Reason: "patching"})
 }
+
+// TestStillPausedSurvivesAConnectFailure: the 1922 is sent on the first tick
+// after each 24 h even when that tick cannot reach a DC.
+func TestStillPausedSurvivesAConnectFailure(t *testing.T) {
+	for _, name := range []string{"pick", "open"} {
+		t.Run(name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			since := at(2, 0)
+			until := since.Add(72 * time.Hour)
+			e.now = since.Add(24 * time.Hour)
+			e.writePausedSnapAt(t, since, until)
+			if name == "pick" {
+				e.svc.PickDC = func(context.Context, string, string, []string) (string, error) { return "", errors.New("no DC") }
+			} else {
+				e.svc.OpenDir = func(context.Context, string, string) (ad.Directory, error) { return nil, errors.New("refused") }
+			}
+			if err := e.svc.syncJob(context.Background()); err == nil {
+				t.Fatal("want a connect error")
+			}
+			if n := len(e.bus.byID(events.EvStillPaused)); n != 1 {
+				t.Fatalf("%d 1922 events, want 1", n)
+			}
+		})
+	}
+}
