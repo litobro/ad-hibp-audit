@@ -47,23 +47,25 @@ func parseExpiry(s string, now time.Time) (time.Time, error) {
 	return exp, nil
 }
 
-// Exception runs `adhibp exception add|list|remove`.
+// Exception runs `adhibp exception add|extend|list|remove`.
 func Exception(args []string, out, errOut io.Writer) int {
 	return runException(args, defaultEnv(out, errOut))
 }
 
 func runException(args []string, e *env) int {
 	if len(args) == 0 {
-		return e.finish("exception", usagef("usage: adhibp exception add <user> --owner <who> --reason <why> --expires <date|90d> | list | remove <user>"))
+		return e.finish("exception", usagef("usage: adhibp exception add <user> --owner <who> --reason <why> --expires <date|90d> | extend <user> --expires <date|90d> -m <reason> | list | remove <user> -m <reason>"))
 	}
 	sub := args[0]
 	var c common
 	var owner, why, expires string
 	fs := e.newFlags("exception " + sub)
-	c.add(fs, sub == "remove")
+	c.add(fs, sub == "remove" || sub == "extend")
 	if sub == "add" {
 		fs.StringVar(&owner, "owner", "", "who owns the risk (required)")
 		fs.StringVar(&why, "reason", "", "why the account is exempt; recorded in the admin-action event (required)")
+	}
+	if sub == "add" || sub == "extend" {
 		fs.StringVar(&expires, "expires", "", "end date (YYYY-MM-DD) or duration (90d); 365 days at most (required)")
 	}
 	pos, err := parse(fs, args[1:])
@@ -107,6 +109,52 @@ func runException(args []string, e *env) int {
 		}
 		e.adminAction("exception_add", strings.TrimSpace(why), "user", pos[0])
 		fmt.Fprintf(e.out, "exception for %s until %s (owner %s)\n", pos[0], exp.Format(time.RFC3339), owner)
+	case "extend":
+		const use = "usage: adhibp exception extend <user> --expires <date|90d> -m <reason>"
+		if len(pos) != 1 {
+			return e.finish("exception", usagef("%s", use))
+		}
+		if strings.TrimSpace(expires) == "" {
+			return e.finish("exception", usagef("--expires required\n%s", use))
+		}
+		reason, err := needReason(c.reason)
+		if err != nil {
+			return e.finish("exception", err)
+		}
+		now := e.now()
+		exp, err := parseExpiry(expires, now)
+		if err != nil {
+			return e.finish("exception", err)
+		}
+		g, err := e.userGUID(ctx, &c, pos[0])
+		if err != nil {
+			return e.finish("exception", err)
+		}
+		db, err := c.openLedger(false)
+		if err != nil {
+			return e.finish("exception", err)
+		}
+		defer db.Close()
+		xs, err := db.Exceptions(now)
+		if err != nil {
+			return e.finish("exception", err)
+		}
+		var cur *state.Exception
+		for i := range xs {
+			if xs[i].GUID == g {
+				cur = &xs[i]
+			}
+		}
+		if cur == nil {
+			return e.finish("exception", fmt.Errorf("no exception for %s", pos[0]))
+		}
+		// The owner and the reason stay; the span restarts now, so the
+		// 365-day limit counts from the extension.
+		if err := db.AddException(state.Exception{GUID: g, Owner: cur.Owner, Reason: cur.Reason, Created: now, Expires: exp}); err != nil {
+			return e.finish("exception", err)
+		}
+		e.adminAction("exception_extend", reason, "user", pos[0], "expires", exp.UTC().Format(time.RFC3339))
+		fmt.Fprintf(e.out, "exception for %s extended until %s (owner %s)\n", pos[0], exp.Format(time.RFC3339), cur.Owner)
 	case "list":
 		db, err := c.openLedger(true)
 		if err != nil {
@@ -151,7 +199,7 @@ func runException(args []string, e *env) int {
 		e.adminAction("exception_remove", reason, "user", pos[0])
 		fmt.Fprintf(e.out, "exception for %s removed\n", pos[0])
 	default:
-		return e.finish("exception", usagef("unknown subcommand %q (add, list or remove)", sub))
+		return e.finish("exception", usagef("unknown subcommand %q (add, extend, list or remove)", sub))
 	}
 	return 0
 }

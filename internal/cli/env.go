@@ -29,9 +29,10 @@ type env struct {
 
 	now    func() time.Time
 	caller func() string
-	// emit delivers an event. The default (deliverEvent) writes to the
-	// Event Log and the configured syslog targets and JSON lines folder,
-	// falling back to stderr; it never panics.
+	// emit delivers an event. When nil, send uses deliverEvent on the env
+	// at hand (a copy of an env delivers through its own errOut and flags),
+	// which writes to the Event Log and the configured syslog targets and
+	// JSON lines folder, falling back to stderr; it never panics.
 	emit func(events.Event)
 	// flags is the running command's flag set; deliverEvent reads its
 	// --root and --config.
@@ -120,7 +121,6 @@ func defaultEnv(out, errOut io.Writer) *env {
 		keepSecurity: copySecurity,
 		readDesired:  drift.Read,
 	}
-	e.emit = e.deliverEvent
 	return e
 }
 
@@ -242,6 +242,10 @@ func (e *env) send(id int, f map[string]string) {
 	ev, err := events.New(id, f)
 	if err != nil {
 		fmt.Fprintf(e.errOut, "adhibp: could not record event %d: %v\n", id, err)
+		return
+	}
+	if e.emit == nil {
+		e.deliverEvent(ev)
 		return
 	}
 	e.emit(ev)

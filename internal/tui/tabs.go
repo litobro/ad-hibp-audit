@@ -24,6 +24,8 @@ func (m Model) View() string {
 	var body []string
 	bh := max(h-2, 0)
 	switch {
+	case m.act != nil:
+		body = m.actionView(w, bh)
 	case m.help:
 		body = m.helpView(w)
 	case m.tab == TabFlagged:
@@ -473,7 +475,9 @@ func (m Model) helpView(w int) []string {
 		"",
 		"The screens refresh every 5 seconds.",
 	}
-	if m.run == nil || !m.admin {
+	if m.actionsOn() {
+		lines = append(lines, actionHelp()...)
+	} else {
 		lines = append(lines, "This view is read-only: make changes with adhibp commands in an elevated prompt.")
 	}
 	for i, l := range lines {

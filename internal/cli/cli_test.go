@@ -1354,3 +1354,54 @@ func TestStatusShowsPause(t *testing.T) {
 		check(t, h)
 	})
 }
+
+func TestExceptionExtend(t *testing.T) {
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.newLedger().Close()
+	h.addUser("alice", 1)
+	h.addUser("bob", 2)
+	if code := runException(h.sargs("add", "alice", "--owner", "o", "--reason", "r", "--expires", "10d"), h.e); code != 0 {
+		t.Fatalf("add: exit %d: %s", code, h.err.String())
+	}
+	h.now = h.now.Add(48 * time.Hour)
+	h.reset()
+	if code := runException(h.sargs("extend", "alice", "--expires", "30d", "-m", "still needed"), h.e); code != 0 {
+		t.Fatalf("extend: exit %d: %s", code, h.err.String())
+	}
+	db, _ := state.OpenAudit(h.paths().AuditDB(), true)
+	xs, _ := db.Exceptions(h.now)
+	db.Close()
+	if len(xs) != 1 || xs[0].Owner != "o" || xs[0].Reason != "r" || !xs[0].Expires.Equal(h.now.Add(30*24*time.Hour)) || !xs[0].Created.Equal(h.now) {
+		t.Fatalf("exceptions = %+v", xs)
+	}
+	ev := h.event(events.EvAdminAction)
+	if ev == nil || ev.Fields["action"] != "exception_extend" || ev.Fields["reason"] != "still needed" || ev.Account != "alice" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+
+	h.reset()
+	if code := runException(h.sargs("extend", "bob", "--expires", "30d", "-m", "x"), h.e); code != 1 || !strings.Contains(h.err.String(), "no exception for bob") {
+		t.Fatalf("no exception: exit %d: %s", code, h.err.String())
+	}
+	if len(h.events) != 0 {
+		t.Fatalf("events %v", h.ids())
+	}
+
+	for _, a := range [][]string{
+		{"extend", "alice", "--expires", "400d", "-m", "x"},
+		{"extend", "alice", "--expires", "30d"},
+		{"extend", "alice", "-m", "x"},
+		{"extend", "--expires", "30d", "-m", "x"},
+	} {
+		h.reset()
+		if code := runException(h.sargs(a[0], a[1:]...), h.e); code == 0 || len(h.events) != 0 {
+			t.Errorf("%v: exit %d events %v", a, code, h.ids())
+		}
+	}
+	db, _ = state.OpenAudit(h.paths().AuditDB(), true)
+	defer db.Close()
+	if xs, _ := db.Exceptions(h.now); len(xs) != 1 || !xs[0].Expires.Equal(h.now.Add(30*24*time.Hour)) {
+		t.Fatalf("a refused extend changed the exception: %+v", xs)
+	}
+}

@@ -20,8 +20,13 @@ const uiHelp = `usage: adhibp ui [--root DIR] [--config FILE]
 
 A full-screen dashboard: live state from the sync service's status pipe,
 flagged accounts, config history, drift and recent events. It refreshes
-every 5 seconds and needs a console window of at least 80x24. It makes no
-changes.`
+every 5 seconds and needs a console window of at least 80x24.
+
+In an elevated prompt it also offers the day-to-day actions (unflag,
+exception add/extend/remove, pause, resume, enforce, run): each opens a
+form, shows the exact adhibp command line it will run and runs it only
+after you confirm. They are recorded like the commands, with via=ui.
+Elsewhere the dashboard makes no changes.`
 
 // UI runs `adhibp ui`.
 func UI(args []string, out, errOut io.Writer) int { return runUI(args, defaultEnv(out, errOut)) }
@@ -41,11 +46,69 @@ func runUI(args []string, e *env) int {
 	if e.isTTY == nil || !e.isTTY() {
 		return e.finish("ui", usagef("adhibp ui needs an interactive terminal: run it in a console window, not with redirected input"))
 	}
-	m := tui.New(newUISource(e, &c), nil, e.admin(), e.now)
+	admin := e.admin()
+	var run tui.Runner
+	if admin {
+		run = e.uiRunner()
+	}
+	m := tui.New(newUISource(e, &c), run, admin, e.now).WithBaseArgs(c.baseArgs())
 	if _, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithOutput(e.out)).Run(); err != nil {
 		return e.finish("ui", err)
 	}
 	return 0
+}
+
+// baseArgs are the --root and --config the dashboard was started with,
+// passed on to its actions when they are not the defaults.
+func (c *common) baseArgs() []string {
+	var a []string
+	if c.root != service.DefaultRoot {
+		a = append(a, "--root", c.root)
+	}
+	if c.config != "" {
+		a = append(a, "--config", c.config)
+	}
+	return a
+}
+
+// uiCommands are the commands the dashboard's actions may run.
+var uiCommands = map[string]func([]string, *env) int{
+	"unflag":    runUnflag,
+	"exception": runException,
+	"pause":     runPause,
+	"resume":    runResume,
+	"enforce":   runEnforce,
+	"run":       runRun,
+}
+
+// uiRunner runs the dashboard's actions through the same functions as the
+// command line. Each call gets its own copy of e with via="ui", an empty
+// stdin (nothing can prompt: a command that would ask fails instead of
+// hanging) and one buffer for stdout and stderr, so nothing reaches the
+// terminal the dashboard draws on. Any other command is refused.
+func (e *env) uiRunner() tui.Runner {
+	return func(args []string) (string, int) {
+		if len(args) == 0 || uiCommands[args[0]] == nil {
+			name := "(none)"
+			if len(args) > 0 {
+				name = args[0]
+			}
+			return fmt.Sprintf("adhibp %s: not available in the TUI\n", name), 2
+		}
+		var buf bytes.Buffer
+		ce := *e
+		ce.via = "ui"
+		ce.in = strings.NewReader("")
+		ce.out, ce.errOut = &buf, &buf
+		ce.flags = nil
+		ce.isTTY = func() bool { return false }
+		ce.readSecret = func(string) (string, error) {
+			return "", errors.New("no prompts in the dashboard: run this command in an elevated prompt")
+		}
+		ce.wizard, ce.modWizard = nil, nil
+		code := uiCommands[args[0]](args[1:], &ce)
+		return buf.String(), code
+	}
 }
 
 // uiPipeSlots is how many pipe requests the dashboard has open at once. The

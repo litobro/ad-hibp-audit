@@ -79,7 +79,7 @@ type (
 // Model is the dashboard's state. It is a value: Update returns the next one.
 type Model struct {
 	src   Source
-	run   Runner // actions (none in this release)
+	run   Runner // runs actions; nil: none
 	admin bool
 	now   func() time.Time
 	tick  func() tea.Cmd
@@ -132,6 +132,11 @@ type Model struct {
 	idText   string
 	minSev   int
 	evOff    int
+
+	// Actions (actions.go).
+	act      *actState
+	actSeq   int
+	baseArgs []string
 }
 
 // New returns the dashboard model. run is nil when the caller may take no
@@ -294,6 +299,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.user = &u
 			}
 		}
+	case actionDoneMsg:
+		return m.actionDone(msg)
 	case tea.KeyMsg:
 		return m.key(msg)
 	}
@@ -305,11 +312,15 @@ func (m Model) quit() (tea.Model, tea.Cmd) {
 	return m, tea.Quit
 }
 
-// key handles one key press: text entry first, then help, then the user
-// view, then keys every tab shares, then the tab's own keys.
+// key handles one key press: an open action first, then text entry, then
+// help, then keys every tab shares, then action keys, then the tab's own
+// keys (the user view included).
 func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyCtrlC {
 		return m.quit()
+	}
+	if m.act != nil {
+		return m.actionKey(k)
 	}
 	if m.searching {
 		return m.searchKey(k)
@@ -339,6 +350,9 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.switchTab((m.tab + 1) % numTabs)
 	case "shift+tab":
 		return m.switchTab((m.tab + numTabs - 1) % numTabs)
+	}
+	if nm, ok := m.openAction(s); ok {
+		return nm, nil
 	}
 	switch m.tab {
 	case TabFlagged:

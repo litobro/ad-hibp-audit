@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/service"
+	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/tui"
 )
 
@@ -199,5 +201,127 @@ func TestUISourcePipeHangTimesOut(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("History blocked behind the stuck pipe")
+	}
+}
+
+// pauseRow reads the pause row of h's ledger.
+func pauseRow(t *testing.T, h *harness) *state.PauseState {
+	t.Helper()
+	db := h.ledgerRO()
+	defer db.Close()
+	p, err := db.Pause(h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestUIRunnerSameAsCLI(t *testing.T) {
+	cli, ui := installed(t), installed(t)
+	cli.newLedger().Close()
+	ui.newLedger().Close()
+	cli.reset()
+	ui.reset()
+	if code := runPause(cli.args("2h", "-m", "x"), cli.e); code != 0 {
+		t.Fatalf("cli: exit %d: %s", code, cli.err.String())
+	}
+	out, code := ui.e.uiRunner()([]string{"pause", "2h", "-m", "x", "--root", ui.root})
+	if code != 0 {
+		t.Fatalf("ui: exit %d: %s", code, out)
+	}
+	if !strings.Contains(out, "paused until") {
+		t.Fatalf("ui output %q", out)
+	}
+	if ui.out.Len() != 0 || ui.err.Len() != 0 {
+		t.Fatalf("the runner wrote to the terminal: %q %q", ui.out.String(), ui.err.String())
+	}
+	cp, up := pauseRow(t, cli), pauseRow(t, ui)
+	if cp == nil || up == nil || !cp.Until.Equal(up.Until) || !cp.Since.Equal(up.Since) || cp.By != up.By || cp.Reason != up.Reason {
+		t.Fatalf("pause rows differ: %+v vs %+v", cp, up)
+	}
+	cf, uf := cli.event(events.EvAdminAction), ui.event(events.EvAdminAction)
+	if cf == nil || uf == nil {
+		t.Fatalf("1900 missing: %v %v", cli.ids(), ui.ids())
+	}
+	if cf.Fields["via"] != "cli" || uf.Fields["via"] != "ui" {
+		t.Fatalf("via = %q / %q", cf.Fields["via"], uf.Fields["via"])
+	}
+	for k, v := range cf.Fields {
+		if k != "via" && uf.Fields[k] != v {
+			t.Errorf("1900 %s: cli %q, ui %q", k, v, uf.Fields[k])
+		}
+	}
+	if len(cf.Fields) != len(uf.Fields) {
+		t.Errorf("1900 fields: cli %v, ui %v", cf.Fields, uf.Fields)
+	}
+	if ev := ui.event(events.EvPaused); ev == nil || ev.Fields["via"] != "ui" {
+		t.Fatalf("1920 = %+v", ev)
+	}
+	ca, _ := cli.historyReg().AdminActions()
+	ua, _ := ui.historyReg().AdminActions()
+	if len(ca) == 0 || len(ua) == 0 {
+		t.Fatalf("admin-action rows: %d / %d", len(ca), len(ua))
+	}
+	c, u := ca[len(ca)-1], ua[len(ua)-1]
+	if c.Via != "cli" || u.Via != "ui" || c.Action != u.Action || c.Reason != u.Reason || c.Detail != u.Detail || c.Caller != u.Caller {
+		t.Fatalf("admin-action rows differ: %+v vs %+v", c, u)
+	}
+	if ui.e.via != "cli" && ui.e.via != "" {
+		t.Fatalf("the runner changed the caller's env: via %q", ui.e.via)
+	}
+}
+
+func TestUIRunnerRefusesOtherCommands(t *testing.T) {
+	h := installed(t)
+	before := len(h.versions())
+	for _, a := range [][]string{
+		{"apply", "-m", "x"}, {"rollback", "1", "-m", "x"}, {"drift", "revert", "-m", "x"},
+		{"upgrade", "new.exe", "-m", "x"}, {"secrets", "set", "-m", "x"}, {"uninstall", "-m", "x"},
+		{"ui"}, {"init"}, {},
+	} {
+		h.reset()
+		a = append(a, "--root", h.root)
+		out, code := h.e.uiRunner()(a)
+		if code != 2 || !strings.Contains(out, "not available in the TUI") {
+			t.Errorf("%v: exit %d, output %q", a, code, out)
+		}
+		if len(h.events) != 0 || h.out.Len() != 0 || h.err.Len() != 0 {
+			t.Errorf("%v: events %v, out %q, err %q", a, h.ids(), h.out.String(), h.err.String())
+		}
+	}
+	if len(h.versions()) != before {
+		t.Fatal("a refused command changed the config history")
+	}
+}
+
+func TestUIRunnerNeverPrompts(t *testing.T) {
+	h := installed(t)
+	h.newLedger().Close()
+	h.addUser("alice", 1)
+	h.e.in = strings.NewReader("y\ny\ny\n")
+	h.reset()
+	out, code := h.e.uiRunner()([]string{"exception", "remove", "alice", "-m", "x", "--root", h.root})
+	if code == 0 {
+		t.Fatalf("removing a missing exception succeeded: %q", out)
+	}
+	if h.out.Len() != 0 || h.err.Len() != 0 {
+		t.Fatalf("wrote to the terminal: %q %q", h.out.String(), h.err.String())
+	}
+}
+
+// TestUIRunnerEventsStayOffTheTerminal: with the default event delivery
+// (which falls back to stderr), the runner's copy delivers through its own
+// buffer, never through the dashboard's terminal.
+func TestUIRunnerEventsStayOffTheTerminal(t *testing.T) {
+	h := installed(t)
+	h.newLedger().Close()
+	h.e.emit = nil
+	h.reset()
+	out, code := h.e.uiRunner()([]string{"pause", "2h", "-m", "x", "--root", h.root})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if h.out.Len() != 0 || h.err.Len() != 0 {
+		t.Fatalf("wrote to the terminal: %q %q", h.out.String(), h.err.String())
 	}
 }
