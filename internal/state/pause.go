@@ -1,0 +1,130 @@
+package state
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// MaxPause is the longest a single pause may last.
+const MaxPause = 7 * 24 * time.Hour
+
+// ErrNotPaused is returned by ClearPause when no pause row exists.
+var ErrNotPaused = errors.New("state: not paused")
+
+// PauseState is the operator's pause of the nightly pipeline.
+type PauseState struct {
+	Since, Until time.Time
+	By, Reason   string
+}
+
+// PauseRow returns the stored pause whatever its Until, or nil if none. The
+// audit uses it to detect a pause that has lapsed.
+func (a *AuditDB) PauseRow() (*PauseState, error) {
+	var since, until int64
+	p := &PauseState{}
+	err := a.db.QueryRow(`SELECT since, until, by, reason FROM pause WHERE id = 1`).Scan(&since, &until, &p.By, &p.Reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	p.Since, p.Until = fromTS(since), fromTS(until)
+	return p, nil
+}
+
+// Pause returns the active pause (Until after now), or nil.
+func (a *AuditDB) Pause(now time.Time) (*PauseState, error) {
+	p, err := a.PauseRow()
+	if err != nil || p == nil || !p.Until.After(now) {
+		return nil, err
+	}
+	return p, nil
+}
+
+// SetPause replaces the pause row and records a "pause" in pause_history, in
+// one transaction. It is an error if Until is not after Since, the span is
+// over MaxPause, or By or Reason is empty.
+func (a *AuditDB) SetPause(p PauseState) error {
+	switch {
+	case !p.Until.After(p.Since):
+		return errors.New("state: pause until must be after since")
+	case p.Until.Sub(p.Since) > MaxPause:
+		return fmt.Errorf("state: pause is longer than %s", MaxPause)
+	case p.By == "" || p.Reason == "":
+		return errors.New("state: pause needs a by and a reason")
+	}
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO pause (id, since, until, by, reason) VALUES (1,?,?,?,?)
+		ON CONFLICT (id) DO UPDATE SET since = excluded.since, until = excluded.until, by = excluded.by, reason = excluded.reason`,
+		ts(p.Since), ts(p.Until), p.By, p.Reason); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,
+		ts(p.Since), "pause", ts(p.Until), p.By, p.Reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ClearPause deletes the pause row and records action ("resume" or "expired")
+// in pause_history, in one transaction. It returns ErrNotPaused if there is
+// no row.
+func (a *AuditDB) ClearPause(action, by, reason string, at time.Time) error {
+	if action != "resume" && action != "expired" {
+		return fmt.Errorf("state: invalid pause action %q", action)
+	}
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var until int64
+	err = tx.QueryRow(`SELECT until FROM pause WHERE id = 1`).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotPaused
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pause WHERE id = 1`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,
+		ts(at), action, until, by, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PauseChange is one pause_history row.
+type PauseChange struct {
+	At, Until          time.Time
+	Action, By, Reason string
+}
+
+// PauseHistory returns every recorded pause change, oldest first.
+func (a *AuditDB) PauseHistory() ([]PauseChange, error) {
+	rows, err := a.db.Query(`SELECT at, action, until, by, reason FROM pause_history ORDER BY at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PauseChange
+	for rows.Next() {
+		var c PauseChange
+		var at, until int64
+		if err := rows.Scan(&at, &c.Action, &until, &c.By, &c.Reason); err != nil {
+			return nil, err
+		}
+		c.At, c.Until = fromTS(at), fromTS(until)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

@@ -106,4 +106,23 @@ CREATE TABLE store_verified (
 	index_id      TEXT NOT NULL,
 	index_sha256  TEXT NOT NULL
 );
+`, `
+-- The operator's pause of the nightly pipeline (sync and audit): at most one
+-- row. Until is when it lapses on its own; pause_history is the record of
+-- every pause, resume and lapse.
+CREATE TABLE pause (
+	id     INTEGER PRIMARY KEY CHECK (id = 1),
+	since  INTEGER NOT NULL,
+	until  INTEGER NOT NULL,
+	by     TEXT NOT NULL,
+	reason TEXT NOT NULL
+);
+CREATE TABLE pause_history (
+	id     INTEGER PRIMARY KEY AUTOINCREMENT,
+	at     INTEGER NOT NULL,
+	action TEXT NOT NULL CHECK (action IN ('pause','resume','expired')),
+	until  INTEGER NOT NULL,
+	by     TEXT NOT NULL,
+	reason TEXT NOT NULL
+);
 `}
