@@ -2597,3 +2597,33 @@ func TestAuditAfterResumeApplies(t *testing.T) {
 		t.Fatalf("breach not flagged after resume: %+v", f)
 	}
 }
+
+// A partial paused run defers clears and closes silently, as an unpaused
+// partial run does: only decisions that would write are reported as paused.
+func TestAuditPausedPartialDefersClose(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	e.deps.ScopeGroupDNs = nil // scope unreadable: partial
+	e.pause(runNow.Add(6 * time.Hour))
+
+	s := e.mustRun(Nightly)
+	if !s.Partial {
+		t.Fatalf("run not partial: %+v", s)
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("directory writes: %v", e.dir.Calls)
+	}
+	for _, ev := range e.decisionEvents() {
+		if ev.Account == "gone" {
+			t.Fatalf("decision event for a deferred close on a partial run: %+v", ev)
+		}
+	}
+	if f := e.flagOf(gone); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("deleted account's flag changed: %+v", f)
+	}
+}

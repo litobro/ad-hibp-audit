@@ -96,16 +96,18 @@ func (r *runner) apply() error {
 			a.outcome = outApplied
 			r.emitDecision(a, true, nil)
 			continue
-		case r.paused:
-			// First of the writing cases, so none below can write: every
-			// decision is reported as not applied, like a dry run.
-			a.outcome = outPaused
-			r.emitDecision(a, false, map[string]string{"outcome": outPaused})
-			continue
 		case (d.Action == Clear || a.deleted || (d.Action == Close && !enforcing)) && r.partial:
 			// A partial run never clears or closes deleted accounts, and
 			// outside enforced mode it closes nothing at all.
 			a.outcome = outDeferred
+			continue
+		case r.paused:
+			// Before every case that can write, so none below does: each
+			// decision that would write is reported as not applied, like
+			// a dry run. Clears and closes a partial run defers (above)
+			// stay deferred and silent.
+			a.outcome = outPaused
+			r.emitDecision(a, false, map[string]string{"outcome": outPaused})
 			continue
 		case !enforcing && !isLedgerRemoval(a):
 			a.outcome = outDryRun
