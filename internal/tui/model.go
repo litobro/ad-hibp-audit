@@ -316,6 +316,17 @@ func (m Model) quit() (tea.Model, tea.Cmd) {
 // help, then keys every tab shares, then action keys, then the tab's own
 // keys (the user view included).
 func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.act != nil && m.act.stage == stageRunning {
+		// A running command finishes as it started: quitting now could
+		// stop it half-done (a pause with its ledger row written but the
+		// snapshot not refreshed). ctrl+c and q only say so.
+		if k.Type == tea.KeyCtrlC || k.String() == "q" {
+			st := *m.act
+			st.quitAsked = true
+			m.act = &st
+		}
+		return m, nil
+	}
 	if k.Type == tea.KeyCtrlC {
 		return m.quit()
 	}

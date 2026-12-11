@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/state"
@@ -323,5 +325,58 @@ func TestUIRunnerEventsStayOffTheTerminal(t *testing.T) {
 	}
 	if h.out.Len() != 0 || h.err.Len() != 0 {
 		t.Fatalf("wrote to the terminal: %q %q", h.out.String(), h.err.String())
+	}
+}
+
+// TestUIWaitsForRunningAction: when the dashboard's program returns (a
+// signal, a closed console) while an action runs, runUI waits for the
+// action to finish before it returns.
+func TestUIWaitsForRunningAction(t *testing.T) {
+	h := newHarness(t)
+	h.e.isTTY = func() bool { return true }
+	h.e.isAdmin = func() bool { return true }
+	release, started := make(chan struct{}), make(chan struct{})
+	finished := false
+	saved := uiCommands["pause"]
+	uiCommands["pause"] = func([]string, *env) int {
+		close(started)
+		<-release
+		finished = true
+		return 0
+	}
+	defer func() { uiCommands["pause"] = saved }()
+	h.e.program = func(m tea.Model) error {
+		for _, k := range []tea.KeyMsg{
+			{Type: tea.KeyRunes, Runes: []rune("p")},
+			{Type: tea.KeyRunes, Runes: []rune("4h")},
+			{Type: tea.KeyEnter},
+			{Type: tea.KeyRunes, Runes: []rune("patch")},
+			{Type: tea.KeyEnter},
+		} {
+			m, _ = m.Update(k)
+		}
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+		if cmd == nil {
+			return errors.New("confirming the pause started nothing")
+		}
+		go cmd()
+		<-started
+		return nil // the program ends while the action runs
+	}
+	done := make(chan int)
+	go func() { done <- runUI(h.args(), h.e) }()
+	select {
+	case code := <-done:
+		t.Fatalf("runUI returned %d while the action was running", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case code := <-done:
+		if code != 0 || !finished {
+			t.Fatalf("exit %d, finished %v", code, finished)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runUI did not return after the action finished")
 	}
 }

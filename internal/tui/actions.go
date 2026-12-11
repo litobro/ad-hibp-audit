@@ -111,6 +111,8 @@ type actState struct {
 	output string
 	code   int
 	seq    int
+	// quitAsked records ctrl+c or q pressed while the command ran.
+	quitAsked bool
 }
 
 type actionDoneMsg struct {
@@ -235,7 +237,7 @@ func (m Model) actionKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.act = nil
 		}
 	case stageRunning:
-		// Wait for the command; ctrl+c (handled earlier) still quits.
+		// Wait for the command (key handles ctrl+c and q).
 	case stageResult:
 		switch k.String() {
 		case "esc", "enter", "q", " ":
@@ -400,7 +402,9 @@ func (m Model) actionView(w, h int) []string {
 			out = append(out, line("  "+l))
 		}
 		out = append(out, "")
-		if st.stage == stageRunning {
+		if st.stage == stageRunning && st.quitAsked {
+			out = append(out, line("running… waiting for the command to finish"))
+		} else if st.stage == stageRunning {
 			out = append(out, line("running…"))
 		} else {
 			out = append(out, line("y run it · n or esc cancel"))

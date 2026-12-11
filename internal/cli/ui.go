@@ -47,12 +47,30 @@ func runUI(args []string, e *env) int {
 		return e.finish("ui", usagef("adhibp ui needs an interactive terminal: run it in a console window, not with redirected input"))
 	}
 	admin := e.admin()
+	// inflight counts the actions still running: when the program ends
+	// (a signal, say) while one runs, runUI waits for it, so a command
+	// such as pause is never cut off between its ledger write and its
+	// snapshot refresh.
+	var inflight sync.WaitGroup
+	defer inflight.Wait()
 	var run tui.Runner
 	if admin {
-		run = e.uiRunner()
+		r := e.uiRunner()
+		run = func(args []string) (string, int) {
+			inflight.Add(1)
+			defer inflight.Done()
+			return r(args)
+		}
 	}
 	m := tui.New(newUISource(e, &c), run, admin, e.now).WithBaseArgs(c.baseArgs())
-	if _, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithOutput(e.out)).Run(); err != nil {
+	program := e.program
+	if program == nil {
+		program = func(m tea.Model) error {
+			_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithOutput(e.out)).Run()
+			return err
+		}
+	}
+	if err := program(m); err != nil {
 		return e.finish("ui", err)
 	}
 	return 0

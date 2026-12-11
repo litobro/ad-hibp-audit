@@ -336,3 +336,47 @@ func TestActionScreensFit80x24(t *testing.T) {
 	checkFits(t, "result", m.View(), 80, 24)
 	wantIn(t, m.View(), "exit code 1")
 }
+
+// While an action runs, ctrl+c and q do not quit: the command finishes as
+// it started (a pause killed between its ledger write and its snapshot
+// refresh would leave the sync writing).
+func TestQuitWaitsForRunningAction(t *testing.T) {
+	r := &fakeRunner{out: "paused\n"}
+	m := newActionModel(t, sampleSource(), r)
+	m = press(t, m, "p")
+	m = typeText(t, m, "4h")
+	m = press(t, m, "enter")
+	m = typeText(t, m, "patch")
+	m = press(t, m, "enter")
+	// Confirm, but hold the command: the action is running.
+	nm, runCmd := m.Update(key("y"))
+	m = nm.(Model)
+	if runCmd == nil || m.act == nil || m.act.stage != stageRunning {
+		t.Fatal("action not running")
+	}
+	for _, k := range []string{"ctrl+c", "q"} {
+		nm, cmd := m.Update(key(k))
+		m = nm.(Model)
+		if cmd != nil {
+			if _, ok := cmd().(tea.QuitMsg); ok {
+				t.Fatalf("%s quit while the action was running", k)
+			}
+		}
+		if m.quitting {
+			t.Fatalf("%s set quitting while the action was running", k)
+		}
+		wantIn(t, m.View(), "waiting for the command to finish")
+	}
+	// Once it finishes, ctrl+c quits again.
+	m = run(t, m, runCmd)
+	if m.act == nil || m.act.stage != stageResult {
+		t.Fatal("no result after the command finished")
+	}
+	_, cmd := m.Update(key("ctrl+c"))
+	if cmd == nil {
+		t.Fatal("ctrl+c after the action returned no command")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("ctrl+c after the action did not quit")
+	}
+}

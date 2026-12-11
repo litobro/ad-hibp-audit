@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/cli/wizard"
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -89,6 +91,9 @@ type env struct {
 	keepSecurity func(from, to string) error
 	// readDesired reads state\desired.json (drift.Read when nil).
 	readDesired func(path string) (drift.Desired, error)
+	// program runs the dashboard (a full-screen Bubble Tea program on
+	// e.out when nil).
+	program func(m tea.Model) error
 }
 
 // defaultEnv wires the production implementations.
