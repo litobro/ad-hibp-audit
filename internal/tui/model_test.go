@@ -533,3 +533,43 @@ func TestNoControlCharactersReachTheScreen(t *testing.T) {
 		check(k+" error", m.View())
 	}
 }
+
+// hangSource never answers Status and ignores its context.
+type hangSource struct {
+	*fakeSource
+	release chan struct{}
+}
+
+func (h *hangSource) Status(context.Context) (service.Status, error) {
+	<-h.release
+	return service.Status{}, errors.New("released")
+}
+
+// TestHungSourceTimesOut: a Source call that never returns (and ignores its
+// context) ends in an error the tab shows after the fetch timeout; the
+// last good status is marked stale and other tabs keep loading.
+func TestHungSourceTimesOut(t *testing.T) {
+	fs := sampleSource()
+	m := newTestModel(t, fs, true) // a good status first
+	hs := &hangSource{fakeSource: fs, release: make(chan struct{})}
+	t.Cleanup(func() { close(hs.release) })
+	m.src = hs
+	m.timeout = 50 * time.Millisecond
+	start := time.Now()
+	nm, cmd := m.Update(tickMsg(testNow))
+	m = run(t, nm.(Model), cmd)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("tick took %v", d)
+	}
+	v := m.View()
+	wantIn(t, v, "status pipe: no answer after 50ms", "STALE", "enforced")
+	if m.pending[fetchStatus] {
+		t.Fatal("status still marked in flight")
+	}
+	m = press(t, m, "h")
+	wantIn(t, m.View(), "raise min length")
+	// The next tick asks again.
+	nm, cmd = m.Update(tickMsg(testNow))
+	m = press(t, run(t, nm.(Model), cmd), "d")
+	wantIn(t, m.View(), "no answer after 50ms")
+}

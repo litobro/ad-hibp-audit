@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -47,25 +48,63 @@ func runUI(args []string, e *env) int {
 	return 0
 }
 
+// uiPipeSlots is how many pipe requests the dashboard has open at once. The
+// service serves a few instances (other clients need some), and a request
+// stuck on a pipe that never answers keeps its slot until it returns, so
+// this also bounds how many such requests can pile up.
+const uiPipeSlots = 2
+
 // uiSource answers the dashboard from the status pipe, the config history
-// and the JSON lines folders, one question at a time.
+// and the JSON lines folders.
 type uiSource struct {
-	e  *env
-	c  *common
-	mu sync.Mutex
+	e *env
+	c *common
+	// pipe holds a token per open pipe request.
+	pipe chan struct{}
+	// history serialises History, which reads the registry and audit.db.
+	history sync.Mutex
 }
 
-func newUISource(e *env, c *common) *uiSource { return &uiSource{e: e, c: c} }
+func newUISource(e *env, c *common) *uiSource {
+	return &uiSource{e: e, c: c, pipe: make(chan struct{}, uiPipeSlots)}
+}
 
-func (s *uiSource) ask(req service.Request) (service.Response, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.e.ask(req)
+// ask sends req on the pipe and waits for the answer until ctx ends. The
+// pipe handle on Windows is opened for synchronous I/O and takes no
+// deadline, so the request runs on its own goroutine: when ctx ends first,
+// ask returns an error and the goroutine is left to finish (holding its
+// slot) whenever the read returns.
+func (s *uiSource) ask(ctx context.Context, req service.Request) (service.Response, error) {
+	start := time.Now()
+	noAnswer := func() error {
+		return fmt.Errorf("no answer from the sync service after %v", time.Since(start).Round(time.Millisecond))
+	}
+	select {
+	case s.pipe <- struct{}{}:
+	case <-ctx.Done():
+		return service.Response{}, noAnswer()
+	}
+	type result struct {
+		resp service.Response
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer func() { <-s.pipe }()
+		resp, err := s.e.ask(req)
+		ch <- result{resp, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.resp, r.err
+	case <-ctx.Done():
+		return service.Response{}, noAnswer()
+	}
 }
 
 // Status implements tui.Source.
-func (s *uiSource) Status(context.Context) (service.Status, error) {
-	resp, err := s.ask(service.Request{Op: service.OpStatus})
+func (s *uiSource) Status(ctx context.Context) (service.Status, error) {
+	resp, err := s.ask(ctx, service.Request{Op: service.OpStatus})
 	if err != nil {
 		return service.Status{}, err
 	}
@@ -77,8 +116,8 @@ func (s *uiSource) Status(context.Context) (service.Status, error) {
 
 // Flags implements tui.Source. Rows the service left out to fit one
 // message come back as a *tui.Partial.
-func (s *uiSource) Flags(context.Context) ([]service.FlagRow, error) {
-	resp, err := s.ask(service.Request{Op: service.OpFlags})
+func (s *uiSource) Flags(ctx context.Context) ([]service.FlagRow, error) {
+	resp, err := s.ask(ctx, service.Request{Op: service.OpFlags})
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +128,8 @@ func (s *uiSource) Flags(context.Context) ([]service.FlagRow, error) {
 }
 
 // User implements tui.Source.
-func (s *uiSource) User(_ context.Context, sam string) (service.UserStatus, error) {
-	resp, err := s.ask(service.Request{Op: service.OpUser, User: sam})
+func (s *uiSource) User(ctx context.Context, sam string) (service.UserStatus, error) {
+	resp, err := s.ask(ctx, service.Request{Op: service.OpUser, User: sam})
 	if err != nil {
 		return service.UserStatus{}, err
 	}
@@ -101,8 +140,8 @@ func (s *uiSource) User(_ context.Context, sam string) (service.UserStatus, erro
 }
 
 // Drift implements tui.Source.
-func (s *uiSource) Drift(context.Context) (service.DriftView, error) {
-	resp, err := s.ask(service.Request{Op: service.OpDrift})
+func (s *uiSource) Drift(ctx context.Context) (service.DriftView, error) {
+	resp, err := s.ask(ctx, service.Request{Op: service.OpDrift})
 	if err != nil {
 		return service.DriftView{}, err
 	}
@@ -119,8 +158,8 @@ func (s *uiSource) History(context.Context) ([]tui.HistoryRow, error) {
 	if !s.e.admin() {
 		return nil, tui.ErrHistoryNeedsAdmin
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.history.Lock()
+	defer s.history.Unlock()
 	var note bytes.Buffer
 	ce := *s.e
 	ce.errOut = &note

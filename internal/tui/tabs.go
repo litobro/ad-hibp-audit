@@ -54,6 +54,10 @@ func (m Model) View() string {
 
 func (m Model) header(w int) string {
 	parts := []string{"adhibp"}
+	if m.statusErr != nil && m.status != nil {
+		// The pipe stopped answering: what follows is the last answer.
+		parts = append(parts, "STALE")
+	}
 	if st := m.status; st != nil {
 		mode := st.Mode
 		if mode == "" {

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -82,6 +83,8 @@ type Model struct {
 	admin bool
 	now   func() time.Time
 	tick  func() tea.Cmd
+	// timeout bounds one Source call (fetchTimeout).
+	timeout time.Duration
 
 	width, height int
 	tab           Tab
@@ -139,7 +142,7 @@ func New(src Source, run Runner, admin bool, now func() time.Time) Model {
 	}
 	return Model{
 		src: src, run: run, admin: admin, now: now,
-		width: 80, height: 24,
+		width: 80, height: 24, timeout: fetchTimeout,
 		tick: func() tea.Cmd {
 			return tea.Tick(RefreshEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
 		},
@@ -161,30 +164,51 @@ func split(err error) (*Partial, error) {
 	return nil, err
 }
 
+// within runs f with a context that ends after timeout and returns at the
+// latest then, with a "no answer" error, even if f ignores its context: a
+// hung Source call can never freeze a tab. (The call itself is abandoned;
+// it finishes, or not, on its own goroutine.)
+func within[T any](timeout time.Duration, f func(ctx context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := f(ctx)
+		ch <- result{v, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, fmt.Errorf("no answer after %v", timeout)
+	}
+}
+
 func (m *Model) fetch(k fetchKind) tea.Cmd {
 	if m.pending[k] || m.src == nil {
 		return nil
 	}
 	m.pending[k] = true
-	src := m.src
-	call := func(f func(ctx context.Context) tea.Msg) tea.Cmd {
-		return func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
-			defer cancel()
-			return f(ctx)
-		}
-	}
+	src, d := m.src, m.timeout
 	switch k {
 	case fetchStatus:
-		return call(func(ctx context.Context) tea.Msg { st, err := src.Status(ctx); return statusMsg{st, err} })
+		return func() tea.Msg { st, err := within(d, src.Status); return statusMsg{st, err} }
 	case fetchFlags:
-		return call(func(ctx context.Context) tea.Msg { r, err := src.Flags(ctx); return flagsMsg{r, err} })
+		return func() tea.Msg { r, err := within(d, src.Flags); return flagsMsg{r, err} }
 	case fetchDrift:
-		return call(func(ctx context.Context) tea.Msg { v, err := src.Drift(ctx); return driftMsg{v, err} })
+		return func() tea.Msg { v, err := within(d, src.Drift); return driftMsg{v, err} }
 	case fetchHistory:
-		return call(func(ctx context.Context) tea.Msg { r, err := src.History(ctx); return historyMsg{r, err} })
+		return func() tea.Msg { r, err := within(d, src.History); return historyMsg{r, err} }
 	case fetchEvents:
-		return call(func(ctx context.Context) tea.Msg { r, err := src.Events(ctx, maxEvents); return eventsMsg{r, err} })
+		return func() tea.Msg {
+			r, err := within(d, func(ctx context.Context) ([]EventRow, error) { return src.Events(ctx, maxEvents) })
+			return eventsMsg{r, err}
+		}
 	}
 	return nil
 }
@@ -201,11 +225,9 @@ func (m *Model) refresh() tea.Cmd {
 
 func (m *Model) fetchUser(sam string) tea.Cmd {
 	m.userOpen, m.userName, m.user, m.userErr = true, sam, nil, nil
-	src := m.src
+	src, d := m.src, m.timeout
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
-		defer cancel()
-		u, err := src.User(ctx, sam)
+		u, err := within(d, func(ctx context.Context) (service.UserStatus, error) { return src.User(ctx, sam) })
 		return userMsg{sam, u, err}
 	}
 }

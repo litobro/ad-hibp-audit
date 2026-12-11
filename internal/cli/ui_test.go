@@ -3,9 +3,12 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,5 +139,65 @@ func TestUISourceEvents(t *testing.T) {
 	}
 	if len(rows) != 3 || rows[0].ID != 1600 || rows[2].ID != 1001 || !rows[0].Time.Equal(time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)) {
 		t.Fatalf("rows %+v", rows)
+	}
+}
+
+// TestUISourcePipeHangTimesOut: a pipe that accepts the connection but never
+// reads or answers does not hang the source: each call returns a "no
+// answer" error once its context ends, and History, which does not use the
+// pipe, still loads meanwhile.
+func TestUISourcePipeHangTimesOut(t *testing.T) {
+	h := installed(t)
+	var mu sync.Mutex
+	var servers []net.Conn
+	h.e.dialPipe = func() (io.ReadWriteCloser, error) {
+		c, s := net.Pipe()
+		mu.Lock()
+		servers = append(servers, s)
+		mu.Unlock()
+		return c, nil
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, s := range servers {
+			s.Close()
+		}
+	})
+	src := uiSourceFor(h, true)
+	call := func(name string, f func(ctx context.Context) error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := f(ctx)
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("%s took %v", name, d)
+		}
+		if err == nil || !strings.Contains(err.Error(), "no answer from the sync service") {
+			t.Fatalf("%s: err %v", name, err)
+		}
+	}
+	// More calls than pipe slots: the later ones must not wait forever
+	// behind the stuck ones either.
+	for range 2 {
+		call("status", func(ctx context.Context) error { _, err := src.Status(ctx); return err })
+		call("flags", func(ctx context.Context) error { _, err := src.Flags(ctx); return err })
+		call("drift", func(ctx context.Context) error { _, err := src.Drift(ctx); return err })
+		call("user", func(ctx context.Context) error { _, err := src.User(ctx, "alice"); return err })
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := src.History(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var p *tui.Partial
+		if err != nil && !errors.As(err, &p) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("History blocked behind the stuck pipe")
 	}
 }
