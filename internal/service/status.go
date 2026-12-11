@@ -89,6 +89,9 @@ type DriftView struct {
 	Problem   string     `json:"problem,omitempty"`
 	Open      []DriftRow `json:"open"`
 	Truncated int        `json:"truncated,omitempty"`
+	// Redacted says Expected and Found were blanked on every row: the
+	// caller is not an administrator (ruling R4).
+	Redacted bool `json:"redacted,omitempty"`
 }
 
 // DriftRow is one open drift finding.
@@ -271,6 +274,16 @@ func (h *Handler) Handle(ctx context.Context, req Request, caller Caller) Respon
 		}
 		if v.Open == nil {
 			v.Open = []DriftRow{}
+		}
+		if !caller.Admin {
+			// Ruling R4: the values can be ACLs or settings a status-group
+			// member has no business reading. The rows and counts stay.
+			rows := make([]DriftRow, len(v.Open))
+			for i, r := range v.Open {
+				r.Expected, r.Found = "", ""
+				rows[i] = r
+			}
+			v.Open, v.Redacted = rows, true
 		}
 		all := v.Open
 		v.Open, v.Truncated = fitRows(all, func(rs []DriftRow, n int) Response {

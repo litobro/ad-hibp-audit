@@ -275,7 +275,7 @@ func TestPipeDrift(t *testing.T) {
 		Finding:   drift.Finding{Object: "PSO-Baseline", Attribute: "MinLength", Expected: "14", Found: "8", Key: "pso|PSO-Baseline|MinLength"},
 		FirstSeen: seen,
 	})
-	r := h.Handle(ctx, Request{Op: OpDrift}, Caller{})
+	r := h.Handle(ctx, Request{Op: OpDrift}, Caller{Admin: true})
 	if !r.OK || r.Drift == nil || r.Drift.Version != 7 || r.Drift.Problem != "desired_missing" || !r.Drift.CheckedAt.Equal(at(1, 45)) || len(r.Drift.Open) != 1 {
 		t.Fatalf("drift: %+v", r)
 	}
@@ -330,5 +330,35 @@ func TestPipeNewOpsAccess(t *testing.T) {
 	}
 	if got := len(e.bus.evs); got != 0 {
 		t.Fatalf("read-only ops emitted %d events", got)
+	}
+}
+
+// Ruling R4: a caller who is not an administrator never sees a drift
+// finding's expected and found values; the counts are unchanged.
+func TestPipeDriftRedactedForNonAdmin(t *testing.T) {
+	e := newSyncEnv(t)
+	e.writeSnap(t, state.ModeEnforced)
+	h := e.svc.Handler(nil)
+	ctx := context.Background()
+	e.writeDriftFile(t, at(1, 45), "", drift.Open{
+		Finding:   drift.Finding{Object: "PSO-Baseline", Attribute: "MinLength", Expected: "14", Found: "8", Key: "pso|PSO-Baseline|MinLength"},
+		FirstSeen: at(0, 30),
+	})
+	r := h.Handle(ctx, Request{Op: OpDrift}, Caller{Name: `CORP\helpdesk1`})
+	if !r.OK || r.Drift == nil || len(r.Drift.Open) != 1 || !r.Drift.Redacted {
+		t.Fatalf("status-group drift: %+v", r)
+	}
+	if row := r.Drift.Open[0]; row.Expected != "" || row.Found != "" || row.Object != "PSO-Baseline" || row.Attribute != "MinLength" {
+		t.Fatalf("status-group row %+v", row)
+	}
+	r = h.Handle(ctx, Request{Op: OpDrift}, Caller{Name: `CORP\alice`, Admin: true})
+	if !r.OK || r.Drift == nil || len(r.Drift.Open) != 1 || r.Drift.Redacted {
+		t.Fatalf("admin drift: %+v", r)
+	}
+	if row := r.Drift.Open[0]; row.Expected != "14" || row.Found != "8" {
+		t.Fatalf("admin row %+v", row)
+	}
+	if st := e.svc.StatusInfo(ctx); st.Drift == nil || st.Drift.Open != 1 {
+		t.Fatalf("Status.Drift = %+v", st.Drift)
 	}
 }

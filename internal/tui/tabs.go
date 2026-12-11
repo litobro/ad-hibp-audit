@@ -358,12 +358,15 @@ func (m Model) historyView(w, h int) []string {
 	return out
 }
 
+// driftValue shows an expected or found value: "(admin only)" when the
+// service redacted it for a caller who is not an administrator, "(empty)"
+// for a value that is really empty.
 func (m Model) driftValue(s string) string {
+	if m.drift.Redacted {
+		return "(admin only)"
+	}
 	if s != "" {
 		return oneLine(s)
-	}
-	if !m.admin {
-		return "(admin only)"
 	}
 	return "(empty)"
 }

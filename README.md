@@ -618,12 +618,12 @@ member can open it too.
 | `d` | Dashboard: mode, pause, counts, jobs, flagged accounts, drift, recent events |
 | `f` | Flagged accounts: `/` searches, Enter opens an account, Esc goes back |
 | `h` | History: the rows of `history --all` (elevated administrators only; others see a note) |
-| `v` | Drift: open findings |
+| `v` | Drift: open findings (the expected and found values for administrators only; others see `(admin only)`) |
 | `e` | Events: from the JSON lines folders (`events\audit`, `events\cli`, `outputs.jsonl.dir`); `i` filters by ID, `+` and `-` raise or lower the minimum severity |
 
 `Tab` and `Shift+Tab` cycle the tabs, arrows, PgUp, PgDn, Home and End move,
-`?` shows the key help, `q` or Ctrl+C quits. A stopped status pipe shows
-`STALE` and the last answer.
+`?` shows the key help, `q` or Ctrl+C quits; while an action runs they wait
+for it to finish. A stopped status pipe shows `STALE` and the last answer.
 
 **Actions** exist only for an **elevated member of Administrators**. Anyone
 else sees the same screens with no actions. Each action opens a form, shows

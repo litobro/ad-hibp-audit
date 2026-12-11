@@ -284,10 +284,20 @@ func TestDriftTabAdminOnlyAndTruncated(t *testing.T) {
 	src := sampleSource()
 	src.drift.Open = []service.DriftRow{{Object: `C:\Program Data\adhibp`, Attribute: "reparse point", FirstSeen: at(10, 11, 0)}}
 	src.drift.Truncated = 4
+	src.drift.Redacted = true
 	m := newTestModel(t, src, false)
 	m = press(t, m, "v")
 	wantIn(t, m.View(), "(admin only)", "(+4 more not shown)",
 		`adhibp drift adopt "C:\Program Data\adhibp" "reparse point" -m <reason>`)
+	// Not redacted (an administrator's view): an empty value is empty,
+	// whoever runs the dashboard.
+	src.drift.Redacted = false
+	for _, admin := range []bool{true, false} {
+		m = newTestModel(t, src, admin)
+		m = press(t, m, "v")
+		wantIn(t, m.View(), "Expected: (empty)", "Found:    (empty)")
+		wantNotIn(t, m.View(), "(admin only)")
+	}
 }
 
 func TestEventsFilter(t *testing.T) {
