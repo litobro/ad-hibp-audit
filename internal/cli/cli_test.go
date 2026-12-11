@@ -1317,3 +1317,40 @@ func TestStatusFirstLineIsCLIVersion(t *testing.T) {
 		t.Fatalf("first line = %q, want %q", first, want)
 	}
 }
+
+func TestStatusShowsPause(t *testing.T) {
+	until := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+	check := func(t *testing.T, h *harness) {
+		t.Helper()
+		first := strings.SplitN(h.out.String(), "\n", 2)[0]
+		if !strings.HasPrefix(first, "PAUSED until "+until.Format(time.RFC3339)) || !strings.Contains(first, "patching") || !strings.Contains(first, `CORP\admin`) {
+			t.Fatalf("first line = %q\n%s", first, h.out.String())
+		}
+	}
+	t.Run("pipe", func(t *testing.T) {
+		h := newHarness(t)
+		h.pipe = &service.Handler{Status: func(context.Context) service.Status {
+			return service.Status{Version: "test", Now: h.now, Pause: &service.PauseInfo{Since: h.now.Add(-time.Hour), Until: until, By: `CORP\admin`, Reason: "patching"}}
+		}}
+		if code := runStatus(h.args(), h.e); code != 0 {
+			t.Fatalf("exit %d: %s", code, h.err.String())
+		}
+		check(t, h)
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		h := newHarness(t)
+		h.pipe = nil
+		snap := state.Snapshot{Version: state.SnapshotVersion, WrittenAt: h.now, Mode: state.ModeEnforced, OpenFlags: []state.SnapshotFlag{},
+			Pause: &state.SnapshotPause{Since: h.now.Add(-time.Hour), Until: until, By: `CORP\admin`, Reason: "patching"}}
+		if err := os.MkdirAll(filepath.Dir(h.paths().Snapshot()), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.WriteSnapshot(h.paths().Snapshot(), snap, nil); err != nil {
+			t.Fatal(err)
+		}
+		if code := runStatus(h.args(), h.e); code != 0 {
+			t.Fatalf("exit %d: %s", code, h.err.String())
+		}
+		check(t, h)
+	})
+}

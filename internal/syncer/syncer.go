@@ -105,6 +105,7 @@ type runner struct {
 	dom       *config.Domain
 	bus       Emitter
 	dry       bool
+	paused    bool // reported in 1600
 	wrote     bool // an AD write was attempted
 	eventErrs []error
 
@@ -123,7 +124,8 @@ type runner struct {
 // Run syncs every shadow rule of dom. It writes nothing to AD when dryRun is
 // set. The caller decides dryRun from the audit ledger's enforcement mode
 // (design section 6.5); dom.Enforcement.Mode is only the seed for a new
-// audit.db and plays no part here.
+// audit.db and plays no part here. paused is reported in event 1600 only: an
+// active pause also makes the caller pass dryRun, so nothing is written.
 //
 // Errors: Run always returns a populated Result. It returns ErrAborted
 // (wrapped) when an OU check aborted the whole sync, an error when the
@@ -131,8 +133,9 @@ type runner struct {
 // when the ledger could not be read. An event that cannot be built is not
 // emitted; that is reported as an error only if no AD write happened, so a
 // caller never mistakes a run that changed AD for one that did nothing.
-func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, ledger FlagReader, bus Emitter, dryRun bool) (res Result, err error) {
+func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, ledger FlagReader, bus Emitter, dryRun, paused bool) (res Result, err error) {
 	r := &runner{d: d, dom: dom, bus: bus, dry: dryRun}
+	r.paused = paused
 	res = Result{PerGroup: map[string]GroupResult{}}
 	defer func() { res.Unreadable = r.unreadable }()
 
@@ -186,7 +189,7 @@ func Run(ctx context.Context, d ad.Directory, dom *config.Domain, reg Registry, 
 	}
 
 	summary := map[string]string{
-		"added": strconv.Itoa(added), "removed": strconv.Itoa(removed), "dry_run": strconv.FormatBool(r.dry),
+		"added": strconv.Itoa(added), "removed": strconv.Itoa(removed), "dry_run": strconv.FormatBool(r.dry), "paused": strconv.FormatBool(r.paused),
 		"non_user_members": strconv.Itoa(r.nonUser),
 	}
 	if coverageKnown {

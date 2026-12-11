@@ -95,6 +95,16 @@ type Status struct {
 	CleanRuns    *int         `json:"clean_runs,omitempty"`
 	LastNightly  time.Time    `json:"last_nightly,omitzero"`
 	Errors       []string     `json:"errors,omitempty"`
+	// Pause is the active pause of the nightly pipeline, from the snapshot.
+	Pause *PauseInfo `json:"pause,omitempty"`
+}
+
+// PauseInfo describes an active pause.
+type PauseInfo struct {
+	Since  time.Time `json:"since"`
+	Until  time.Time `json:"until"`
+	By     string    `json:"by"`
+	Reason string    `json:"reason"`
 }
 
 // UserStatus is the answer to OpUser.

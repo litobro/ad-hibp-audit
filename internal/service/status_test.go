@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 func TestStatusRoundTrip(t *testing.T) {
@@ -168,5 +170,34 @@ func TestHandlerRunJob(t *testing.T) {
 	}
 	if r := (&Handler{}).Handle(ctx, req, Caller{Admin: true}); r.OK {
 		t.Fatal("run-job without a handler accepted")
+	}
+}
+
+func TestStatusShowsPause(t *testing.T) {
+	e := newSyncEnv(t)
+	p := &state.SnapshotPause{Since: e.now.Add(-time.Hour), Until: e.now.Add(5 * time.Hour), By: `CORP\admin`, Reason: "patching"}
+	e.writePausedSnap(t, p)
+	st := e.svc.StatusInfo(context.Background())
+	want := &PauseInfo{Since: p.Since, Until: p.Until, By: p.By, Reason: p.Reason}
+	if !reflect.DeepEqual(st.Pause, want) {
+		t.Fatalf("Status.Pause = %+v, want %+v", st.Pause, want)
+	}
+	// Over the pipe.
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, Response{OK: true, Status: &st}); err != nil {
+		t.Fatal(err)
+	}
+	var got Response
+	if err := ReadMessage(&buf, &got); err != nil || !reflect.DeepEqual(got.Status.Pause, want) {
+		t.Fatalf("pipe: %v %+v", err, got.Status)
+	}
+	// An expired pause is not shown; neither is the absence of one.
+	e.now = e.now.Add(6 * time.Hour)
+	if st := e.svc.StatusInfo(context.Background()); st.Pause != nil {
+		t.Fatalf("expired pause shown: %+v", st.Pause)
+	}
+	e.writeSnap(t, state.ModeEnforced)
+	if st := e.svc.StatusInfo(context.Background()); st.Pause != nil {
+		t.Fatalf("no pause but shown: %+v", st.Pause)
 	}
 }

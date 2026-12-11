@@ -65,7 +65,7 @@ type SyncService struct {
 
 	PickDC      func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
-	SyncRun     func(ctx context.Context, d ad.Directory, dom *config.Domain, reg syncer.Registry, ledger syncer.FlagReader, bus syncer.Emitter, dryRun bool) (syncer.Result, error)
+	SyncRun     func(ctx context.Context, d ad.Directory, dom *config.Domain, reg syncer.Registry, ledger syncer.FlagReader, bus syncer.Emitter, dryRun, paused bool) (syncer.Result, error)
 	UpdateStore func(ctx context.Context, root string, fetch func(ctx context.Context, w *hashstore.Writer) error, free func(path string) (uint64, error)) (hashstore.Manifest, error)
 	// UpdateStoreWith is UpdateStore with options (an administrator's
 	// allow-unreadable-current override).
@@ -101,6 +101,12 @@ type SyncService struct {
 	// alerted in this process, should drift.json not be writable.
 	driftState   *drift.State
 	driftAlerted map[string]time.Time
+
+	// stillSince and stillSent are the pause (by its Since) that event 1922
+	// was last sent for and the last whole 24 h multiple sent. They are in
+	// memory only: a service restart during a pause may repeat one 1922.
+	stillSince time.Time
+	stillSent  int64
 }
 
 // NewSyncService wires the production dependencies.
@@ -220,9 +226,10 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 		s.logf("sync: audit snapshot unusable, no re-check detection; running dry: %v", snapErr)
 	} else if snap != nil {
 		ledger = snap
+		s.noteStillPaused(snap, started)
 	}
 
-	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr))
+	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr, started), snapErr == nil && snap != nil && snap.Paused(started))
 	if n := len(res.Unreadable); n > 0 {
 		show := res.Unreadable
 		if n > 5 {
@@ -291,8 +298,12 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 // snapshot: report-only, no snapshot, or one that cannot be read means a dry
 // run; auto or enforced means the sync writes. The config's
 // enforcement.mode only seeds a new audit.db.
-func syncDry(snap *state.Snapshot, err error) bool {
-	if err != nil || snap == nil {
+//
+// An active pause (snap.Paused(now)) also makes the sync dry: the operator
+// asked for no writes to AD. The sync still reads, so 1600 and the drift
+// check carry on.
+func syncDry(snap *state.Snapshot, err error, now time.Time) bool {
+	if err != nil || snap == nil || snap.Paused(now) {
 		return true
 	}
 	return snap.Mode != state.ModeAuto && snap.Mode != state.ModeEnforced
@@ -543,6 +554,10 @@ func (s *SyncService) StatusInfo(context.Context) Status {
 	st.Flagged = &n
 	st.Mode, st.CleanRuns = string(snap.Mode), &runs
 	st.LastNightly = snap.LastNightly
+	if snap.Paused(now) {
+		p := snap.Pause
+		st.Pause = &PauseInfo{Since: p.Since, Until: p.Until, By: p.By, Reason: p.Reason}
+	}
 	return st
 }
 
@@ -708,3 +723,31 @@ func (s *SyncService) WaitJobsTimeout(d time.Duration) bool {
 
 // WaitJobs waits for jobs started over the pipe to finish.
 func (s *SyncService) WaitJobs() { s.jobWG.Wait() }
+
+// noteStillPaused emits 1922 at the first sync tick at or after each whole
+// 24 h since the pause began, while the pause is active. The last multiple
+// sent is kept in memory (stillSince, stillSent), so a service restart may
+// repeat one 1922.
+func (s *SyncService) noteStillPaused(snap *state.Snapshot, now time.Time) {
+	if !snap.Paused(now) {
+		return
+	}
+	p := snap.Pause
+	n := int64(now.Sub(p.Since) / (24 * time.Hour))
+	s.mu.Lock()
+	if !s.stillSince.Equal(p.Since) {
+		s.stillSince, s.stillSent = p.Since, 0
+	}
+	due := n >= 1 && n > s.stillSent
+	if due {
+		s.stillSent = n
+	}
+	s.mu.Unlock()
+	if !due {
+		return
+	}
+	emit(s, s.logf, events.EvStillPaused, map[string]string{
+		"since": p.Since.UTC().Format(time.RFC3339), "until": p.Until.UTC().Format(time.RFC3339),
+		"reason": p.Reason, "caller": p.By,
+	})
+}

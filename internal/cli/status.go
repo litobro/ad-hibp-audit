@@ -61,8 +61,8 @@ func runStatus(args []string, e *env) int {
 	if len(pos) > 1 {
 		return e.finish("status", usagef("%s", statusHelp))
 	}
-	fmt.Fprintf(e.out, "cli: %s\n", version.String())
 	if len(pos) == 1 {
+		fmt.Fprintf(e.out, "cli: %s\n", version.String())
 		return e.statusUser(&c, pos[0])
 	}
 	resp, err := e.ask(service.Request{Op: service.OpStatus})
@@ -71,6 +71,8 @@ func runStatus(args []string, e *env) int {
 		return e.snapshotStatus(&c)
 	}
 	st := resp.Status
+	printPause(e.out, st.Pause)
+	fmt.Fprintf(e.out, "cli: %s\n", version.String())
 	fmt.Fprintf(e.out, "adhibp %s at %s\n", st.Version, st.Now.Format(time.RFC3339))
 	if st.Mode != "" {
 		clean := "?"
@@ -130,6 +132,15 @@ func (e *env) printReplicationDC(c *common) {
 	}
 }
 
+// printPause prints the pause line, which leads the status output while a
+// pause is active.
+func printPause(w io.Writer, p *service.PauseInfo) {
+	if p == nil {
+		return
+	}
+	fmt.Fprintf(w, "PAUSED until %s (since %s) by %s: %s\n", p.Until.Format(time.RFC3339), p.Since.Format(time.RFC3339), p.By, p.Reason)
+}
+
 func (e *env) readSnapshot(c *common) (*state.Snapshot, error) {
 	return state.ReadSnapshot(c.paths().Snapshot(), e.now())
 }
@@ -137,8 +148,14 @@ func (e *env) readSnapshot(c *common) (*state.Snapshot, error) {
 func (e *env) snapshotStatus(c *common) int {
 	snap, err := e.readSnapshot(c)
 	if err != nil {
+		fmt.Fprintf(e.out, "cli: %s\n", version.String())
 		return e.finish("status", fmt.Errorf("no snapshot either: %w", err))
 	}
+	if snap.Paused(e.now()) {
+		p := snap.Pause
+		printPause(e.out, &service.PauseInfo{Since: p.Since, Until: p.Until, By: p.By, Reason: p.Reason})
+	}
+	fmt.Fprintf(e.out, "cli: %s\n", version.String())
 	fmt.Fprintf(e.out, "snapshot of %s\nenforcement: %s (clean runs %d)\nflagged accounts: %d\n",
 		snap.WrittenAt.Format(time.RFC3339), snap.Mode, snap.CleanRuns, len(snap.OpenFlags))
 	if !snap.LastNightly.IsZero() {
