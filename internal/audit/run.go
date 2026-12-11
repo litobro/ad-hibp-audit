@@ -168,7 +168,11 @@ type runner struct {
 	mode        state.Mode
 	cleanRuns   int
 	backlogDone bool
-	privFailed  bool // a privileged-group lookup failed: no new enforcement
+	// paused is read once at the run's start (spec 7.1): the run decides
+	// and reports as usual but writes nothing to the directory and changes
+	// no flag, queue, backlog or clean-run state.
+	paused     bool
+	privFailed bool // a privileged-group lookup failed: no new enforcement
 	// unexpireBrake is set by the first unexpire_failed: no further
 	// pwdLastSet clock restart is written this run. held counts the flags
 	// it stopped.
@@ -230,6 +234,9 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	if r.backlogDone, err = d.Ledger.BacklogDone(); err != nil {
 		return r.finish(fmt.Errorf("audit: reading backlog state: %w", err))
 	}
+	if err := r.readPause(); err != nil {
+		return r.finish(err)
+	}
 
 	if detail := r.checkStore(); detail != "" {
 		f := map[string]string{"detail": detail, "run_id": r.runID}
@@ -238,7 +245,7 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 		}
 		r.emit(events.EvStoreInvalid, 0, f)
 		r.partial = true
-		if kind == Nightly {
+		if kind == Nightly && !r.paused {
 			if _, err := d.Ledger.RecordRun(false); err != nil {
 				return r.finish(err)
 			}
@@ -268,12 +275,37 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	// leave the run clean; above the replication_lag alert threshold the
 	// run is not clean (no auto-switch credit), though not partial either.
 	r.sum.Clean = !r.partial && !r.ldapErr && !r.replErr && !r.sum.BreakerTripped && !r.lagAlert()
-	if kind == Nightly {
+	// A paused run leaves the clean-run count, the backlog run and the
+	// mode alone. The service still records it as a nightly.
+	if kind == Nightly && !r.paused {
 		if err := r.recordRun(); err != nil {
 			return r.finish(err)
 		}
 	}
 	return r.finish(nil)
+}
+
+// readPause reads the pause once, at the run's start. A pause whose Until
+// has passed is cleared here (1921 detail=expired) and the run goes ahead
+// unpaused; any other pause row pauses the whole run, even if it lapses
+// while the run is going.
+func (r *runner) readPause() error {
+	p, err := r.d.Ledger.PauseRow()
+	if err != nil {
+		return fmt.Errorf("audit: reading pause: %w", err)
+	}
+	if p == nil {
+		return nil
+	}
+	if p.Until.After(r.start) {
+		r.paused = true
+		return nil
+	}
+	if err := r.d.Ledger.ClearPause("expired", auditCaller, "", r.start); err != nil {
+		return fmt.Errorf("audit: clearing an expired pause: %w", err)
+	}
+	r.emit(events.EvResumed, 0, map[string]string{"detail": "expired", "run_id": r.runID})
+	return nil
 }
 
 // reconnect swaps in a fresh directory connection before apply (I-7). The

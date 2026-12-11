@@ -244,6 +244,37 @@ func TestAuditBlindNightlyNotRecorded(t *testing.T) {
 	}
 }
 
+// A paused nightly still ran: it is recorded as the last nightly, so the
+// sync raises no missed-window alert and the next run is not a nightly
+// retry. (audit.Run itself writes nothing while paused.)
+func TestAuditPausedNightlyRecorded(t *testing.T) {
+	e := newAuditEnv(t)
+	adb, err := state.OpenAudit(e.svc.Paths.AuditDB(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.SetPause(state.PauseState{Since: e.now.Add(-time.Hour), Until: e.now.Add(6 * time.Hour), By: "alice", Reason: "change freeze"}); err != nil {
+		t.Fatal(err)
+	}
+	adb.Close()
+	if err := e.svc.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	adb, err = state.OpenAudit(e.svc.Paths.AuditDB(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, err := adb.LastNightly()
+	adb.Close()
+	if err != nil || !last.Equal(at(1, 35)) {
+		t.Fatalf("paused nightly not recorded: %v %v", last, err)
+	}
+	snap, err := state.ReadSnapshot(e.svc.Paths.Snapshot(), e.svc.Now())
+	if err != nil || snap.Pause == nil {
+		t.Fatalf("snapshot after a paused run: %+v %v", snap, err)
+	}
+}
+
 func TestAuditOutsideWindow(t *testing.T) {
 	e := newAuditEnv(t)
 	e.now = at(12, 0)
