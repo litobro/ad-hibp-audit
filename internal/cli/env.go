@@ -67,6 +67,10 @@ type env struct {
 	// answer (the real wizard shows its error and asks again).
 	modWizard func(fields []wizard.Field, validate func(key, value string) error, in io.Reader, out io.Writer) ([]wizard.Field, error)
 
+	// via says where the command was issued from: "cli" (the default,
+	// also used when empty) or "ui". It is recorded with admin actions.
+	via string
+
 	// svc drives the adhibp services through the SCM (upgrade).
 	svc svcManager
 	// runExe runs another adhibp build (upgrade runs `<exe> version` and
@@ -88,6 +92,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 	e := &env{
 		out: out, errOut: errOut, in: os.Stdin,
 		now:          time.Now,
+		via:          "cli",
 		caller:       currentCaller,
 		pickDC:       ad.PickDC,
 		replDC:       ad.ReplicationDC,
@@ -204,7 +209,7 @@ func needReason(reason string) (string, error) {
 // failure to build or deliver the event is reported on stderr and never
 // aborts the command.
 func (e *env) adminAction(action, reason string, kv ...string) {
-	f := map[string]string{"caller": e.caller(), "action": action, "version": version.Version}
+	f := map[string]string{"caller": e.caller(), "action": action, "version": version.Version, "via": e.viaOrCLI()}
 	if reason != "" {
 		f["reason"] = reason
 	}
@@ -215,6 +220,14 @@ func (e *env) adminAction(action, reason string, kv ...string) {
 	}
 	e.send(events.EvAdminAction, f)
 	e.recordAdminAction(f)
+}
+
+// viaOrCLI is the origin recorded with an admin action.
+func (e *env) viaOrCLI() string {
+	if e.via == "" {
+		return "cli"
+	}
+	return e.via
 }
 
 // send builds and emits an event, logging a plain error if it cannot.

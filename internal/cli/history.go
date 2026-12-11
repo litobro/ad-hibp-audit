@@ -30,7 +30,7 @@ func Diff(args []string, out, errOut io.Writer) int { return runDiff(args, defau
 func Show(args []string, out, errOut io.Writer) int { return runShow(args, defaultEnv(out, errOut)) }
 
 // ledgerKind says which audit.db table also records an admin action.
-var ledgerKind = map[string]string{"enforce_on": "mode", "enforce_off": "mode", "enforce_auto": "mode", "exception_add": "exception"}
+var ledgerKind = map[string]string{"enforce_on": "mode", "enforce_off": "mode", "enforce_auto": "mode", "exception_add": "exception", "pause": "pause", "resume": "pause"}
 
 type histRow struct {
 	id, caller, kind, reason, build string
@@ -48,7 +48,7 @@ func absorbs(l histRow, x state.AdminAction) bool {
 	if l.ledger == "" || l.ledger != ledgerKind[x.Action] || l.rawReason != x.Reason {
 		return false
 	}
-	if l.ledger == "mode" && l.rawCaller != x.Caller {
+	if l.ledger != "exception" && l.rawCaller != x.Caller {
 		return false
 	}
 	d := l.at.Sub(x.At)
@@ -66,7 +66,7 @@ func runHistory(args []string, e *env) int {
 	var n int
 	fs := e.newFlags("history")
 	c.add(fs, false)
-	fs.BoolVar(&all, "all", false, "also show admin actions, enforcement mode changes and exceptions")
+	fs.BoolVar(&all, "all", false, "also show admin actions, enforcement mode changes, exceptions and pauses")
 	fs.IntVar(&n, "n", 20, "number of rows to show (0 shows all)")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -112,7 +112,7 @@ func runHistory(args []string, e *env) int {
 		}
 		more, lerr := c.ledgerRows()
 		if lerr != nil {
-			fmt.Fprintf(e.errOut, "history: enforcement mode changes and exceptions omitted: %v\n", lerr)
+			fmt.Fprintf(e.errOut, "history: enforcement mode changes, exceptions and pauses omitted: %v\n", lerr)
 		}
 		used := make([]bool, len(more))
 		for _, x := range xs {
@@ -157,7 +157,7 @@ func runHistory(args []string, e *env) int {
 	return 0
 }
 
-// ledgerRows reads mode changes and exception creations from audit.db,
+// ledgerRows reads mode changes, exception creations and pause changes from audit.db,
 // read-only. The ledger being absent is an error the caller turns into a note.
 func (c *common) ledgerRows() ([]histRow, error) {
 	db, err := c.openLedger(true)
@@ -183,6 +183,22 @@ func (c *common) ledgerRows() ([]histRow, error) {
 			reason = x.SAM + ": " + reason
 		}
 		rows = append(rows, histRow{"-", x.Owner, "exception", reason, "", x.Created, "exception", x.Owner, x.Reason})
+	}
+	ps, err := db.PauseHistory()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range ps {
+		kind, reason := "pause", p.Reason
+		switch p.Action {
+		case "resume":
+			kind = "resume"
+		case "expired":
+			kind = "pause_expired"
+		default:
+			reason = "until " + p.Until.UTC().Format(time.RFC3339) + ": " + p.Reason
+		}
+		rows = append(rows, histRow{"-", p.By, kind, reason, "", p.At, "pause", p.By, p.Reason})
 	}
 	return rows, nil
 }

@@ -43,6 +43,11 @@ const (
 	EvHeartbeat     = 1700
 	EvAdminAction   = 1900
 	EvEnforceMode   = 1910
+	// Pause (design R3): an operator pause of the nightly pipeline, its
+	// end (manual resume or expiry) and a pause still in force at a run.
+	EvPaused      = 1920
+	EvResumed     = 1921
+	EvStillPaused = 1922
 	// EvUpgraded and EvUpgradeRolledBack record `adhibp upgrade`.
 	EvUpgraded          = 1930
 	EvUpgradeRolledBack = 1931
@@ -80,6 +85,9 @@ var table = map[int]def{
 	EvHeartbeat:         {"Heartbeat", 0},
 	EvAdminAction:       {"Admin action", 3},
 	EvEnforceMode:       {"Enforcement mode changed", 5},
+	EvPaused:            {"Paused", 5},
+	EvResumed:           {"Resumed", 3},
+	EvStillPaused:       {"Still paused", 7},
 	EvUpgraded:          {"Upgraded", 3},
 	EvUpgradeRolledBack: {"Upgrade rolled back", 7},
 }
@@ -198,5 +206,7 @@ var safeFields = map[string]bool{
 	// could not read. change is "<expected> → <found>" for attributes whose
 	// values are codes or numbers only. expected and found are NOT listed:
 	// they can hold DNs, SIDs or account names (applies_to, owner, ACEs).
+	// Pause (1920-1922): RFC 3339 times and the console or CLI origin.
+	"until": true, "since": true, "via": true, "paused": true,
 	"object": true, "attribute": true, "change": true, "kind": true, "rows": true,
 }

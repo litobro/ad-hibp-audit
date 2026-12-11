@@ -246,7 +246,7 @@ func (e *env) recordAdminAction(f map[string]string) {
 	var kv []string
 	for k, v := range f {
 		switch k {
-		case "caller", "action", "reason", "version":
+		case "caller", "action", "reason", "version", "via":
 		default:
 			kv = append(kv, k+"="+v)
 		}
@@ -254,6 +254,6 @@ func (e *env) recordAdminAction(f map[string]string) {
 	sort.Strings(kv)
 	_ = reg.AddAdminAction(state.AdminAction{
 		At: e.now().UTC(), Caller: f["caller"], Action: f["action"], Reason: f["reason"],
-		Detail: strings.Join(kv, " "), Via: "cli", ExeVersion: version.Version,
+		Detail: strings.Join(kv, " "), Via: e.viaOrCLI(), ExeVersion: version.Version,
 	})
 }
