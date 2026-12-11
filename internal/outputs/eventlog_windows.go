@@ -4,6 +4,7 @@ package outputs
 
 import (
 	"fmt"
+	"os"
 	"sync"
 
 	"golang.org/x/sys/windows/svc/eventlog"
@@ -75,26 +76,26 @@ func (w *winWriter) close() error {
 	return first
 }
 
-// newEventLogSink opens the operational source up front, so a host without
-// the channels registered fails at start (the caller carries on without the
-// Event Log) rather than writing into the Application log.
+// registered reports whether log is registered; an error counts as not
+// registered, so nothing is written blind.
+func registered(log string) bool {
+	ok, err := ChannelRegistered(log)
+	return err == nil && ok
+}
+
+// newEventLogSink routes to the channels the registry says exist. A write to
+// an unregistered source succeeds silently and lands in the Application log
+// (eventlog.Open does not fail), so registration is checked here. If a
+// channel is missing and legacy is off, legacy is forced on for this sink.
 func newEventLogSink(legacy bool) (sink, error) {
 	w := newWinWriter()
-	l, err := eventlog.Open(SourceOperational)
-	if err != nil {
-		return nil, err
+	skip, useLegacy, forced := sinkLogs(registered(LogOperational), registered(LogAdmin), legacy)
+	w.skip = skip
+	if forced {
+		fmt.Fprintln(os.Stderr, "adhibp: the Event Log channels are not registered (run adhibp apply): writing events to the Application log until they are")
 	}
-	w.logs[SourceOperational] = l
-	legacyNow.Store(legacy)
-	// Until apply registers the channels (after an upgrade), a write to
-	// them would land in the Application log under another source: leave
-	// them out and keep the legacy log, which has the events.
-	for _, log := range []string{LogOperational, LogAdmin} {
-		if ok, err := ChannelRegistered(log); err == nil && !ok {
-			w.skip[log] = true
-		}
-	}
-	return &eventLogSink{w: w, legacy: legacy, close: w.close}, nil
+	legacyNow.Store(useLegacy)
+	return &eventLogSink{w: w, legacy: useLegacy, close: w.close}, nil
 }
 
 // WriteEventLogNow writes e synchronously through its own handles, bypassing
@@ -102,16 +103,12 @@ func newEventLogSink(legacy bool) (sink, error) {
 // LegacyApplicationLog on (the default), to the Application log. The stop guard uses it for 1310, which must be on record
 // before the process exits even when the bus itself is what hangs.
 func WriteEventLogNow(e events.Event) error {
-	legacy := legacyNow.Load()
+	logs := nowLogs(registered(LogAdmin), legacyNow.Load())
 	w := newWinWriter()
 	defer w.close()
 	msg := string(events.JSON(e))
 	id := uint32(e.ID)
 	level := levelFor(e.Severity)
-	logs := []string{LogAdmin}
-	if legacy {
-		logs = append(logs, LogLegacy)
-	}
 	var first error
 	for _, l := range logs {
 		if err := w.Write(l, id, level, msg); err != nil && first == nil {

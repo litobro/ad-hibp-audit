@@ -536,3 +536,39 @@ func TestEventLogSinkRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestSinkLogsForcesLegacyWhenChannelsMissing(t *testing.T) {
+	for _, c := range []struct {
+		op, admin, legacy bool
+		wantLegacy        bool
+		forced            bool
+	}{
+		{true, true, false, false, false},
+		{true, true, true, true, false},
+		{false, false, false, true, true},
+		{true, false, false, true, true},
+		{false, true, false, true, true},
+		{false, false, true, true, false},
+	} {
+		skip, legacy, forced := sinkLogs(c.op, c.admin, c.legacy)
+		if legacy != c.wantLegacy || forced != c.forced || skip[LogOperational] == c.op || skip[LogAdmin] == c.admin {
+			t.Errorf("%+v: skip %v legacy %v forced %v", c, skip, legacy, forced)
+		}
+	}
+}
+
+func TestNowLogs(t *testing.T) {
+	for _, c := range []struct {
+		admin, legacy bool
+		want          []string
+	}{
+		{true, false, []string{LogAdmin}},
+		{true, true, []string{LogAdmin, LogLegacy}},
+		{false, false, []string{LogLegacy}},
+		{false, true, []string{LogLegacy}},
+	} {
+		if got := nowLogs(c.admin, c.legacy); !slices.Equal(got, c.want) {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}

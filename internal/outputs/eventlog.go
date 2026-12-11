@@ -91,3 +91,31 @@ func (s *eventLogSink) Close() error {
 }
 
 func eventLogLevel(sev int) string { return levelFor(sev) }
+
+// sinkLogs decides which logs an Event Log sink may write to, from what the
+// registry says. A channel that is not registered (an upgraded host before
+// apply, or a registry error) is skipped: a write to its source would land
+// in the Application log under another source. If any channel is skipped
+// while legacy is off, legacy is forced on so no event is lost; forced
+// reports that.
+func sinkLogs(opReg, adminReg, legacy bool) (skip map[string]bool, useLegacy, forced bool) {
+	skip = map[string]bool{LogOperational: !opReg, LogAdmin: !adminReg}
+	if (!opReg || !adminReg) && !legacy {
+		return skip, true, true
+	}
+	return skip, legacy, false
+}
+
+// nowLogs is where WriteEventLogNow (event 1310) writes: LogAdmin, plus the
+// Application log while legacy is on. Without a registered LogAdmin it
+// writes the Application log only, whatever legacy says, so the event is
+// never lost and never written twice.
+func nowLogs(adminReg, legacy bool) []string {
+	if !adminReg {
+		return []string{LogLegacy}
+	}
+	if legacy {
+		return []string{LogAdmin, LogLegacy}
+	}
+	return []string{LogAdmin}
+}
