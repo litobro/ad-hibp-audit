@@ -381,14 +381,16 @@ if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {
 }
 
 # --- 38. create eventlog adhibp-Operational
-if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp-op')) {
+if (-not ([System.Diagnostics.EventLog]::Exists('adhibp-Operational') -and [System.Diagnostics.EventLog]::SourceExists('adhibp-op'))) {
     New-EventLog -LogName 'adhibp-Operational' -Source 'adhibp-op'
 }
+Limit-EventLog -LogName 'adhibp-Operational' -MaximumSize 20MB
 
 # --- 39. create eventlog adhibp-Admin
-if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp-admin')) {
+if (-not ([System.Diagnostics.EventLog]::Exists('adhibp-Admin') -and [System.Diagnostics.EventLog]::SourceExists('adhibp-admin'))) {
     New-EventLog -LogName 'adhibp-Admin' -Source 'adhibp-admin'
 }
+Limit-EventLog -LogName 'adhibp-Admin' -MaximumSize 20MB
 
 # --- 40. grant logon-right gmsa-hibp-sync$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLXN5bmMk')), 'SeServiceLogonRight')

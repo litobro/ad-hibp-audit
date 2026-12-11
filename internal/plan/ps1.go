@@ -526,7 +526,9 @@ func (e *emitter) op(op *Op) error {
 	case opEventSource:
 		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName Application -Source %s\n}\n", psq(op.Name), psq(op.Name))
 	case opEventChannel:
-		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName %s -Source %s\n}\n", psq(outputs.SourceOf(op.Name)), psq(op.Name), psq(outputs.SourceOf(op.Name)))
+		// apply writes MaxSize (20 MiB) whether or not the log existed.
+		log, src := psq(op.Name), psq(outputs.SourceOf(op.Name))
+		fmt.Fprintf(e, "if (-not ([System.Diagnostics.EventLog]::Exists(%s) -and [System.Diagnostics.EventLog]::SourceExists(%s))) {\n    New-EventLog -LogName %s -Source %s\n}\nLimit-EventLog -LogName %s -MaximumSize 20MB\n", log, src, log, src, log)
 	case opPath:
 		fmt.Fprintf(e, "Set-AdhibpPath -Path %s -Init %s -Sddl %s -Regenerate %s -ForceAdopt %s\n",
 			e.v(op.Path.Path), psq(string(op.Path.Init)), e.v(op.Path.SDDL), psBool(op.Regenerate), psBool(op.ForceAdopt))

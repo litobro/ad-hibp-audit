@@ -612,7 +612,7 @@ func TestEmitPS1Idempotent(t *testing.T) {
 		"New-ADGroup ":          "if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {",
 		"New-ADServiceAccount ": "if (-not (Get-ADServiceAccount -Filter 'sAMAccountName -eq $sam')) {",
 		"New-ADObject ":         "if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {",
-		"New-EventLog ":         "if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp",
+		"New-EventLog ":         "[System.Diagnostics.EventLog]::SourceExists('adhibp",
 		"Add-KdsRootKey ":       "if (-not (Get-KdsRootKey)) {",
 		"CreateDirectory(":      "if (-not (Test-Path -LiteralPath $Path)) {",
 	}
