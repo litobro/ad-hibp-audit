@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -704,6 +705,48 @@ func (h *winHost) InstallEventSource(name string) error {
 	}
 	return eventlog.InstallAsEventCreate(name, types)
 }
+
+// EventChannel reports whether the dedicated log is registered, from the
+// registry only: a write to an unregistered source succeeds and lands in the
+// Application log, so it proves nothing.
+func (h *winHost) EventChannel(name string) (bool, error) { return outputs.ChannelRegistered(name) }
+
+// InstallEventChannel registers the log and its source. eventlog.Install
+// registers under Application only, so the keys are written directly:
+// the log gets File, MaxSize and Sources, the source EventMessageFile (the
+// same .NET message file as the legacy source) and TypesSupported.
+func (h *winHost) InstallEventChannel(name string) error {
+	src := outputs.SourceOf(name)
+	if src == "" {
+		return fmt.Errorf("plan: %q is not an adhibp log", name)
+	}
+	lk, _, err := registry.CreateKey(registry.LOCAL_MACHINE, outputs.EventLogRegistryRoot+name, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer lk.Close()
+	if err := lk.SetExpandStringValue("File", `%SystemRoot%\System32\winevt\Logs\`+name+`.evtx`); err != nil {
+		return err
+	}
+	if err := lk.SetDWordValue("MaxSize", eventChannelMaxSize); err != nil {
+		return err
+	}
+	if err := lk.SetStringsValue("Sources", []string{src, name}); err != nil {
+		return err
+	}
+	sk, _, err := registry.CreateKey(registry.LOCAL_MACHINE, outputs.EventLogRegistryRoot+name+`\`+src, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer sk.Close()
+	if err := sk.SetExpandStringValue("EventMessageFile", eventLogMessageFile); err != nil {
+		return err
+	}
+	return sk.SetDWordValue("TypesSupported", uint32(eventlog.Error|eventlog.Warning|eventlog.Info))
+}
+
+// eventChannelMaxSize is the log size limit, 20 MiB.
+const eventChannelMaxSize = 20971520
 
 func (h *winHost) OtherServices() ([]string, error) {
 	m, err := mgr.Connect()

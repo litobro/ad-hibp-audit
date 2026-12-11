@@ -380,16 +380,26 @@ if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {
     New-EventLog -LogName Application -Source 'adhibp'
 }
 
-# --- 38. grant logon-right gmsa-hibp-sync$
+# --- 38. create eventlog adhibp-Operational
+if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp-op')) {
+    New-EventLog -LogName 'adhibp-Operational' -Source 'adhibp-op'
+}
+
+# --- 39. create eventlog adhibp-Admin
+if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp-admin')) {
+    New-EventLog -LogName 'adhibp-Admin' -Source 'adhibp-admin'
+}
+
+# --- 40. grant logon-right gmsa-hibp-sync$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLXN5bmMk')), 'SeServiceLogonRight')
 
-# --- 39. grant logon-right gmsa-hibp-aud$
+# --- 41. grant logon-right gmsa-hibp-aud$
 [AdhibpLsa]::Grant((Get-AdhibpSid (D 'Z21zYS1oaWJwLWF1ZCQ=')), 'SeServiceLogonRight')
 
-# --- 40. create service adhibp-sync
+# --- 42. create service adhibp-sync
 Set-AdhibpService -Name 'adhibp-sync' -DisplayName (D 'YWRoaWJwIHN5bmM=') -Description (D 'YWRoaWJwOiBzaGFkb3cgZ3JvdXAgc3luYywgaGFzaCBzdG9yZSB1cGRhdGVzLCBvdXRwdXRzIGFuZCBzdGF0dXM=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2Ugc3luYyAtLXN0YXR1cy1ncm91cCBTLTEtNS0yMS0xMDAwLTIwMDAtMzAwMC0xMTAy') -Account (D 'Q09SUFxnbXNhLWhpYnAtc3luYyQ=') -Start 'auto-delayed' -Sddl (D '') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
-# --- 41. create service adhibp-audit
+# --- 43. create service adhibp-audit
 Set-AdhibpService -Name 'adhibp-audit' -DisplayName (D 'YWRoaWJwIGF1ZGl0') -Description (D 'YWRoaWJwOiBicmVhY2hlZC1wYXNzd29yZCBhdWRpdCAoc3RhcnRlZCBieSBhZGhpYnAtc3luYyk=') -Command (D 'IkM6XFByb2dyYW0gRmlsZXNcYWRoaWJwXGFkaGlicC5leGUiIHNlcnZpY2UgYXVkaXQ=') -Account (D 'Q09SUFxnbXNhLWhpYnAtYXVkJA==') -Start 'demand' -Sddl (D 'RDooQTs7Q0NMQ1NXUlBXUERUTE9DUlJDOzs7U1kpKEE7O0NDRENMQ1NXUlBXUERUTE9DUlNEUkNXRFdPOzs7QkEpKEE7O0NDTENTV0xPUkM7OztJVSkoQTs7Q0NMQ1NXTE9SQzs7O1NVKShBOztMQ1JQOzs7e3N5bmN9KQ==') -RestartMs @(60000, 300000, 900000) -ResetSec 86400
 
 Write-Host 'adhibp: done. Now run adhibp plan and adhibp apply to record the objects.'

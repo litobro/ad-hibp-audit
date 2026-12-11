@@ -65,6 +65,13 @@ type Host interface {
 	EventSource(name string) (bool, error)
 	InstallEventSource(name string) error
 
+	// EventChannel reports whether the dedicated log name (outputs.LogOperational
+	// or outputs.LogAdmin) is registered: its source key exists and the log
+	// key has a File value.
+	EventChannel(name string) (bool, error)
+	// InstallEventChannel registers the log and its source.
+	InstallEventChannel(name string) error
+
 	// OtherServices lists running auto-start services that are not part of
 	// Windows or adhibp (the host is tier 0 and should run nothing else).
 	OtherServices() ([]string, error)

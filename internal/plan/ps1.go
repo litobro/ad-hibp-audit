@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
 )
 
 const ps1Header = `# adhibp install script, generated from a plan.
@@ -524,6 +525,8 @@ func (e *emitter) op(op *Op) error {
 		fmt.Fprintf(e, "Set-ADObject -Identity %s -Clear servicePrincipalName\n", e.v(op.DN))
 	case opEventSource:
 		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName Application -Source %s\n}\n", psq(op.Name), psq(op.Name))
+	case opEventChannel:
+		fmt.Fprintf(e, "if (-not [System.Diagnostics.EventLog]::SourceExists(%s)) {\n    New-EventLog -LogName %s -Source %s\n}\n", psq(outputs.SourceOf(op.Name)), psq(op.Name), psq(outputs.SourceOf(op.Name)))
 	case opPath:
 		fmt.Fprintf(e, "Set-AdhibpPath -Path %s -Init %s -Sddl %s -Regenerate %s -ForceAdopt %s\n",
 			e.v(op.Path.Path), psq(string(op.Path.Init)), e.v(op.Path.SDDL), psBool(op.Regenerate), psBool(op.ForceAdopt))

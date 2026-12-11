@@ -172,7 +172,7 @@ func buildConfig(o *initOptions) (*config.Config, error) {
 		Domains:  []config.Domain{dom},
 		Schedule: config.Schedule{Timezone: o.Timezone, Sync: "hourly", Hashes: "00:15", Audit: o.AuditTime},
 		Hashes:   config.Hashes{Mode: config.DefaultHashesMode, MaxAge: config.DefaultHashesMaxAge, Concurrency: config.DefaultConcurrency},
-		Outputs:  config.Outputs{EventLog: true, AccountNames: "plain"},
+		Outputs:  config.Outputs{EventLog: config.EventLogConfig{Enabled: true, LegacyApplicationLog: true}, AccountNames: "plain"},
 	}
 	if o.Syslog != "" {
 		cfg.Outputs.Syslog = []config.Syslog{{Target: o.Syslog, Format: "cef"}}

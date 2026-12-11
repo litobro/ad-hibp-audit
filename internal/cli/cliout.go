@@ -37,9 +37,9 @@ func (e *env) outputLocation() (root, cfgPath string) {
 func syslogOutputs(cfgPath string) config.Outputs {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return config.Outputs{AccountNames: "plain"}
+		return config.Outputs{AccountNames: "plain", EventLog: config.EventLogConfig{LegacyApplicationLog: true}}
 	}
-	return config.Outputs{Syslog: cfg.Outputs.Syslog, AccountNames: cfg.Outputs.AccountNames}
+	return config.Outputs{Syslog: cfg.Outputs.Syslog, AccountNames: cfg.Outputs.AccountNames, EventLog: cfg.Outputs.EventLog}
 }
 
 // deliverEvent records a CLI event (design section 8). The Event Log is the
@@ -58,10 +58,10 @@ func (e *env) deliverEvent(ev events.Event) {
 		fmt.Fprintln(e.errOut, events.CEF(ev, "cli"))
 	}
 	all := sys
-	all.EventLog = platformEventLog
+	all.EventLog.Enabled = platformEventLog
 	if sendEvent(ev, all, spool) != nil {
 		if platformEventLog {
-			if err := sendEvent(ev, config.Outputs{EventLog: true, AccountNames: sys.AccountNames}, ""); err != nil {
+			if err := sendEvent(ev, config.Outputs{EventLog: config.EventLogConfig{Enabled: true, LegacyApplicationLog: sys.EventLog.LegacyApplicationLog}, AccountNames: sys.AccountNames}, ""); err != nil {
 				fmt.Fprintf(e.errOut, "adhibp: event log unavailable (%v); event %d: %s\n", err, ev.ID, ev.Name)
 			}
 		}
@@ -99,7 +99,7 @@ func (e *env) writeCLIJSONL(root string, ev events.Event) error {
 // cliCloseWait. Only a bus that cannot be built is an error; once built,
 // delivery is best effort.
 func sendEvent(ev events.Event, oc config.Outputs, spool string) error {
-	if !oc.EventLog && len(oc.Syslog) == 0 {
+	if !oc.EventLog.Enabled && len(oc.Syslog) == 0 {
 		return nil
 	}
 	bus, err := outputs.NewBus(oc, spool, nil, outputs.WithCloseTimeout(cliCloseWait))

@@ -283,13 +283,46 @@ type JSONL struct {
 	Dir string `yaml:"dir"`
 }
 
+// EventLogConfig configures the Windows Event Log output. In the config file
+// it is either the plain boolean (`eventlog: true`, an existing install) or
+// a mapping; both decode into this struct.
+type EventLogConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// LegacyApplicationLog also writes every event to the Application log
+	// (source adhibp), as releases before the dedicated channels did. It
+	// defaults to true while the setting is absent.
+	LegacyApplicationLog bool `yaml:"legacy_application_log"`
+}
+
+// UnmarshalYAML implements yaml.Unmarshaler: a boolean or a mapping.
+func (c *EventLogConfig) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		var b bool
+		if err := n.Decode(&b); err != nil {
+			return fmt.Errorf("line %d: eventlog must be true, false or a mapping", n.Line)
+		}
+		*c = EventLogConfig{Enabled: b, LegacyApplicationLog: true}
+		return nil
+	case yaml.MappingNode:
+		type plain EventLogConfig
+		v := plain{LegacyApplicationLog: true}
+		if err := n.Decode(&v); err != nil {
+			return err
+		}
+		*c = EventLogConfig(v)
+		return nil
+	}
+	return fmt.Errorf("line %d: eventlog must be true, false or a mapping", n.Line)
+}
+
 // Outputs configures event sinks.
 type Outputs struct {
-	EventLog     bool     `yaml:"eventlog"`
-	Syslog       []Syslog `yaml:"syslog"`
-	Email        *Email   `yaml:"email"`
-	JSONL        *JSONL   `yaml:"jsonl,omitempty"`
-	AccountNames string   `yaml:"account_names"`
+	EventLog     EventLogConfig `yaml:"eventlog"`
+	Syslog       []Syslog       `yaml:"syslog"`
+	Email        *Email         `yaml:"email"`
+	JSONL        *JSONL         `yaml:"jsonl,omitempty"`
+	AccountNames string         `yaml:"account_names"`
 }
 
 // SMTPUsername is the SMTP login: Username, or From when it is empty.

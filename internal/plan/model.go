@@ -15,6 +15,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -30,6 +31,9 @@ const (
 	KindService     = "service"
 	KindLogonRight  = "logon-right"
 	KindEventSource = "eventsource"
+	// KindEventChannel is a dedicated Event Log (outputs.LogOperational or
+	// outputs.LogAdmin) with its source.
+	KindEventChannel = "eventchannel"
 )
 
 // adKinds are registry kinds whose GUID is a directory object.
@@ -253,9 +257,12 @@ type model struct {
 	StatusGroup string
 	Paths       []PathSpec
 	SeedMode    string // enforcement.mode, written into a new audit.db only
-	dom         *config.Domain
-	Services    []ServiceSpec
-	warnings    []string
+	// LegacyApplicationLog is outputs.eventlog.legacy_application_log while
+	// the Event Log output is on.
+	LegacyApplicationLog bool
+	dom                  *config.Domain
+	Services             []ServiceSpec
+	warnings             []string
 	// groupDN maps a lower-case group name to its DN (planned DN if the
 	// plan creates it); psoTargets are the managed PSOs, filled as the plan
 	// decides them.
@@ -436,6 +443,10 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 	}
 	m.Paths = layout(host.Root())
 	m.SeedMode = dom.Enforcement.Mode
+	if cfg.Outputs.EventLog.Enabled && cfg.Outputs.EventLog.LegacyApplicationLog {
+		m.LegacyApplicationLog = true
+		m.warn("outputs.eventlog.legacy_application_log is true: events are written to both the Application log and %s; set it to false once SIEM collection reads %s", outputs.LogOperational, outputs.LogOperational)
+	}
 
 	bin, err := host.BinaryPath()
 	if err != nil {

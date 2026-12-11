@@ -23,6 +23,7 @@ type FakeHost struct {
 	Rights     map[string]bool // SID → has SeServiceLogonRight
 	GPORight   bool
 	Sources    map[string]bool
+	Channels   map[string]bool
 	Others     []string
 	Admins     []string // members of the local Administrators group
 	FailOn     map[string]error
@@ -57,7 +58,7 @@ var _ Host = (*FakeHost)(nil)
 func NewFakeHost() *FakeHost {
 	return &FakeHost{RootDir: `C:\ProgramData\adhibp`, Binary: `C:\Program Files\adhibp\adhibp.exe`,
 		Computer: "PWAUDIT01", NetBIOS: "CORP", Paths: map[string]FakePath{}, Services: map[string]ServiceSpec{},
-		Rights: map[string]bool{}, Sources: map[string]bool{}, FailOn: map[string]error{}}
+		Rights: map[string]bool{}, Sources: map[string]bool{}, Channels: map[string]bool{}, FailOn: map[string]error{}}
 }
 
 func (h *FakeHost) Root() string                   { return h.RootDir }
@@ -223,6 +224,20 @@ func (h *FakeHost) InstallEventSource(name string) error {
 	defer h.mu.Unlock()
 	h.Sources[name] = true
 	h.Calls = append(h.Calls, "eventsource:"+name)
+	return nil
+}
+
+func (h *FakeHost) EventChannel(name string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.Channels[name], nil
+}
+
+func (h *FakeHost) InstallEventChannel(name string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.Channels[name] = true
+	h.Calls = append(h.Calls, "eventchannel:"+name)
 	return nil
 }
 

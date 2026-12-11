@@ -108,9 +108,9 @@ func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Out
 		extra = append(extra, edit(&oc)...) // later options win
 	}
 	bus, err := outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
-	if err != nil && oc.EventLog {
+	if err != nil && oc.EventLog.Enabled {
 		logf("outputs: %v; continuing without the Event Log", err)
-		oc.EventLog = false
+		oc.EventLog.Enabled = false
 		bus, err = outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
 	}
 	if err != nil {

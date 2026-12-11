@@ -439,7 +439,7 @@ func Convert(ctx context.Context, v *V1, d ad.Directory, host string, o Options)
 		Domains:  []config.Domain{dom},
 		Schedule: config.Schedule{Timezone: "UTC", Sync: "hourly", Hashes: "00:15", Audit: config.DefaultAuditTime},
 		Hashes:   config.Hashes{Mode: config.DefaultHashesMode, MaxAge: config.DefaultHashesMaxAge, Concurrency: config.DefaultConcurrency},
-		Outputs:  config.Outputs{EventLog: true, AccountNames: "plain"},
+		Outputs:  config.Outputs{EventLog: config.EventLogConfig{Enabled: true, LegacyApplicationLog: true}, AccountNames: "plain"},
 	}
 	res.Notes = append(res.Notes,
 		"schedule.timezone defaulted to UTC and schedule times to defaults: set them to the v1 trigger times",

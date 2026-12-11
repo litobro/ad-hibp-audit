@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -477,5 +478,61 @@ func TestDigestDriftLines(t *testing.T) {
 	d.Drift = nil
 	if body := (&emailSink{}).digestBody(time.Now(), d); strings.Contains(body, "drift") {
 		t.Fatalf("drift section without lines:\n%s", body)
+	}
+}
+
+type recWrite struct {
+	log, level string
+	id         uint32
+}
+
+type recWriter struct{ got []recWrite }
+
+func (r *recWriter) Write(log string, id uint32, level, _ string) error {
+	r.got = append(r.got, recWrite{log, level, id})
+	return nil
+}
+
+func TestEventLogSinkRouting(t *testing.T) {
+	logs := func(r *recWriter) []string {
+		var out []string
+		for _, w := range r.got {
+			out = append(out, w.log)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		sev    int
+		legacy bool
+		want   []string
+	}{
+		{5, true, []string{LogOperational, "Application"}},
+		{5, false, []string{LogOperational}},
+		{6, false, []string{LogOperational}},
+		{7, true, []string{LogOperational, LogAdmin, "Application"}},
+		{7, false, []string{LogOperational, LogAdmin}},
+		{9, false, []string{LogOperational, LogAdmin}},
+	} {
+		w := &recWriter{}
+		s := &eventLogSink{w: w, legacy: c.legacy}
+		e := mustEvent(t, 1920, nil)
+		e.Severity = c.sev
+		s.Write(e)
+		if got := logs(w); !slices.Equal(got, c.want) {
+			t.Errorf("sev %d legacy %v: wrote to %v, want %v", c.sev, c.legacy, got, c.want)
+		}
+		for _, g := range w.got {
+			if g.id != 1920 || g.level != eventLogLevel(c.sev) {
+				t.Errorf("sev %d: %+v", c.sev, g)
+			}
+		}
+	}
+	if SourceOf(LogOperational) != "adhibp-op" || SourceOf(LogAdmin) != "adhibp-admin" || SourceOf("Application") != "" {
+		t.Error("log to source mapping")
+	}
+	for _, n := range []string{LogOperational, LogAdmin, SourceOperational, SourceAdmin} {
+		if strings.Contains(n, "/") {
+			t.Errorf("%q: a slash name silently falls into the Application log", n)
+		}
 	}
 }

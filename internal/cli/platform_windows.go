@@ -176,5 +176,5 @@ func startService(ctx context.Context, name string) error {
 	return ctx.Err()
 }
 
-// platformEventLog: CLI events go to the Application log on Windows.
+// platformEventLog: CLI events go to the Event Log channels on Windows.
 const platformEventLog = true

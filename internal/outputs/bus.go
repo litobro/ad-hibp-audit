@@ -137,8 +137,8 @@ func NewBus(cfg config.Outputs, spoolDir string, secrets SecretSource, opts ...O
 	if o.jsonlDir != "" {
 		built = append(built, newJSONLSink(o.jsonlDir))
 	}
-	if cfg.EventLog {
-		el, err := newEventLogSink()
+	if cfg.EventLog.Enabled {
+		el, err := newEventLogSink(cfg.EventLog.LegacyApplicationLog)
 		if err != nil {
 			return fail(fmt.Errorf("event log: %w", err))
 		}

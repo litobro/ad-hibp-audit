@@ -286,7 +286,7 @@ func TestPlanForgetsACERowOfDeletedObject(t *testing.T) {
 			t.Fatal("row kept")
 		}
 	}
-	if p := e.build(t); len(p.Changes) != 0 || len(p.Warnings) != 1 {
+	if p := e.build(t); len(p.Changes) != 0 || len(p.Warnings) != 2 { // the missing config file and the legacy Application log notice
 		t.Fatalf("plan after forget:\n%s", render(p))
 	}
 }

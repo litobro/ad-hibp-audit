@@ -322,6 +322,12 @@ func (x *executor) run(c Change) error {
 		}
 		return x.register(KindEventSource, op.Name, ad.GUID{}, false)
 
+	case opEventChannel:
+		if err := x.host.InstallEventChannel(op.Name); err != nil {
+			return err
+		}
+		return x.register(KindEventChannel, op.Name, ad.GUID{}, false)
+
 	case opPath:
 		s, err := x.sddl(op.Path.SDDL)
 		if err != nil {
@@ -445,6 +451,8 @@ func Uninstall(reg Registry, host Host) ([]Change, error) {
 			c.Action, c.Detail = "revoke", "Log on as a service"
 		case o.Kind == KindEventSource:
 			c.Detail = "unregister the Application log source"
+		case o.Kind == KindEventChannel:
+			c.Detail = "delete the log and its source from the registry; the .evtx file is released at the next reboot"
 		case o.Kind == KindPath:
 			c.Action, c.Detail = "delete", "with its contents"
 		default:
