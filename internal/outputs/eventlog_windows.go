@@ -4,7 +4,6 @@ package outputs
 
 import (
 	"fmt"
-	"os"
 	"sync"
 
 	"golang.org/x/sys/windows/svc/eventlog"
@@ -85,15 +84,14 @@ func registered(log string) bool {
 
 // newEventLogSink routes to the channels the registry says exist. A write to
 // an unregistered source succeeds silently and lands in the Application log
-// (eventlog.Open does not fail), so registration is checked here. If a
-// channel is missing and legacy is off, legacy is forced on for this sink.
-func newEventLogSink(legacy bool) (sink, error) {
+// (eventlog.Open does not fail), so registration is checked here, once: a
+// running service picks up channels registered later at its next start. If
+// a channel is missing and legacy is off, legacy is forced on for this sink.
+// A skipped channel is reported through notice.
+func newEventLogSink(legacy bool, notice func(string)) (sink, error) {
 	w := newWinWriter()
-	skip, useLegacy, forced := sinkLogs(registered(LogOperational), registered(LogAdmin), legacy)
+	skip, useLegacy := eventLogPlan(registered(LogOperational), registered(LogAdmin), legacy, notice)
 	w.skip = skip
-	if forced {
-		fmt.Fprintln(os.Stderr, "adhibp: the Event Log channels are not registered (run adhibp apply): writing events to the Application log until they are")
-	}
 	legacyNow.Store(useLegacy)
 	return &eventLogSink{w: w, legacy: useLegacy, close: w.close}, nil
 }

@@ -632,8 +632,9 @@ time of each step: the event lists below are read from the logs by time.
    (`adhibp run sync`, then `Get-WinEvent -LogName Application -MaxEvents 20`
    shows a 1000 and 1001 from `adhibp`), and `Get-WinEvent -ListLog
    adhibp-Operational` fails. If the test config has `legacy_application_log:
-   false`, the sync prints one line saying it writes to the Application log
-   until the channels exist. `adhibp plan` lists `eventlog create
+   false`, `logs\sync\service.log` has one line from the sync's start saying
+   the channels are not registered and it writes every event to the
+   Application log instead. `adhibp plan` lists `eventlog create
    adhibp-Operational` and `eventlog create adhibp-Admin`, and the warning
    that `outputs.eventlog.legacy_application_log` is true. Review the rest of
    the plan (see check 8), then `adhibp apply -m "check 9"`.
@@ -644,7 +645,10 @@ time of each step: the event lists below are read from the logs by time.
    `MaxSize` (20971520) and `Sources` (`adhibp-op`, `adhibp-Operational`),
    and its `adhibp-op` subkey has `EventMessageFile` (the .NET
    `EventLogMessages.dll`) and `TypesSupported` 7; the same for `adhibp-Admin`
-   with source `adhibp-admin`. `adhibp plan` says "No changes".
+   with source `adhibp-admin`. `adhibp plan` says "No changes". The apply
+   printed `restarted adhibp-sync (... it writes to the new Event Log
+   channels)`; if adhibp-sync was stopped it said so instead: start it now
+   (`sc start adhibp-sync`).
 3. `adhibp run sync`. A 1000, 1001 and 1600 appear in `adhibp-Operational`
    **and** in the Application log (source `adhibp`), with the same text.
    `adhibp-Admin` holds only events of severity 7 or more (for example a

@@ -800,16 +800,20 @@ outputs:
 `adhibp-Admin` for alerts), check that the events arrive, then set
 `legacy_application_log: false` (`init --modify`, `plan`, `apply`). `plan`
 warns while it is `true`. If a channel is not registered when a service starts
-and legacy is `false`, the service forces it on and prints one line saying why,
-so no event is lost.
+and legacy is `false`, the service forces it on and writes one line saying why
+to its diagnostic log (`logs\sync\service.log` or `logs\audit\service.log`;
+a command prints it on stderr), so no event is lost.
 
 `plan` and `apply` create the channels (`eventlog create adhibp-Operational`
 and `adhibp-Admin`), not `upgrade`; the registry keys are written under
 `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\<log>` (20 MiB size limit). Between
-an upgrade and the next `apply`, events keep going to the Application log, the
-stop-timeout event 1310 goes to the Application log until `adhibp-Admin`
-exists, and drift checks the channels only after the next `apply` (it
-records them in `desired.json`).
+an upgrade and the next `apply`, events go to the Application log only, and
+the stop-timeout event 1310 goes to the Application log until `adhibp-Admin`
+exists. Each process checks which channels exist when it starts: an `apply`
+that registers them restarts a running `adhibp-sync`, which writes to them from
+then on; the audit service (it starts for each run) and each command use them
+from their next start. Drift checks the channels only after the next `apply`
+(it records them in `desired.json`).
 
 `uninstall --plan` lists both logs and the legacy source. Removing a log by
 hand leaves its `.evtx` file locked by the Event Log service until the next

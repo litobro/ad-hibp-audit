@@ -572,3 +572,42 @@ func TestNowLogs(t *testing.T) {
 		}
 	}
 }
+
+// TestEventLogNoticeReachesLogger: a sink that skips a channel says so
+// through the bus's notice function (the service diagnostic log under the
+// SCM), whether legacy was forced on or already on; with every channel
+// registered it says nothing.
+func TestEventLogNoticeReachesLogger(t *testing.T) {
+	for _, c := range []struct {
+		op, admin, legacy bool
+		want              []string
+	}{
+		{true, true, false, nil},
+		{true, true, true, nil},
+		{false, false, false, []string{"adhibp-Operational, adhibp-Admin", "not registered", "writing every event to the Application log instead", "next start"}},
+		{false, true, true, []string{"adhibp-Operational", "not registered", "Application log only"}},
+		{true, false, true, []string{"adhibp-Admin", "not registered"}},
+	} {
+		var got []string
+		eventLogPlan(c.op, c.admin, c.legacy, func(s string) { got = append(got, s) })
+		if c.want == nil {
+			if len(got) != 0 {
+				t.Errorf("%+v: notice %q", c, got)
+			}
+			continue
+		}
+		if len(got) != 1 {
+			t.Fatalf("%+v: notices %q, want one", c, got)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(got[0], w) {
+				t.Errorf("%+v: notice %q lacks %q", c, got[0], w)
+			}
+		}
+	}
+	var o options
+	WithNotice(func(string) {})(&o)
+	if o.notice == nil {
+		t.Fatal("WithNotice did not set the notice function")
+	}
+}

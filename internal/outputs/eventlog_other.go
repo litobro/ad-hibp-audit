@@ -9,7 +9,7 @@ import (
 )
 
 // newEventLogSink is a no-op off Windows.
-func newEventLogSink(bool) (sink, error) { return nil, nil }
+func newEventLogSink(bool, func(string)) (sink, error) { return nil, nil }
 
 // WriteEventLogNow is unavailable off Windows.
 func WriteEventLogNow(events.Event) error { return errNoEventLog }

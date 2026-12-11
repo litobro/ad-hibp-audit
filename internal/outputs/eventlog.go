@@ -1,6 +1,8 @@
 package outputs
 
 import (
+	"fmt"
+	"strings"
 	"sync/atomic"
 
 	"github.com/litobro/ad-hibp-audit/internal/events"
@@ -104,6 +106,29 @@ func sinkLogs(opReg, adminReg, legacy bool) (skip map[string]bool, useLegacy, fo
 		return skip, true, true
 	}
 	return skip, legacy, false
+}
+
+// eventLogPlan is sinkLogs plus a notice, through notice, when a channel is
+// skipped: the events it would hold go to the Application log instead until
+// the service restarts after apply registers it.
+func eventLogPlan(opReg, adminReg, legacy bool, notice func(string)) (skip map[string]bool, useLegacy bool) {
+	skip, useLegacy, forced := sinkLogs(opReg, adminReg, legacy)
+	var missing []string
+	for _, l := range []string{LogOperational, LogAdmin} {
+		if skip[l] {
+			missing = append(missing, l)
+		}
+	}
+	if len(missing) == 0 || notice == nil {
+		return skip, useLegacy
+	}
+	what := "writing every event to the Application log instead (legacy_application_log is forced on)"
+	if !forced {
+		what = "their events go to the Application log only"
+	}
+	notice(fmt.Sprintf("the Event Log channel(s) %s are not registered (run adhibp apply): %s; a service writes to them from its next start after that (apply restarts a running adhibp-sync)",
+		strings.Join(missing, ", "), what))
+	return skip, useLegacy
 }
 
 // nowLogs is where WriteEventLogNow (event 1310) writes: LogAdmin, plus the
