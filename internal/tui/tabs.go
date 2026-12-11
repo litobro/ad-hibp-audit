@@ -52,17 +52,6 @@ func (m Model) View() string {
 	return strings.Join(lines, "\n")
 }
 
-// fill pads or cuts lines to exactly n.
-func fill(lines []string, n int) []string {
-	if len(lines) > n {
-		return lines[:n]
-	}
-	for len(lines) < n {
-		lines = append(lines, "")
-	}
-	return lines
-}
-
 func (m Model) header(w int) string {
 	parts := []string{"adhibp"}
 	if st := m.status; st != nil {
@@ -105,175 +94,6 @@ func (m Model) footer() string {
 	}
 	b.WriteString("  [q] quit")
 	return b.String()
-}
-
-// count renders a store size: 2.07B, 950.1M, 12.3k.
-func count(n uint64) string {
-	switch {
-	case n >= 1e9:
-		return strconv.FormatFloat(float64(n)/1e9, 'f', 2, 64) + "B"
-	case n >= 1e6:
-		return strconv.FormatFloat(float64(n)/1e6, 'f', 1, 64) + "M"
-	case n >= 1e3:
-		return strconv.FormatFloat(float64(n)/1e3, 'f', 1, 64) + "k"
-	}
-	return strconv.FormatUint(n, 10)
-}
-
-// age renders seconds as 45s, 31m, 5h or 3d.
-func age(s int64) string {
-	switch {
-	case s < 60:
-		return strconv.FormatInt(max(s, 0), 10) + "s"
-	case s < 3600:
-		return strconv.FormatInt(s/60, 10) + "m"
-	case s < 48*3600:
-		return strconv.FormatInt(s/3600, 10) + "h"
-	}
-	return strconv.FormatInt(s/86400, 10) + "d"
-}
-
-// short renders a time near now as 15:04 and others as 01-02.
-func (m Model) short(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	d := t.Sub(m.now())
-	if d < 0 {
-		d = -d
-	}
-	if d < 24*time.Hour {
-		return t.Local().Format("15:04")
-	}
-	return t.Local().Format("01-02")
-}
-
-func stamp(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	return t.Local().Format("2006-01-02 15:04")
-}
-
-func day(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	return t.Local().Format("2006-01-02")
-}
-
-// trunc cuts s to w cells, ending a cut string with "…".
-func trunc(s string, w int) string {
-	if w <= 0 {
-		return ""
-	}
-	if lipgloss.Width(s) <= w {
-		return s
-	}
-	var b strings.Builder
-	used := 0
-	for _, r := range s {
-		rw := lipgloss.Width(string(r))
-		if used+rw > w-1 {
-			break
-		}
-		b.WriteRune(r)
-		used += rw
-	}
-	return b.String() + "…"
-}
-
-// pad cuts or pads s to exactly w cells.
-func pad(s string, w int) string {
-	s = trunc(s, w)
-	if n := w - lipgloss.Width(s); n > 0 {
-		s += strings.Repeat(" ", n)
-	}
-	return s
-}
-
-// cols lays cells out in columns of the given widths. The last cell is cut,
-// not padded.
-func cols(widths []int, cells ...string) string {
-	var b strings.Builder
-	for i, c := range cells {
-		if i > 0 {
-			b.WriteString(" ")
-		}
-		if i == len(cells)-1 {
-			b.WriteString(trunc(c, widths[i]))
-		} else {
-			b.WriteString(pad(c, widths[i]))
-		}
-	}
-	return b.String()
-}
-
-// box draws a titled frame w wide and h high around lines; sel (or -1) is
-// shown reversed.
-func box(title string, lines []string, w, h, sel int) []string {
-	if w < 4 || h < 2 {
-		return nil
-	}
-	inner := w - 4
-	t := trunc(title, max(w-6, 0))
-	top := "┌ " + t + " " + strings.Repeat("─", max(w-4-lipgloss.Width(t), 0)) + "┐"
-	if w < 6 {
-		top = "┌" + strings.Repeat("─", w-2) + "┐"
-	}
-	out := []string{top}
-	for i := 0; i < h-2; i++ {
-		l := ""
-		if i < len(lines) {
-			l = lines[i]
-		}
-		l = pad(l, inner)
-		if i == sel {
-			l = selStyle.Render(l)
-		}
-		out = append(out, "│ "+l+" │")
-	}
-	return append(out, "└"+strings.Repeat("─", w-2)+"┘")
-}
-
-// beside joins two blocks of lines side by side with one space between.
-func beside(a, b []string, aw int) []string {
-	n := max(len(a), len(b))
-	out := make([]string, n)
-	for i := range n {
-		l := strings.Repeat(" ", aw)
-		if i < len(a) {
-			l = a[i]
-		}
-		if i < len(b) {
-			l += " " + b[i]
-		}
-		out[i] = l
-	}
-	return out
-}
-
-// window returns the rows to show so that sel is visible.
-func window(n, sel, rows int) (from, to int) {
-	if rows <= 0 || n == 0 {
-		return 0, 0
-	}
-	if n <= rows {
-		return 0, n
-	}
-	from = clamp(sel-rows+1, 0, n-rows)
-	return from, from + rows
-}
-
-func moreLine(p *Partial) []string {
-	var out []string
-	if p == nil {
-		return nil
-	}
-	if p.More > 0 {
-		out = append(out, fmt.Sprintf("(+%d more not shown)", p.More))
-	}
-	return append(out, p.Notes...)
 }
 
 func (m Model) dashboardView(w, h int) []string {
@@ -445,7 +265,7 @@ func (m Model) flaggedView(w, h int) []string {
 	widths := []int{max(inner-(14+10+10+8+4), 4), 14, 10, 10, 8}
 	out = append(out, " "+cols(widths, "user", "status", "flagged", "deadline", "offences"))
 	rows := m.filtered()
-	notes := moreLine(m.flagsPart)
+	notes := moreLines(m.flagsPart)
 	room := max(h-len(out)-len(notes), 0)
 	from, to := window(len(rows), m.flagSel, room)
 	for i := from; i < to; i++ {
@@ -507,13 +327,6 @@ func (m Model) userView(w int) []string {
 	return append(out, "", " esc back")
 }
 
-func yesNo(b bool) string {
-	if b {
-		return "yes"
-	}
-	return "no"
-}
-
 func (m Model) historyView(w, h int) []string {
 	inner := w - 2
 	if m.historyErr != nil {
@@ -527,7 +340,7 @@ func (m Model) historyView(w, h int) []string {
 	}
 	widths := []int{16, 16, 13, max(inner-(16+16+13+10+4), 4), 10}
 	out := []string{" " + cols(widths, "time", "caller", "kind", "reason", "build")}
-	notes := moreLine(m.historyPart)
+	notes := moreLines(m.historyPart)
 	room := max(h-1-len(notes), 0)
 	from, to := m.histOff, min(m.histOff+room, len(m.history))
 	for _, r := range m.history[min(from, to):to] {
@@ -537,14 +350,6 @@ func (m Model) historyView(w, h int) []string {
 		out = append(out, " "+trunc(oneLine(n), inner))
 	}
 	return out
-}
-
-// shellArg quotes an argument for a Windows command line when it needs it.
-func shellArg(s string) string {
-	if s != "" && !strings.ContainsAny(s, " \t\"") {
-		return s
-	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
 func (m Model) driftValue(s string) string {
@@ -633,7 +438,7 @@ func (m Model) eventsView(w, h int) []string {
 	widths := []int{14, 5, 3, 18, max(inner-(14+5+3+18+4), 4)}
 	out = append(out, " "+cols(widths, "time", "id", "sev", "name", "details"))
 	rows := m.filteredEvents()
-	notes := moreLine(m.eventsPart)
+	notes := moreLines(m.eventsPart)
 	room := max(h-len(out)-len(notes), 0)
 	from := min(m.evOff, len(rows))
 	to := min(from+room, len(rows))
