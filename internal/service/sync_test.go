@@ -754,3 +754,86 @@ func TestStillPausedSurvivesAConnectFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestHashesJobAlertsWhenItCannotRun: a refresh refused for lack of space or
+// an unreadable store does not fix itself, so it is emailed (severity 7) on
+// the first night, days before the store passes hashes.max_age. A failed
+// download (1301) may be transient and stays below the alert threshold; the
+// store watch catches it if it persists.
+func TestHashesJobAlertsWhenItCannotRun(t *testing.T) {
+	for _, c := range []struct {
+		err    error
+		detail string
+	}{
+		{hashstore.ErrNoSpace, "no_space"},
+		{hashstore.ErrCurrentUnreadable, "current_unreadable"},
+	} {
+		t.Run(c.detail, func(t *testing.T) {
+			e := newSyncEnv(t)
+			e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+				return hashstore.Manifest{}, c.err
+			}
+			_ = e.svc.hashesJob(context.Background())
+			ev := e.bus.byID(events.EvStoreInvalid)
+			if len(ev) != 1 || ev[0].Fields["detail"] != c.detail || ev[0].Severity < alertSeverity {
+				t.Fatalf("1300: %+v", ev)
+			}
+		})
+	}
+	e := newSyncEnv(t)
+	e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+		return hashstore.Manifest{}, errors.New("range 0x00042: 503")
+	}
+	_ = e.svc.hashesJob(context.Background())
+	if ev := e.bus.byID(events.EvDownloadFailed); len(ev) != 1 || ev[0].Severity >= alertSeverity {
+		t.Fatalf("1301: %+v", ev)
+	}
+}
+
+// TestStoreWatchWarnsBeforeMaxAge: the hourly watch emails 1300 store_aging
+// once the store is within 2 days of hashes.max_age (7d here), at most once a
+// day, and 1300 store_stale once it is past it, when every audit refuses it.
+func TestStoreWatchWarnsBeforeMaxAge(t *testing.T) {
+	e := newSyncEnv(t)
+	m := writeTinyStore(t, e.svc.Paths.Root)
+	e.svc.started = m.Finished
+	e.writeSnapNightly(t, m.Finished) // keep the nightly check out of it
+	check := func(age time.Duration) []events.Event {
+		t.Helper()
+		e.now = m.Finished.Add(age)
+		e.writeSnapNightly(t, e.now.Add(-time.Hour))
+		if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return e.bus.byID(events.EvStoreInvalid)
+	}
+	if ev := check(4 * 24 * time.Hour); len(ev) != 0 {
+		t.Fatalf("4d: %+v", ev)
+	}
+	ev := check(5*24*time.Hour + time.Hour)
+	if len(ev) != 1 || ev[0].Fields["detail"] != "store_aging" || ev[0].Severity < alertSeverity ||
+		ev[0].Fields["job"] != "hashes" || ev[0].Fields["limit"] != "168h0m0s" || ev[0].Fields["duration"] != "121h0m0s" {
+		t.Fatalf("5d1h: %+v", ev)
+	}
+	if ev := check(5*24*time.Hour + 5*time.Hour); len(ev) != 1 {
+		t.Fatalf("again within a day: %+v", ev)
+	}
+	ev = check(7*24*time.Hour + time.Hour)
+	if len(ev) != 2 || ev[1].Fields["detail"] != "store_stale" || ev[1].Severity < alertSeverity {
+		t.Fatalf("7d1h: %+v", ev)
+	}
+}
+
+// TestStoreWatchWithoutStore: no store yet (a new install) is not a store
+// alert; the nightly watch reports a nightly that never happens.
+func TestStoreWatchWithoutStore(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.started = e.now
+	e.writeSnapNightly(t, e.now.Add(-time.Hour))
+	if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 0 {
+		t.Fatalf("1300: %+v", ev)
+	}
+}

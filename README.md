@@ -265,7 +265,7 @@ are likely to change:
 | `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
 | `domains[].status_group` | Optional help-desk group allowed to read the status pipe. |
 | `schedule` | `timezone` (required, IANA), `sync` (`hourly`), `hashes` and `audit` (required, inside `audit.window`) times. |
-| `hashes` | `mode: full`, `max_age` (required, greater than 0; `init` and `import-v1` write `7d`), `concurrency` (default 32). A config without `hashes.max_age` fails validation. |
+| `hashes` | `mode: full`, `max_age` (required, greater than 0; `init` and `import-v1` write `7d`), `concurrency` (default 32). A config without `hashes.max_age` fails validation. The store keeps the current and previous versions (about 31 GB each) and a refresh needs 1.1 × the current size free before it starts, so leave room for about 3 stores (roughly 100 GB) on the volume that holds `hashes`. |
 | `outputs` | `eventlog` (`true`, or a mapping with `enabled` and `legacy_application_log`, see "Event Log channels"), `syslog` targets (format `cef` or `json`), `email`, `jsonl.dir`, `account_names`. |
 
 `outputs.account_names` accepts only `plain` in this version. The event layer
@@ -677,7 +677,13 @@ was renamed (the audit stops until the config names it again), or
 `traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
 raises 1302 at severity 7 (`nightly_stale`, or `nightly_unknown` when none is
 recorded) when the last nightly audit is older than 24 hours plus the window
-length, at most once a day per condition.
+length, at most once a day per condition. The hash store is watched too: a
+refresh refused for lack of space or an unreadable store raises 1300
+`no_space` or `current_unreadable` at severity 7 the night it happens, and the
+hourly watch raises 1300 `store_aging` (job `hashes`) once the store is within
+2 days of `hashes.max_age` and `store_stale` once it is past it, when every
+audit refuses the store and checks no account. A single failed download (1301)
+stays at 6; `store_aging` catches one that keeps failing.
 
 | ID | Event | Severity |
 |---|---|---|

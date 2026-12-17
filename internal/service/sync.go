@@ -358,11 +358,13 @@ func (s *SyncService) hashesJobWith(ctx context.Context, allowUnreadable bool) e
 		end["store_version"] = m.Version
 		end["counts"] = "hashes=" + strconv.FormatUint(m.Count, 10)
 		end["outcome"] = "ok"
+	// no_space and an unreadable store do not fix themselves: alert on the
+	// first night, not once the store has passed hashes.max_age.
 	case errors.Is(err, hashstore.ErrNoSpace):
-		emit(s, s.logf, events.EvStoreInvalid, map[string]string{"detail": "no_space"})
+		emitSev(s, s.logf, events.EvStoreInvalid, alertSeverity, map[string]string{"detail": "no_space"})
 		end["outcome"] = "no_space"
 	case errors.Is(err, hashstore.ErrCurrentUnreadable), errors.Is(err, hashstore.ErrPreviousUnreadable):
-		emit(s, s.logf, events.EvStoreInvalid, map[string]string{"detail": "current_unreadable"})
+		emitSev(s, s.logf, events.EvStoreInvalid, alertSeverity, map[string]string{"detail": "current_unreadable"})
 		end["outcome"] = "store_unreadable"
 	case ctx.Err() != nil:
 		end["outcome"] = "cancelled"
@@ -380,9 +382,10 @@ func (s *SyncService) hashesJobWith(ctx context.Context, allowUnreadable bool) e
 // stop enforcing without anyone finding out). detail is nightly_stale, or
 // nightly_unknown when no nightly is recorded or the snapshot cannot be
 // read, counted then from the service start. Each condition alerts at most
-// once a day.
+// once a day. It also runs the store watch (storeWatch).
 func (s *SyncService) nightlyWatchJob(context.Context) error {
 	now := s.Now()
+	s.storeWatch(now)
 	limit := 24*time.Hour + windowLength(s.Cfg.Domain().Audit.Window)
 	detail, base := "nightly_stale", time.Time{}
 	if snap, err := s.snapshot(); err == nil && snap != nil && !snap.LastNightly.IsZero() {
@@ -390,24 +393,65 @@ func (s *SyncService) nightlyWatchJob(context.Context) error {
 	} else {
 		detail, base = "nightly_unknown", s.started
 	}
-	if base.IsZero() || now.Sub(base) <= limit {
+	if base.IsZero() || now.Sub(base) <= limit || !s.watchDue(detail, now) {
 		return nil
 	}
+	emitSev(s, s.logf, events.EvRunMissedWindow, alertSeverity, map[string]string{
+		"job": "audit", "detail": detail, "duration": now.Sub(base).Round(time.Minute).String(),
+	})
+	return nil
+}
+
+// storeWarnLead is how long before hashes.max_age the store watch warns
+// (at most half of max_age).
+const storeWarnLead = 48 * time.Hour
+
+// storeWatch raises 1300 (severity 7) when the current store nears
+// hashes.max_age (store_aging) or has passed it (store_stale), after which
+// every audit refuses the store and checks no account. A refresh failing
+// night after night for any reason is thus noticed before the audit stops.
+// No store yet is not an alert. Each condition alerts at most once a day.
+func (s *SyncService) storeWatch(now time.Time) {
+	maxAge := s.Cfg.Hashes.MaxAge.Std()
+	if maxAge <= 0 {
+		return
+	}
+	m, err := s.storeManifest()
+	if err != nil || m.Finished.IsZero() {
+		return
+	}
+	age := now.Sub(m.Finished)
+	detail := ""
+	switch {
+	case age > maxAge:
+		detail = "store_stale"
+	case age > maxAge-min(storeWarnLead, maxAge/2):
+		detail = "store_aging"
+	default:
+		return
+	}
+	if !s.watchDue(detail, now) {
+		return
+	}
+	emitSev(s, s.logf, events.EvStoreInvalid, alertSeverity, map[string]string{
+		"job": "hashes", "detail": detail, "store_version": m.Version,
+		"duration": age.Round(time.Minute).String(), "limit": maxAge.String(),
+	})
+}
+
+// watchDue reports whether a watch condition may alert now (at most once a
+// day each), and records that it does.
+func (s *SyncService) watchDue(detail string, now time.Time) bool {
 	s.mu.Lock()
-	last, alerted := s.watchAlerted[detail]
-	if alerted && now.Sub(last) < 24*time.Hour {
-		s.mu.Unlock()
-		return nil
+	defer s.mu.Unlock()
+	if last, ok := s.watchAlerted[detail]; ok && now.Sub(last) < 24*time.Hour {
+		return false
 	}
 	if s.watchAlerted == nil {
 		s.watchAlerted = map[string]time.Time{}
 	}
 	s.watchAlerted[detail] = now
-	s.mu.Unlock()
-	emitSev(s, s.logf, events.EvRunMissedWindow, alertSeverity, map[string]string{
-		"job": "audit", "detail": detail, "duration": now.Sub(base).Round(time.Minute).String(),
-	})
-	return nil
+	return true
 }
 
 // windowLength is the length of an "HH:MM-HH:MM" window, 0 if malformed.

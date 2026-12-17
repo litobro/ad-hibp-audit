@@ -16,11 +16,10 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 )
 
-// withStore gives the env a real (tiny) store so RunOnce opens replicators,
-// and a readable own gMSA password.
-func (e *auditEnv) withStore(t *testing.T) {
+// writeTinyStore writes a real 4-bit store under root/hashes and points
+// current at it. It returns the manifest (Finished is the wall clock).
+func writeTinyStore(t *testing.T, root string) hashstore.Manifest {
 	t.Helper()
-	root := e.svc.Paths.Root
 	w, err := hashstore.NewWriterBits(filepath.Join(root, "hashes", "20261203T001500Z"), 4)
 	if err != nil {
 		t.Fatal(err)
@@ -34,12 +33,21 @@ func (e *auditEnv) withStore(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := w.Finish("test"); err != nil {
+	m, err := w.Finish("test")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "hashes", "current"), []byte("20261203T001500Z\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return m
+}
+
+// withStore gives the env a real (tiny) store so RunOnce opens replicators,
+// and a readable own gMSA password.
+func (e *auditEnv) withStore(t *testing.T) {
+	t.Helper()
+	writeTinyStore(t, e.svc.Paths.Root)
 	e.svc.OpenStore = hashstore.Open
 	pw := make([]byte, 256)
 	for i := range pw {
