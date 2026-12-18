@@ -1248,3 +1248,27 @@ func TestDesiredCarriesStaged(t *testing.T) {
 		t.Fatalf("desired.json changed without staged entries:\n%s", plain)
 	}
 }
+
+// TestPlanWarnsStagedForRecreatedPSO: an entry staged for a PSO since
+// deleted and recreated (another objectGUID) is ignored, with a warning.
+func TestPlanWarnsStagedForRecreatedPSO(t *testing.T) {
+	e, pso, ent := installedStaged(t)
+	old := ad.GUID{0xAB, 0xCD}
+	ent.PSOs[0].GUID = hex.EncodeToString(old[:])
+	p := e.buildOpts(t, Options{Staged: []stage.Entry{ent}, Now: stagedAt})
+	want := "staged change s20270110T090000-ab12 was staged for PSO PSO-Baseline (objectGUID " + old.String() +
+		"), which no longer exists: it is ignored here and adhibp-pso will refuse it as drifted; cancel it (adhibp stage cancel s20270110T090000-ab12) and re-stage"
+	if !slices.Contains(p.Warnings, want) {
+		t.Fatalf("warnings %q, want %q", p.Warnings, want)
+	}
+	if c := find(p, "pso", "update", pso.Name); c == nil || c.Op.PSO.MinLength != 15 || len(p.Staged) != 0 {
+		t.Fatalf("the entry was not ignored: change %+v, staged %q", c, p.Staged)
+	}
+	// The matching entry raises no such warning.
+	ent.PSOs[0].GUID = hex.EncodeToString(pso.GUID[:])
+	for _, w := range e.buildOpts(t, Options{Staged: []stage.Entry{ent}, Now: stagedAt}).Warnings {
+		if strings.Contains(w, "no longer exists") {
+			t.Fatalf("warning %q", w)
+		}
+	}
+}

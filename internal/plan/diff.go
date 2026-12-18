@@ -1075,6 +1075,7 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 		}
 	}
 	if pick == nil {
+		df.warnOrphanStaged(role, ad.GUID{})
 		dn := "CN=" + escapeRDN(p.Group) + "," + ad.PSOContainer(df.m.DomainDN)
 		df.pending[strings.ToLower(dn)] = true
 		df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: p.Group, DN: dn, Want: want})
@@ -1083,6 +1084,7 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 			Op:     &Op{Type: opPSOCreate, Name: p.Group, ParentDN: ad.PSOContainer(df.m.DomainDN), PSO: &want, GroupDN: groupDN}})
 		return ad.GUID{}, nil
 	}
+	df.warnOrphanStaged(role, pick.GUID)
 	var rows []drift.StagedWant
 	want, rows = df.stagedSettings(role, pick, want)
 	df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: pick.Name, DN: pick.DN, Want: want, Staged: rows})
@@ -1159,6 +1161,27 @@ func (df *differ) stagedSettings(role string, pick *ad.PSOInfo, yaml ad.PSOSetti
 		}
 	}
 	return stage.Effective(role, want, pending), rows
+}
+
+// warnOrphanStaged warns about each staged entry for role made for another
+// PSO than the role's live one (live; zero when plan creates it): the PSO
+// was deleted and recreated, so plan ignores the entry and adhibp-pso
+// will refuse it.
+func (df *differ) warnOrphanStaged(role string, live ad.GUID) {
+	want := hex.EncodeToString(live[:])
+	for _, e := range df.opts.Staged {
+		for _, c := range e.PSOs {
+			if c.Role != role || (live != (ad.GUID{}) && strings.EqualFold(c.GUID, want)) {
+				continue
+			}
+			old := c.GUID
+			if b, err := hex.DecodeString(c.GUID); err == nil && len(b) == len(ad.GUID{}) {
+				old = ad.GUID(b).String()
+			}
+			df.warn("staged change %s was staged for PSO %s (objectGUID %s), which no longer exists: it is ignored here and adhibp-pso will refuse it as drifted; cancel it (adhibp stage cancel %s) and re-stage",
+				e.ID, c.Name, old, e.ID)
+		}
+	}
 }
 
 // withAttr returns s with the stageable attribute attr taken from src.
