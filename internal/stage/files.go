@@ -93,6 +93,9 @@ func ReadStaged(path string) (Staged, error) {
 	if err := decodeStrict(b, &s); err != nil {
 		return Staged{}, fmt.Errorf("stage: %s: %w", path, err)
 	}
+	if err := validate(s); err != nil {
+		return Staged{}, fmt.Errorf("stage: %s: %w", path, err)
+	}
 	return s, nil
 }
 
@@ -100,14 +103,25 @@ func validate(s Staged) error {
 	if s.Version != 1 {
 		return fmt.Errorf("stage: unsupported version %d", s.Version)
 	}
+	seen := map[string]bool{}
 	for _, e := range s.Entries {
 		if e.ID == "" {
 			return errors.New("stage: entry without id")
 		}
+		if seen[e.ID] {
+			return fmt.Errorf("stage: duplicate entry id %s", e.ID)
+		}
+		seen[e.ID] = true
 		if e.Due.Location() != time.UTC || e.Created.Location() != time.UTC {
 			return fmt.Errorf("stage: %s: times must be UTC", e.ID)
 		}
 		for _, c := range e.PSOs {
+			if c.Role != "baseline" && c.Role != "rotate" {
+				return fmt.Errorf("stage: %s: unknown role %q", e.ID, c.Role)
+			}
+			if len(c.Attrs) == 0 {
+				return fmt.Errorf("stage: %s: change for %s has no attrs", e.ID, c.Role)
+			}
 			for _, a := range c.Attrs {
 				if !slices.Contains(ad.StageableAttributes, a) {
 					return fmt.Errorf("stage: %s: %s is not a stageable attribute", e.ID, a)
@@ -155,11 +169,14 @@ func ReadDue(path string) (Due, error) {
 	if err := decodeStrict(b, &d); err != nil {
 		return Due{}, fmt.Errorf("stage: %s: %w", path, err)
 	}
+	if d.Version != 1 {
+		return Due{}, fmt.Errorf("stage: %s: unsupported version %d", path, d.Version)
+	}
 	return d, nil
 }
 
-// ReadResults reads results.jsonl. A missing file is empty; an unparsable
-// last line (a torn append) is skipped, any other bad line is an error.
+// ReadResults reads results.jsonl. A missing file is empty; every unparsable
+// line (a torn append, corruption) is skipped.
 func ReadResults(path string) ([]Result, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -168,27 +185,21 @@ func ReadResults(path string) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	var lines [][]byte
+	var out []Result
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
-		if l := bytes.TrimSpace(sc.Bytes()); len(l) > 0 {
-			lines = append(lines, append([]byte(nil), l...))
+		l := bytes.TrimSpace(sc.Bytes())
+		if len(l) == 0 {
+			continue
+		}
+		var r Result
+		if json.Unmarshal(l, &r) == nil {
+			out = append(out, r)
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
-	}
-	var out []Result
-	for i, l := range lines {
-		var r Result
-		if err := json.Unmarshal(l, &r); err != nil {
-			if i == len(lines)-1 {
-				break
-			}
-			return nil, fmt.Errorf("stage: %s line %d: %w", path, i+1, err)
-		}
-		out = append(out, r)
 	}
 	return out, nil
 }
@@ -199,6 +210,17 @@ func AppendResult(path string, r Result) error {
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
+	}
+	// A crash mid-append can leave a line without its newline; start the new
+	// record on a fresh line so it is not glued onto the fragment.
+	if fr, err := os.Open(path); err == nil {
+		var last [1]byte
+		if st, err := fr.Stat(); err == nil && st.Size() > 0 {
+			if _, err := fr.ReadAt(last[:], st.Size()-1); err == nil && last[0] != '\n' {
+				b = append([]byte{'\n'}, b...)
+			}
+		}
+		fr.Close()
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {

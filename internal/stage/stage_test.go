@@ -2,6 +2,7 @@ package stage
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,8 +15,8 @@ import (
 )
 
 const (
-	day = 24 * time.Hour
-	min = time.Minute
+	day    = 24 * time.Hour
+	minute = time.Minute
 )
 
 func TestWeakensTable(t *testing.T) {
@@ -42,12 +43,12 @@ func TestWeakensTable(t *testing.T) {
 		{"threshold from zero", "msDS-LockoutThreshold", ad.PSOSettings{}, ad.PSOSettings{LockoutThreshold: 6}, false},
 		{"threshold higher", "msDS-LockoutThreshold", ad.PSOSettings{LockoutThreshold: 5}, ad.PSOSettings{LockoutThreshold: 10}, true},
 		{"threshold lower", "msDS-LockoutThreshold", ad.PSOSettings{LockoutThreshold: 10}, ad.PSOSettings{LockoutThreshold: 5}, false},
-		{"duration shorter", "msDS-LockoutDuration", ad.PSOSettings{LockoutDuration: 30 * min}, ad.PSOSettings{LockoutDuration: 15 * min}, true},
-		{"duration longer", "msDS-LockoutDuration", ad.PSOSettings{LockoutDuration: 15 * min}, ad.PSOSettings{LockoutDuration: 30 * min}, false},
-		{"duration from zero", "msDS-LockoutDuration", ad.PSOSettings{}, ad.PSOSettings{LockoutDuration: 15 * min}, true},
-		{"duration to zero", "msDS-LockoutDuration", ad.PSOSettings{LockoutDuration: 15 * min}, ad.PSOSettings{}, false},
-		{"window shorter", "msDS-LockoutObservationWindow", ad.PSOSettings{LockoutWindow: 30 * min}, ad.PSOSettings{LockoutWindow: 15 * min}, true},
-		{"window longer", "msDS-LockoutObservationWindow", ad.PSOSettings{LockoutWindow: 15 * min}, ad.PSOSettings{LockoutWindow: 30 * min}, false},
+		{"duration shorter", "msDS-LockoutDuration", ad.PSOSettings{LockoutDuration: 30 * minute}, ad.PSOSettings{LockoutDuration: 15 * minute}, true},
+		{"duration longer", "msDS-LockoutDuration", ad.PSOSettings{LockoutDuration: 15 * minute}, ad.PSOSettings{LockoutDuration: 30 * minute}, false},
+		{"duration from zero", "msDS-LockoutDuration", ad.PSOSettings{}, ad.PSOSettings{LockoutDuration: 15 * minute}, true},
+		{"duration to zero", "msDS-LockoutDuration", ad.PSOSettings{LockoutDuration: 15 * minute}, ad.PSOSettings{}, false},
+		{"window shorter", "msDS-LockoutObservationWindow", ad.PSOSettings{LockoutWindow: 30 * minute}, ad.PSOSettings{LockoutWindow: 15 * minute}, true},
+		{"window longer", "msDS-LockoutObservationWindow", ad.PSOSettings{LockoutWindow: 15 * minute}, ad.PSOSettings{LockoutWindow: 30 * minute}, false},
 		{"unknown attr", "msDS-PasswordSettingsPrecedence", ad.PSOSettings{Precedence: 2}, ad.PSOSettings{Precedence: 1}, false},
 	}
 	for _, c := range cases {
@@ -146,8 +147,6 @@ func TestDueOf(t *testing.T) {
 	if d.Version != 1 || !reflect.DeepEqual(d.Due, []time.Time{a, b}) {
 		t.Errorf("DueOf = %+v", d)
 	}
-	var buf []byte
-	_ = buf
 	dir := t.TempDir()
 	p := filepath.Join(dir, "due.json")
 	if got, err := ReadDue(p); err != nil || len(got.Due) != 0 {
@@ -177,6 +176,10 @@ func TestReadPause(t *testing.T) {
 	os.WriteFile(p, []byte(`{"until":"2026-12-31T00:00:00Z"}`), 0o600)
 	if _, paused, err := ReadPauseAt(p, now); paused || err != nil {
 		t.Errorf("past: paused=%v err=%v", paused, err)
+	}
+	os.WriteFile(p, []byte(`{"until":"2027-01-01T00:00:00Z"}`), 0o600)
+	if _, paused, err := ReadPauseAt(p, now); paused || err != nil {
+		t.Errorf("until==now: paused=%v err=%v", paused, err)
 	}
 	os.WriteFile(p, []byte(`{}`), 0o600)
 	if _, paused, err := ReadPauseAt(p, now); paused || err != nil {
@@ -245,12 +248,22 @@ func TestReadResultsTornLine(t *testing.T) {
 	if err != nil || len(rs) != 2 {
 		t.Errorf("torn: %+v, %v", rs, err)
 	}
-	// corrupt middle line is an error
+	// append after a torn line: the new result is kept
+	r3 := Result{ID: "d", At: at, Outcome: "applied"}
+	if err := AppendResult(p, r3); err != nil {
+		t.Fatal(err)
+	}
+	rs, err = ReadResults(p)
+	if err != nil || !reflect.DeepEqual(rs, []Result{r1, r2, r3}) {
+		t.Errorf("after torn append: %+v, %v", rs, err)
+	}
+	// a corrupt middle line is skipped
 	raw, _ := os.ReadFile(p)
 	raw = bytes.Replace(raw, []byte(`"id":"b"`), []byte(`"id":`), 1)
 	os.WriteFile(p, raw, 0o600)
-	if _, err := ReadResults(p); err == nil {
-		t.Error("corrupt middle line accepted")
+	rs, err = ReadResults(p)
+	if err != nil || !reflect.DeepEqual(rs, []Result{r1, r3}) {
+		t.Errorf("corrupt middle: %+v, %v", rs, err)
 	}
 }
 
@@ -264,5 +277,37 @@ func TestFinalAndNewID(t *testing.T) {
 	id := NewID(now, bytes.NewReader([]byte{0xab, 0x12}))
 	if id != "s20270105T113045-ab12" {
 		t.Errorf("NewID = %s", id)
+	}
+}
+
+func TestReadValidates(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "staged.json")
+	due := time.Date(2027, 1, 5, 12, 0, 0, 0, time.UTC)
+	mut := map[string]func(*Staged){
+		"version0":  func(s *Staged) { s.Version = 0 },
+		"version2":  func(s *Staged) { s.Version = 2 },
+		"emptyid":   func(s *Staged) { s.Entries[0].ID = "" },
+		"badattr":   func(s *Staged) { s.Entries[0].PSOs[0].Attrs = []string{"msDS-PSOAppliesTo"} },
+		"noattrs":   func(s *Staged) { s.Entries[0].PSOs[0].Attrs = nil },
+		"badrole":   func(s *Staged) { s.Entries[0].PSOs[0].Role = "admin" },
+		"duplicate": func(s *Staged) { s.Entries = append(s.Entries, s.Entries[0]) },
+	}
+	for name, f := range mut {
+		s := Staged{Version: 1, Entries: []Entry{sampleEntry(due)}}
+		f(&s)
+		b, _ := json.Marshal(s)
+		os.WriteFile(p, b, 0o600)
+		if _, err := ReadStaged(p); err == nil {
+			t.Errorf("%s: ReadStaged accepted", name)
+		}
+		if err := WriteStaged(func(string, []byte) error { return nil }, p, s); err == nil {
+			t.Errorf("%s: WriteStaged accepted", name)
+		}
+	}
+	dp := filepath.Join(dir, "due.json")
+	os.WriteFile(dp, []byte(`{"version":2,"due":[]}`), 0o600)
+	if _, err := ReadDue(dp); err == nil {
+		t.Error("ReadDue accepted version 2")
 	}
 }
