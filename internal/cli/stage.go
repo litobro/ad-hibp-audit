@@ -164,8 +164,11 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 		if !ok || !stage.Final(r.Outcome) {
 			continue
 		}
-		if r.At.Before(en.Created) || r.At.After(now.Add(maxResultAhead)) {
-			fmt.Fprintf(e.errOut, "warning: %s: a %s result for %s at %s ignored: before the change was staged or in the future\n",
+		// adhibp-pso handles an entry only once it is due: a final result
+		// dated earlier is forged (an early write made to look applied, or
+		// a pending entry made to look finished).
+		if r.At.Before(en.Created) || r.At.Before(en.Due.Add(-resultSkew)) || r.At.After(now.Add(maxResultAhead)) {
+			fmt.Fprintf(e.errOut, "warning: %s: %s result for %s at %s ignored: before the change was due or in the future\n",
 				paths.PSOResults(), r.Outcome, r.ID, r.At.UTC().Format(time.RFC3339))
 			continue
 		}
@@ -228,6 +231,7 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 		return reg.AddAdminAction(state.AdminAction{At: at.UTC(), Caller: en.Caller, Action: action,
 			Reason: "staged " + en.ID + ": " + en.Reason, Detail: detail, Via: e.viaOrCLI(), ExeVersion: version.Version})
 	}
+	checks := verifyAll(ctx, adm, done, final)
 	var ids []string
 	for _, en := range done {
 		r := final[en.ID]
@@ -241,7 +245,7 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 			continue
 		}
 		// adhibp-pso's word is not enough: the PSOs must hold the values.
-		bad, err := verifyApplied(ctx, adm, en, done, final)
+		bad, err := checks[en.ID].bad, checks[en.ID].err
 		if err != nil {
 			fmt.Fprintf(e.errOut, "warning: staged change %s: adhibp-pso reports it applied, but its PSOs cannot be read (%v); it is imported later\n", en.ID, err)
 			continue
@@ -292,23 +296,55 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 }
 
 // maxResultAhead is how far past the CLI's clock a result's time may be
-// (same host; a little skew is allowed).
-const maxResultAhead = 5 * time.Minute
+// (same host; a little skew is allowed), and resultSkew how far before the
+// entry's due time.
+const (
+	maxResultAhead = 5 * time.Minute
+	resultSkew     = time.Minute
+)
+
+// check is the verification of one applied entry (verifyAll).
+type check struct {
+	bad []string
+	err error
+}
+
+// verifyAll verifies every applied entry of done (verifyApplied), the
+// latest due first: a setting that a later entry of this import also sets
+// is left to that entry only when that entry verified clean.
+func verifyAll(ctx context.Context, adm ad.Admin, done []stage.Entry, final map[string]stage.Result) map[string]check {
+	var applied []stage.Entry
+	for _, en := range done {
+		if final[en.ID].Outcome == "applied" {
+			applied = append(applied, en)
+		}
+	}
+	slices.SortFunc(applied, func(a, b stage.Entry) int {
+		if c := b.Due.Compare(a.Due); c != 0 {
+			return c
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	out := map[string]check{}
+	var clean []stage.Entry // verified clean, all due later than the one at hand
+	for _, en := range applied {
+		bad, err := verifyApplied(ctx, adm, en, clean)
+		out[en.ID] = check{bad, err}
+		if err == nil && len(bad) == 0 {
+			clean = append(clean, en)
+		}
+	}
+	return out
+}
 
 // verifyApplied reads the PSOs of applied entry en by objectGUID and lists
-// each staged setting that does not hold the entry's new value. A setting
-// that a later entry applied in the same import also sets is that entry's
-// to check. A PSO that no longer exists is listed; any other read error is
+// each staged setting that does not hold the entry's new value, but for a
+// setting one of later (entries due after en that verified clean) also
+// sets. A PSO that no longer exists is listed; any other read error is
 // returned.
-func verifyApplied(ctx context.Context, adm ad.Admin, en stage.Entry, done []stage.Entry, final map[string]stage.Result) ([]string, error) {
-	later := func(pc stage.PSOChange, attr string) bool {
-		for _, o := range done {
-			if o.ID == en.ID || final[o.ID].Outcome != "applied" {
-				continue
-			}
-			if c := o.Due.Compare(en.Due); c < 0 || c == 0 && o.ID < en.ID {
-				continue
-			}
+func verifyApplied(ctx context.Context, adm ad.Admin, en stage.Entry, later []stage.Entry) ([]string, error) {
+	setLater := func(pc stage.PSOChange, attr string) bool {
+		for _, o := range later {
 			for _, opc := range o.PSOs {
 				if strings.EqualFold(opc.GUID, pc.GUID) && slices.Contains(opc.Attrs, attr) {
 					return true
@@ -333,7 +369,7 @@ func verifyApplied(ctx context.Context, adm ad.Admin, en stage.Entry, done []sta
 			return nil, fmt.Errorf("%s %s: %w", pc.Role, pc.Name, err)
 		}
 		for _, a := range pc.Attrs {
-			if later(pc, a) || stage.SameValue(a, pc.New, info.Settings) {
+			if setLater(pc, a) || stage.SameValue(a, pc.New, info.Settings) {
 				continue
 			}
 			f := stage.Field(a)

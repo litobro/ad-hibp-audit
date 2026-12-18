@@ -41,12 +41,18 @@ type psoDir struct {
 	// before anything is sent.
 	stopOn int
 	stop   context.CancelFunc
+	// stopErr, when set, is what the stopped write returns instead of the
+	// context's error (a write that failed for another reason meanwhile).
+	stopErr error
 }
 
 func (d *psoDir) UpdatePSOSettings(ctx context.Context, dn string, s ad.PSOSettings, attrs []string) error {
 	d.writes++
 	if d.stopOn == d.writes {
 		d.stop()
+		if d.stopErr != nil {
+			return d.stopErr
+		}
 		return ctx.Err()
 	}
 	if d.failOn == d.writes {
@@ -480,6 +486,23 @@ func TestPSOServiceStopBeforeFirstWrite(t *testing.T) {
 		t.Fatal("not applied at the next start")
 	}
 	if res := e.results(); len(res) != 1 || res[0].Outcome != "applied" {
+		t.Fatalf("results %+v", res)
+	}
+}
+
+// TestPSOServiceStopWithOtherWriteError: a first write that failed for
+// another reason while the run was being stopped is a final write_failed:
+// the DC may have refused (or applied) it.
+func TestPSOServiceStopWithOtherWriteError(t *testing.T) {
+	e := newPSOEnv(t)
+	e.stage(e.entry("s1", e.now.Add(-time.Minute), false, minLenChange("baseline", 15)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.dir.stopOn, e.dir.stop, e.dir.stopErr = 1, cancel, errors.New("ldap: unwilling to perform")
+	if err := e.svc.RunOnce(ctx); err != nil {
+		t.Fatalf("RunOnce = %v", err)
+	}
+	if res := e.results(); len(res) != 1 || res[0].Outcome != "write_failed" {
 		t.Fatalf("results %+v", res)
 	}
 }

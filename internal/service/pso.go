@@ -242,10 +242,11 @@ func (r *psoRun) entry(ctx context.Context, e stage.Entry) error {
 	var failedSettings []string
 	for i, c := range e.PSOs {
 		if err := r.wr.UpdatePSOSettings(ctx, live[i].DN, c.New, c.Attrs); err != nil {
-			if i == 0 && ctx.Err() != nil {
-				// A stop before anything of the entry was written: no
-				// result, so the next start handles it again.
-				return ctx.Err()
+			if cerr := ctx.Err(); i == 0 && cerr != nil && errors.Is(err, cerr) {
+				// The write was refused for the stop, before anything of
+				// the entry was written: no result, so the next start
+				// handles it again.
+				return cerr
 			}
 			failed, why = i, fmt.Sprintf("%s %s: write failed: %v", c.Role, c.Name, err)
 			for _, a := range c.Attrs {

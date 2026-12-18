@@ -56,7 +56,9 @@ func runApply(args []string, e *env) int {
 	if err != nil {
 		return e.finish("apply", err)
 	}
-	e.importOrWarn(ctx, &c, "apply")
+	if ps1 == "" { // emitting a script changes nothing
+		e.importOrWarn(ctx, &c, "apply")
+	}
 	adm, err := e.connect(ctx, cfg)
 	if err != nil {
 		return e.finish("apply", err)

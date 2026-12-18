@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
+	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
@@ -476,6 +479,18 @@ func (h *harness) applied(ent stage.Entry, at time.Time) {
 				p.Settings.MinLength = pc.New.MinLength
 			case "msDS-PasswordHistoryLength":
 				p.Settings.History = pc.New.History
+			case "msDS-PasswordComplexityEnabled":
+				p.Settings.Complexity = pc.New.Complexity
+			case "msDS-MaximumPasswordAge":
+				p.Settings.MaxAge = pc.New.MaxAge
+			case "msDS-MinimumPasswordAge":
+				p.Settings.MinAge = pc.New.MinAge
+			case "msDS-LockoutThreshold":
+				p.Settings.LockoutThreshold = pc.New.LockoutThreshold
+			case "msDS-LockoutDuration":
+				p.Settings.LockoutDuration = pc.New.LockoutDuration
+			case "msDS-LockoutObservationWindow":
+				p.Settings.LockoutWindow = pc.New.LockoutWindow
 			default:
 				h.t.Fatalf("applied: %s", a)
 			}
@@ -813,10 +828,26 @@ func TestImportIgnoresImplausibleResults(t *testing.T) {
 	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "owned"})
 	h.addResult(stage.Result{ID: ent.ID, At: ent.Created.Add(-time.Hour), Outcome: "late"})
 	h.addResult(stage.Result{ID: ent.ID, At: h.now.Add(time.Hour), Outcome: "drifted", Detail: "\x1b]0;pwned\x07evil\nline"})
+	// Forged before due (adhibp-pso handles an entry only once due): an
+	// early write made to look applied, a pending entry made to look
+	// finished.
+	p := h.psoByGUID(h.basePSO().GUID)
+	p.Settings.MinLength = 15
+	h.adm.SetPSO(p.GUID, p)
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due.Add(-47 * time.Hour), Outcome: "applied"})
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due.Add(-2 * time.Minute), Outcome: "drifted"})
 	if n := h.importNow(); n != 0 {
 		t.Fatalf("imported %d", n)
 	}
-	for _, want := range []string{"1 line(s) with an unknown outcome ignored", "a late result for " + ent.ID, "a drifted result for " + ent.ID} {
+	if len(h.versions()) != 1 {
+		t.Fatalf("versions %+v", h.versions())
+	}
+	if d, _ := h.desired(); len(d.PSOs[0].Staged) == 0 {
+		t.Fatal("desired.json no longer holds the entry")
+	}
+	for _, want := range []string{"1 line(s) with an unknown outcome ignored", ": late result for " + ent.ID, ": drifted result for " + ent.ID,
+		"applied result for " + ent.ID + " at " + ent.Due.Add(-47*time.Hour).Format(time.RFC3339),
+		"drifted result for " + ent.ID + " at " + ent.Due.Add(-2*time.Minute).Format(time.RFC3339) + " ignored: before the change was due or in the future"} {
 		if !strings.Contains(h.err.String(), want) {
 			t.Fatalf("stderr lacks %q:\n%s", want, h.err.String())
 		}
@@ -872,3 +903,126 @@ func TestImportVerifiesApplied(t *testing.T) {
 		t.Fatalf("staged.json %+v", s)
 	}
 }
+
+// Two applied entries set the same setting (12 → 15, then 15 → 16): the
+// earlier one leaves the setting to the later one only when the later one
+// verified clean.
+func TestImportVerifiesChainedEntries(t *testing.T) {
+	for _, tc := range []struct {
+		live     int
+		versions int // staged_pso versions recorded
+		unver    []string
+	}{
+		{live: 16, versions: 2},
+		{live: 13, versions: 0, unver: []string{"s1", "s2"}},
+		{live: 15, versions: 1, unver: []string{"s2"}},
+	} {
+		h, p, ent := importReady(t)
+		s1 := ent
+		s1.ID = "s20261204T120000-0001"
+		s2 := ent
+		s2.ID, s2.Due = "s20261204T120000-0002", ent.Due.Add(time.Hour)
+		s2.PSOs = []stage.PSOChange{ent.PSOs[0]}
+		s2.PSOs[0].Expected, s2.PSOs[0].New = ad.PSOSettings{MinLength: 15}, ad.PSOSettings{MinLength: 16}
+		h.writeStaged(s1, s2)
+		h.now = s2.Due.Add(5 * time.Minute)
+		p = h.psoByGUID(p.GUID)
+		p.Settings.MinLength = tc.live
+		h.adm.SetPSO(p.GUID, p)
+		h.addResult(stage.Result{ID: s1.ID, At: s1.Due, Outcome: "applied"})
+		h.addResult(stage.Result{ID: s2.ID, At: s2.Due, Outcome: "applied"})
+		if n := h.importNow(); n != 2 {
+			t.Fatalf("live %d: imported %d", tc.live, n)
+		}
+		if got := len(h.versions()) - 1; got != tc.versions {
+			t.Fatalf("live %d: %d staged_pso versions, want %d\n%s", tc.live, got, tc.versions, h.err.String())
+		}
+		xs, _ := h.historyReg().AdminActions()
+		var unver []string
+		for _, x := range xs {
+			if x.Action == "staged_unverified" {
+				unver = append(unver, "s"+strings.TrimPrefix(strings.Fields(x.Detail)[0], "id=s20261204T120000-000"))
+			}
+		}
+		if !slices.Equal(unver, tc.unver) {
+			t.Fatalf("live %d: unverified %v, want %v", tc.live, unver, tc.unver)
+		}
+	}
+}
+
+// apply --emit-ps1 changes nothing: it does not import either.
+func TestApplyEmitPS1DoesNotImport(t *testing.T) {
+	h, _, ent := importReady(t)
+	h.applied(ent, ent.Due)
+	code, _ := h.cmdOut(runApply, "--emit-ps1", filepath.Join(t.TempDir(), "plan.ps1"))
+	if code != 0 || len(h.versions()) != 1 {
+		t.Fatalf("exit %d versions %d: %s", code, len(h.versions()), h.err.String())
+	}
+	if s, _ := stage.ReadStaged(h.paths().PSOStaged()); len(s.Entries) != 1 {
+		t.Fatalf("staged.json %+v", s)
+	}
+}
+
+// End to end through the commands: stage --allow-weaken (min_length 15,
+// complexity off, both PSOs), adhibp-pso applies it, the import records it
+// and the drift check is clean.
+func TestStageApplyImportEndToEnd(t *testing.T) {
+	h, _, _ := stageReady(t)
+	h.writeStaged() // state\pso on disk, as apply makes it
+	if code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "weaker but longer"); code != 0 {
+		t.Fatalf("stage: exit %d\n%s%s", code, out, h.err.String())
+	}
+	s, err := stage.ReadStaged(h.paths().PSOStaged())
+	if err != nil || len(s.Entries) != 1 || len(s.Entries[0].PSOs) != 2 {
+		t.Fatalf("staged.json %+v %v", s, err)
+	}
+	ent := s.Entries[0]
+
+	cfg, err := config.Load(h.paths().Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now = stageDue.Add(5 * time.Minute)
+	bus := &recBus{}
+	svc := &service.PSOService{Cfg: cfg, Paths: h.paths(), Bus: bus, Now: func() time.Time { return h.now },
+		PickDC:  func(context.Context, string, string, []string) (string, error) { return "dc1.corp.contoso.com", nil },
+		OpenDir: func(context.Context, string, string) (ad.Directory, error) { return h.adm, nil }}
+	if err := svc.RunOnce(context.Background()); err != nil {
+		t.Fatalf("adhibp-pso: %v", err)
+	}
+	if rs, _ := stage.ReadResults(h.paths().PSOResults()); len(rs) != 1 || rs[0].Outcome != "applied" {
+		t.Fatalf("results %+v", rs)
+	}
+
+	if n := h.importNow(); n != 1 {
+		t.Fatalf("imported %d: %s", n, h.err.String())
+	}
+	vs := h.versions()
+	if vs[0].Kind != "staged_pso" || vs[0].SHA256 != ent.ConfigSHA256 || vs[0].Reason != "staged "+ent.ID+": weaker but longer" {
+		t.Fatalf("version %+v", vs[0])
+	}
+	if s, _ := h.stagedFile(); len(s.Entries) != 0 {
+		t.Fatalf("staged.json %+v", s)
+	}
+	if d := h.dueFile(); len(d.Due) != 0 {
+		t.Fatalf("due.json %+v", d)
+	}
+	d, _ := h.desired()
+	for _, w := range d.PSOs {
+		if w.Settings.MinLength != 15 || w.Settings.Complexity || len(w.Staged) != 0 {
+			t.Fatalf("desired.json PSO %+v", w)
+		}
+	}
+	h.host.Paths[h.root+`\adhibp.yaml`] = plan.FakePath{} // apply's path, which the fake host does not hold
+	code, out := h.drift()
+	if strings.Contains(out, "pso ") || !strings.Contains(out, fmt.Sprintf("version %d", vs[0].ID)) {
+		t.Fatalf("drift: exit %d\n%s%s", code, out, h.err.String())
+	}
+	if len(bus.evs) != 2 || bus.evs[0].ID != events.EvStagedApplied {
+		t.Fatalf("adhibp-pso events %+v", bus.evs)
+	}
+}
+
+type recBus struct{ evs []events.Event }
+
+func (b *recBus) Emit(e events.Event) { b.evs = append(b.evs, e) }

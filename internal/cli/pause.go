@@ -190,7 +190,11 @@ func (e *env) writePauseFile(c *common, cmd string, until time.Time) {
 		return writePauseJSON(ctx, adm, cfg, host, paths, until)
 	}()
 	if err != nil {
-		fmt.Fprintf(e.errOut, "%s: warning: %s not written: %v; adhibp-pso does not see this change until a later pause or resume writes it\n", cmd, paths.PSOPause(), err)
+		hint := "adhibp-pso does not see this pause: fix the problem and run adhibp pause again"
+		if until.IsZero() {
+			hint = "adhibp-pso still holds staged changes until the old pause ends: fix the problem, then run adhibp pause <duration> -m <reason> and adhibp resume -m <reason>"
+		}
+		fmt.Fprintf(e.errOut, "%s: warning: %s not written: %v; %s\n", cmd, paths.PSOPause(), err, hint)
 	}
 }
 

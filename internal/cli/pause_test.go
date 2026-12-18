@@ -332,8 +332,17 @@ func TestPauseJSONOnlyWithPSOFolder(t *testing.T) {
 	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
-	if !strings.Contains(h.err.String(), "pause: warning: "+h.paths().PSOPause()+" not written: disk full") || h.event(events.EvPaused) == nil {
+	if !strings.Contains(h.err.String(), "pause: warning: "+h.paths().PSOPause()+" not written: disk full; adhibp-pso does not see this pause: fix the problem and run adhibp pause again") || h.event(events.EvPaused) == nil {
 		t.Fatalf("stderr %q events %v", h.err.String(), h.ids())
+	}
+	// A failed resume leaves pause.json saying paused: the hint says how
+	// to clear it.
+	h.reset()
+	if code := runResume(h.args("-m", "done"), h.e); code != 0 {
+		t.Fatalf("resume: exit %d: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.err.String(), "resume: warning: "+h.paths().PSOPause()+" not written: disk full; adhibp-pso still holds staged changes until the old pause ends: fix the problem, then run adhibp pause <duration> -m <reason> and adhibp resume -m <reason>") {
+		t.Fatalf("stderr %q", h.err.String())
 	}
 }
 
