@@ -579,12 +579,21 @@ What stops while the pause is active:
 
 - The **sync** runs dry, as in report-only: it computes the group changes and
   writes none. Its summary (1600) carries `paused=true`.
-- The **audit** still runs, replicates and decides, but writes nothing:
-  every decision that would write is reported with `outcome=paused`, like a
-  dry run. A paused nightly run still records `last_nightly`, but it does not
+- The **audit** still runs, replicates and decides, but writes nothing to AD
+  or the flag ledger (it still records the hash store baseline): every
+  decision that would write is reported with `outcome=paused`, like a dry
+  run. A paused nightly run still records `last_nightly`, but it does not
   change the clean-run count, the backlog or the `auto` to `enforced`
   promotion, and it does not use up the backlog run. Its start and end
-  events (1000, 1001) carry `paused=true`.
+  events (1000, 1001) carry `paused=true`. An audit run outside the window
+  (`run audit --outside-window`) is a nightly too.
+
+What a pause defers arrives at the first nightly after it ends: every
+breached account the paused runs left alone is flagged then, at once, and a
+large batch can trip `max_new_per_run` (the circuit breaker). A pause that
+ends after the night's nightly has run (paused) is enforced at the next
+night's nightly, not at once; `adhibp run audit --outside-window` brings it
+forward. The sync starts no re-check while paused.
 
 A sync job already in progress finishes as it started. An audit run in
 progress reads the pause again just before its write phase, so a pause taken
@@ -825,7 +834,8 @@ an upgrade and the next `apply`, events go to the Application log only, and
 the stop-timeout event 1310 goes to the Application log until `adhibp-Admin`
 exists. Each process checks which channels exist when it starts: an `apply`
 that registers them restarts a running `adhibp-sync`, which writes to them from
-then on; the audit service (it starts for each run) and each command use them
+then on (if an `apply` registers them and then fails, the next `apply` has no
+Event Log change and does not restart it: restart `adhibp-sync` by hand); the audit service (it starts for each run) and each command use them
 from their next start. Drift checks the channels only after the next `apply`
 (it records them in `desired.json`).
 
@@ -847,7 +857,10 @@ reboot; it is not deleted.
   snapshot is written. Resume before a rollback if that matters.
 - New: `exception extend <user> --expires <date|90d> -m <reason>` renews an
   exception (same owner and reason, the 365-day limit counts from the
-  extension; 1900 `action=exception_extend`).
+  extension; 1900 `action=exception_extend`). The new date may also be
+  earlier than the old one, and the exception's `created` becomes the
+  extension time, so `history --all` shows an `exception` row at that time
+  next to the `exception_extend` one.
 
 ## State on the host
 
