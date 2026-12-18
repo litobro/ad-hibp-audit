@@ -36,6 +36,10 @@ func (s Spec) Next(after time.Time) time.Time {
 		return time.Time{}
 	}
 	if s.hourly {
+		// Round(0) drops the monotonic reading time.Now() carries: a run time
+		// is a wall-clock time, and comparing it on the monotonic clock fired
+		// hourly jobs early and twice when time sync moved the wall clock.
+		after = after.Round(0)
 		secs := time.Duration(after.Minute()*60+after.Second())*time.Second + time.Duration(after.Nanosecond())
 		return after.Add(-secs).Add(time.Hour)
 	}

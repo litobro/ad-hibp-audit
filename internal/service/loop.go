@@ -169,7 +169,9 @@ func (l *loop) run() {
 			return
 		case <-l.clock.After(d):
 		}
-		now = l.clock.Now()
+		// Wall-clock time only (no monotonic reading): the run times are
+		// wall-clock times, and a timer can wake a few ms before one.
+		now = l.clock.Now().Round(0)
 		for i := range l.jobs {
 			if !l.next[i].IsZero() && !now.Before(l.next[i]) {
 				l.due(i, now)
