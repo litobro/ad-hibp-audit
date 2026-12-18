@@ -44,6 +44,12 @@ var readerTable = map[string]Reader{
 	"domains[].identities.audit.gmsa": ReaderAudit,
 	"domains[].identities.audit.host": ReaderCLI,
 
+	// Staged PSO changes: plan/apply and the PSO service read these; the
+	// long-running sync service restarts for none of them.
+	"domains[].identities.pso.gmsa": ReaderCLI,
+	"domains[].identities.pso.host": ReaderCLI,
+	"domains[].policies.staging":    ReaderCLI,
+
 	// Policies: the PSOs are written to AD by apply; only the audit reads
 	// the rotate group name (service/audit.go).
 	"domains[].policies.baseline.group":             ReaderCLI,

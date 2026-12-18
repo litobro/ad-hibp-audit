@@ -459,6 +459,28 @@ func (f *Fake) SetGMSAExact(g GUID, exact bool) {
 // Hide makes reads of g report attr (an LDAP attribute name) as not readable.
 func (f *Fake) Hide(g GUID, attr string) { f.mu.Lock(); f.rd.hide(g, attr); f.mu.Unlock() }
 
+// UpdatePSOSettings replaces only the named attributes of the PSO that
+// SetPSO stored with this DN.
+func (f *Fake) UpdatePSOSettings(_ context.Context, dn string, s PSOSettings, attrs []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for g, p := range f.rd.psos {
+		if CanonicalDN(p.DN) != CanonicalDN(dn) {
+			continue
+		}
+		m, err := mergeStageable(p.Settings, s, attrs)
+		if err != nil {
+			return err
+		}
+		p.Settings = m
+		f.rd.psos[g] = p
+		return nil
+	}
+	return ErrNotFound
+}
+
+var _ PSOSettingsWriter = (*Fake)(nil)
+
 func (f *Fake) ReadPSOByGUID(_ context.Context, g GUID) (PSOInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

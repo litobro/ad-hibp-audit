@@ -85,7 +85,15 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 	if d.Name == "" {
 		add("%s.name: required", p)
 	}
-	for role, id := range map[string]Identity{"sync": d.Identities.Sync, "audit": d.Identities.Audit} {
+	roles := map[string]Identity{"sync": d.Identities.Sync, "audit": d.Identities.Audit}
+	if d.Policies.Staging {
+		if d.Identities.PSO == (Identity{}) {
+			add("%s.identities.pso: required when policies.staging is true (for example gmsa: %s)", p, DefaultPSOGMSA)
+		} else {
+			roles["pso"] = d.Identities.PSO
+		}
+	}
+	for role, id := range roles {
 		name := strings.TrimSuffix(id.GMSA, "$")
 		switch {
 		case name == "":
@@ -95,6 +103,15 @@ func (d *Domain) validate(p string, sch Schedule, add func(string, ...any)) {
 		}
 		if id.Host == "" {
 			add("%s.identities.%s.host: required", p, role)
+		}
+	}
+
+	if d.Policies.Staging {
+		pso := strings.TrimSuffix(d.Identities.PSO.GMSA, "$")
+		for _, o := range []struct{ role, gmsa string }{{"sync", d.Identities.Sync.GMSA}, {"audit", d.Identities.Audit.GMSA}} {
+			if pso != "" && strings.EqualFold(pso, strings.TrimSuffix(o.gmsa, "$")) {
+				add("%s.identities.pso.gmsa: must differ from identities.%s.gmsa", p, o.role)
+			}
 		}
 	}
 

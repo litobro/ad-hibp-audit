@@ -38,6 +38,7 @@ type ldapDir struct {
 }
 
 var _ Directory = (*ldapDir)(nil)
+var _ PSOSettingsWriter = (*ldapDir)(nil)
 
 // hostPort returns server with the LDAPS port added when none is given.
 func hostPort(server string) (host, addr string) {

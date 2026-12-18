@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -159,7 +160,77 @@ var (
 	AttrMember         = MustGUID("bf9679c0-0de6-11d0-a285-00aa003049e2")
 	AttrPwdLastSet     = MustGUID("bf967a0a-0de6-11d0-a285-00aa003049e2")
 	ClassUser          = MustGUID("bf967aba-0de6-11d0-a285-00aa003049e2")
+
+	// Schema GUIDs of the PSO setting attributes the PSO identity may write
+	// (staged PSO changes). Never precedence, msDS-PSOAppliesTo or reversible
+	// encryption.
+	AttrMinPwdLength     = MustGUID("b21b3439-4c3a-441c-bb5f-08f20e9b315e") // msDS-MinimumPasswordLength
+	AttrPwdHistoryLength = MustGUID("fed81bb7-768c-4c2f-9641-2245de34794d") // msDS-PasswordHistoryLength
+	AttrPwdComplexity    = MustGUID("db68054b-c9c3-4bf0-b15b-0fb52552a610") // msDS-PasswordComplexityEnabled
+	AttrMaxPwdAge        = MustGUID("fdd337f5-4999-4fce-b252-8ff9c9b43875") // msDS-MaximumPasswordAge
+	AttrMinPwdAge        = MustGUID("2a74f878-4d9c-49f9-97b3-6767d1cbd9a3") // msDS-MinimumPasswordAge
+	AttrLockoutThreshold = MustGUID("b8c8c35e-4a19-4a95-99d0-69fe4446286f") // msDS-LockoutThreshold
+	AttrLockoutDuration  = MustGUID("421f889a-472e-4fe4-8eb9-e1d0bc6071b2") // msDS-LockoutDuration
+	AttrLockoutWindow    = MustGUID("b05bda89-76af-468a-b892-1be55558ecc8") // msDS-LockoutObservationWindow
 )
+
+// StageableAttributes are the PSO attributes a staged change may write, in a
+// fixed order.
+var StageableAttributes = []string{
+	"msDS-MinimumPasswordLength", "msDS-PasswordHistoryLength", "msDS-PasswordComplexityEnabled",
+	"msDS-MaximumPasswordAge", "msDS-MinimumPasswordAge", "msDS-LockoutThreshold",
+	"msDS-LockoutDuration", "msDS-LockoutObservationWindow",
+}
+
+// PSOSettingsWriter writes only the named setting attributes of a PSO. It is
+// the narrow surface of the PSO identity (write-property on exactly the
+// StageableAttributes). attrs must be a subset of StageableAttributes, else
+// nothing is written. The LDAP directory, *Fake and *FakeAdmin implement it.
+type PSOSettingsWriter interface {
+	UpdatePSOSettings(ctx context.Context, dn string, s PSOSettings, attrs []string) error
+}
+
+// checkStageable returns an error when attrs is empty or names an attribute
+// outside StageableAttributes.
+func checkStageable(attrs []string) error {
+	if len(attrs) == 0 {
+		return errors.New("ad: no PSO attributes named")
+	}
+	for _, a := range attrs {
+		if !slices.Contains(StageableAttributes, a) {
+			return fmt.Errorf("ad: %s is not a stageable PSO attribute", a)
+		}
+	}
+	return nil
+}
+
+// mergeStageable returns cur with only the attrs taken from s.
+func mergeStageable(cur, s PSOSettings, attrs []string) (PSOSettings, error) {
+	if err := checkStageable(attrs); err != nil {
+		return cur, err
+	}
+	for _, a := range attrs {
+		switch a {
+		case "msDS-MinimumPasswordLength":
+			cur.MinLength = s.MinLength
+		case "msDS-PasswordHistoryLength":
+			cur.History = s.History
+		case "msDS-PasswordComplexityEnabled":
+			cur.Complexity = s.Complexity
+		case "msDS-MaximumPasswordAge":
+			cur.MaxAge = s.MaxAge
+		case "msDS-MinimumPasswordAge":
+			cur.MinAge = s.MinAge
+		case "msDS-LockoutThreshold":
+			cur.LockoutThreshold = s.LockoutThreshold
+		case "msDS-LockoutDuration":
+			cur.LockoutDuration = s.LockoutDuration
+		case "msDS-LockoutObservationWindow":
+			cur.LockoutWindow = s.LockoutWindow
+		}
+	}
+	return cur, nil
+}
 
 // Values written to new objects.
 const (

@@ -2,6 +2,7 @@ package ad
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -147,5 +148,96 @@ func TestIsPrivilegedSID(t *testing.T) {
 		if IsPrivilegedSID(sid) != want {
 			t.Errorf("%s: want %v", sid, want)
 		}
+	}
+}
+
+func TestStageableAttributes(t *testing.T) {
+	want := []string{"msDS-MinimumPasswordLength", "msDS-PasswordHistoryLength", "msDS-PasswordComplexityEnabled",
+		"msDS-MaximumPasswordAge", "msDS-MinimumPasswordAge", "msDS-LockoutThreshold", "msDS-LockoutDuration",
+		"msDS-LockoutObservationWindow"}
+	if !reflect.DeepEqual(StageableAttributes, want) {
+		t.Fatalf("StageableAttributes = %v", StageableAttributes)
+	}
+	for i, g := range []GUID{AttrMinPwdLength, AttrPwdHistoryLength, AttrPwdComplexity, AttrMaxPwdAge, AttrMinPwdAge,
+		AttrLockoutThreshold, AttrLockoutDuration, AttrLockoutWindow} {
+		if g == (GUID{}) {
+			t.Fatalf("%s has no GUID", want[i])
+		}
+	}
+	if AttrMinPwdLength != MustGUID("b21b3439-4c3a-441c-bb5f-08f20e9b315e") ||
+		AttrLockoutWindow != MustGUID("b05bda89-76af-468a-b892-1be55558ecc8") {
+		t.Fatal("GUID mismatch")
+	}
+}
+
+func TestUpdatePSOSettingsWritesOnlyNamed(t *testing.T) {
+	ctx := context.Background()
+	f := NewFakeAdmin("DC=corp,DC=contoso,DC=com")
+	cur := PSOSettings{Precedence: 3, MinLength: 14, History: 24, Complexity: true}
+	g := f.AddPSO("pso", cur)
+	p, _ := f.ReadPSOByGUID(ctx, g)
+	var w PSOSettingsWriter = f
+	req := PSOSettings{Precedence: 99, MinLength: 20, History: 1, Complexity: false}
+	if err := w.UpdatePSOSettings(ctx, p.DN, req, []string{"msDS-MinimumPasswordLength"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.ReadPSOByGUID(ctx, g)
+	want := cur
+	want.MinLength = 20
+	if got.Settings != want {
+		t.Fatalf("settings %+v, want %+v", got.Settings, want)
+	}
+	for _, bad := range []string{"msDS-PasswordSettingsPrecedence", "msDS-PSOAppliesTo", "msDS-PasswordReversibleEncryptionEnabled"} {
+		err := w.UpdatePSOSettings(ctx, p.DN, req, []string{"msDS-MinimumPasswordLength", bad})
+		if err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+		if after, _ := f.ReadPSOByGUID(ctx, g); after.Settings != want {
+			t.Fatalf("%s: wrote anyway: %+v", bad, after.Settings)
+		}
+	}
+	if err := w.UpdatePSOSettings(ctx, "CN=gone,DC=x", req, []string{"msDS-MinimumPasswordLength"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+}
+
+func TestFakeUpdatePSOSettings(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake()
+	g := GUID{7}
+	f.SetPSO(g, PSOInfo{DN: "CN=pso,CN=Password Settings Container,DC=x", Settings: PSOSettings{Precedence: 1, MinLength: 8, LockoutThreshold: 5}})
+	var w PSOSettingsWriter = f
+	req := PSOSettings{Precedence: 2, MinLength: 12, LockoutThreshold: 0}
+	if err := w.UpdatePSOSettings(ctx, "CN=pso,CN=Password Settings Container,DC=x", req, []string{"msDS-MinimumPasswordLength"}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := f.ReadPSOByGUID(ctx, g)
+	if p.Settings.MinLength != 12 || p.Settings.Precedence != 1 || p.Settings.LockoutThreshold != 5 {
+		t.Fatalf("%+v", p.Settings)
+	}
+	if err := w.UpdatePSOSettings(ctx, "CN=pso,CN=Password Settings Container,DC=x", req, []string{"msDS-PSOAppliesTo"}); err == nil {
+		t.Fatal("PSOAppliesTo accepted")
+	}
+}
+
+func TestPSOSettingsModify(t *testing.T) {
+	s := PSOSettings{Precedence: 5, MinLength: 15, Complexity: true, History: 24}
+	req, err := psoSettingsModify("CN=pso,DC=x", s, []string{"msDS-MinimumPasswordLength", "msDS-PasswordComplexityEnabled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Changes) != 2 {
+		t.Fatalf("%d changes", len(req.Changes))
+	}
+	enc := PSOAttributes(s)
+	for i, n := range []string{"msDS-MinimumPasswordLength", "msDS-PasswordComplexityEnabled"} {
+		c := req.Changes[i]
+		if c.Operation != ldap.ReplaceAttribute || c.Modification.Type != n ||
+			!reflect.DeepEqual(c.Modification.Vals, []string{enc[n]}) {
+			t.Fatalf("change %d: %+v", i, c)
+		}
+	}
+	if _, err := psoSettingsModify("CN=pso,DC=x", s, []string{"msDS-PasswordSettingsPrecedence"}); err == nil {
+		t.Fatal("precedence accepted")
 	}
 }
