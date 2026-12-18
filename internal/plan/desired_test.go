@@ -15,7 +15,7 @@ import (
 
 func (e *env) desired(t *testing.T) drift.Desired {
 	t.Helper()
-	d, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 7, "cafe01")
+	d, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 7, "cafe01", Options{})
 	if err != nil {
 		t.Fatalf("DesiredState: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestDesiredStateKeepsRevokeTargets(t *testing.T) {
 // Before apply has created the objects there is no desired state.
 func TestDesiredStateRefusesUncreatedObjects(t *testing.T) {
 	e := newEnv(t)
-	if _, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 1, "x"); err == nil {
+	if _, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 1, "x", Options{}); err == nil {
 		t.Fatal("desired state derived before apply")
 	}
 }

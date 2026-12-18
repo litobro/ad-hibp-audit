@@ -16,17 +16,22 @@ func Plan(args []string, out, errOut io.Writer) int { return runPlan(args, defau
 func runPlan(args []string, e *env) int {
 	var c common
 	var outFile string
-	var force, reset bool
+	var force, reset, include bool
 	fs := e.newFlags("plan")
 	c.add(fs, false)
 	fs.StringVar(&outFile, "out", "", "save the plan to this file for apply")
 	fs.BoolVar(&force, "force-adopt", false, "plan to adopt managed paths whose owner is not SYSTEM or Administrators")
 	fs.BoolVar(&reset, "reset-ledger", false, "plan to move aside service data files (audit.db, state.db, relay.cursor, smtp.secret) that fail the trust checks; discards the audit ledger")
+	fs.BoolVar(&include, "include-staged", false, "plan staged PSO changes now, as the config says; apply cancels them (policies.staging)")
 	if _, err := parse(fs, args); err != nil {
 		return 2
 	}
 	ctx := context.Background()
 	cfg, raw, hash, err := c.loadConfig()
+	if err != nil {
+		return e.finish("plan", err)
+	}
+	staged, err := stagedEntries(cfg, c.paths())
 	if err != nil {
 		return e.finish("plan", err)
 	}
@@ -53,7 +58,8 @@ func runPlan(args []string, e *env) int {
 	if err != nil {
 		return e.finish("plan", err)
 	}
-	p, err := plan.BuildWith(ctx, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force, ResetLedger: reset})
+	p, err := plan.BuildWith(ctx, cfg, hash, adm, reg, host, plan.Options{ForceAdopt: force, ResetLedger: reset,
+		Staged: staged, IncludeStaged: include, Now: e.now()})
 	if err != nil {
 		return e.finish("plan", err)
 	}
@@ -73,6 +79,9 @@ func runPlan(args []string, e *env) int {
 		}
 		if reset {
 			flags += " --reset-ledger"
+		}
+		if include {
+			flags += " --include-staged"
 		}
 		fmt.Fprintf(e.out, "plan saved to %s; apply it with: adhibp apply %s%s -m <reason>\n", outFile, outFile, flags)
 	}

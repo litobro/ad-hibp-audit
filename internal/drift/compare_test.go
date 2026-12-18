@@ -788,3 +788,51 @@ func TestDriftPSOGMSAIsAdhibp(t *testing.T) {
 		t.Fatalf("no PSO identity: got %+v, want a guard finding", got)
 	}
 }
+
+// TestDriftAcceptsStagedValueAfterDue: a staged PSO change (12 → 15) is not
+// desired before its due time, and once due either value is accepted: the
+// PSO service may or may not have written it yet.
+func TestDriftAcceptsStagedValueAfterDue(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name  string
+		due   time.Time
+		found int
+		want  bool // a finding
+	}{
+		{"before due, expected value", now.Add(time.Hour), 12, false},
+		{"before due, staged value", now.Add(time.Hour), 15, true},
+		{"after due, staged value", now.Add(-time.Hour), 15, false},
+		{"after due, expected value", now.Add(-time.Hour), 12, false},
+		{"after due, other value", now.Add(-time.Hour), 13, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, d := fixture()
+			d.PSOs[0].Settings.MinLength = 12
+			d.PSOs[0].Staged = []StagedWant{{Attr: "min_length", Value: "15", Due: c.due, ID: "s20270112T060000-ab12"}}
+			s := baseline
+			s.MinLength = c.found
+			f.SetPSO(psoGUID, ad.PSOInfo{GUID: psoGUID, Name: "PSO-Baseline", Settings: s, AppliesTo: []string{flaggedDN}})
+			fs, errs := run(t, f, d)
+			if len(errs) != 0 {
+				t.Fatalf("check errors: %+v", errs)
+			}
+			if got := len(fs) == 1 && fs[0].Attribute == "min_length"; got != c.want || len(fs) > 1 {
+				t.Fatalf("findings %+v, want a min_length finding: %t", fs, c.want)
+			}
+		})
+	}
+}
+
+// TestDesiredStagedOmitted: a PSOWant without staged rows marshals without
+// a staged key (desired.json gains only omitempty fields).
+func TestDesiredStagedOmitted(t *testing.T) {
+	_, d := fixture()
+	b, err := d.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"staged"`) {
+		t.Fatalf("staged key in %s", b)
+	}
+}

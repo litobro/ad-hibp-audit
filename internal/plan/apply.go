@@ -33,6 +33,7 @@ func (e *ExecError) Unwrap() error { return e.Err }
 // ApplyWith carries out a plan. It refuses with ErrStalePlan when:
 //   - the config hash differs;
 //   - d is bound to another DC than the plan's, or opts differ from the plan's;
+//   - with IncludeStaged, the fresh plan includes other staged entries;
 //   - planning again from cfg against the live directory and host gives a
 //     different fingerprint, different changes (operations included) or a
 //     warning the plan did not show.
@@ -63,9 +64,16 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 	if p.RevertGuards != opts.RevertGuards {
 		return fmt.Errorf("%w (the plan was made with revert-guards=%t, apply was given %t)", ErrStalePlan, p.RevertGuards, opts.RevertGuards)
 	}
+	if p.IncludeStaged != opts.IncludeStaged {
+		return fmt.Errorf("%w (the plan was made with include-staged=%t, apply was given %t)", ErrStalePlan, p.IncludeStaged, opts.IncludeStaged)
+	}
 	fresh, m, err := build(ctx, cfg, cfgHash, d, reg, host, opts)
 	if err != nil {
 		return err
+	}
+	if !slices.Equal(p.IncludedStaged, fresh.IncludedStaged) {
+		return fmt.Errorf("%w (the staged changes it includes differ: %s, now %s)", ErrStalePlan,
+			strings.Join(p.IncludedStaged, ", "), strings.Join(fresh.IncludedStaged, ", "))
 	}
 	if fresh.ADFingerprint != p.ADFingerprint {
 		return fmt.Errorf("%w (directory fingerprint changed)", ErrStalePlan)
@@ -512,7 +520,8 @@ func (p *Plan) ResetsLedger() []string {
 }
 
 // Render writes the plan for people: a banner if it discards the audit
-// ledger, numbered changes, Domain Admin marks, then warnings.
+// ledger, numbered changes, Domain Admin marks, the staged PSO settings,
+// then warnings.
 func (p *Plan) Render(w io.Writer) error {
 	var b strings.Builder
 	for _, f := range p.ResetsLedger() {
@@ -526,6 +535,12 @@ func (p *Plan) Render(w io.Writer) error {
 		fmt.Fprintf(&b, "Changes (%d; [DA] needs Domain Admin):\n", len(p.Changes))
 	}
 	writeChanges(&b, p.Changes)
+	if len(p.Staged) > 0 {
+		b.WriteString("\n")
+		for _, l := range p.Staged {
+			fmt.Fprintf(&b, "%s\n", l)
+		}
+	}
 	if n := len(p.Warnings) + len(p.ExpiryWarnings); n > 0 {
 		fmt.Fprintf(&b, "\nWarnings (%d):\n", n)
 		for _, s := range append(slices.Clone(p.Warnings), p.ExpiryWarnings...) {

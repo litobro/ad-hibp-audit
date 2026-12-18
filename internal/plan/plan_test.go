@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"os"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -1053,5 +1056,195 @@ func TestUninstallRemovesChannels(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("uninstall plan does not list %v", want)
+	}
+}
+
+// stagedAt is the reference time of the staged-change tests.
+var stagedAt = time.Date(2027, 1, 10, 9, 0, 0, 0, time.UTC)
+
+// installedStaged applies the staging config (baseline min_length 15),
+// then sets the live baseline PSO's min_length to 12 and returns a pending
+// entry that stages 12 → 15 for two days after stagedAt.
+func installedStaged(t *testing.T) (*env, ad.PSOInfo, stage.Entry) {
+	t.Helper()
+	e := newStagingEnv(t)
+	withApplyDB(t, e)
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	p := e.setBaselineMinLength(t, 12)
+	return e, p, stage.Entry{ID: "s20270110T090000-ab12", Due: stagedAt.Add(48 * time.Hour), Created: stagedAt,
+		Caller: `CORP\alice`, Reason: "longer passwords", PSOs: []stage.PSOChange{{
+			Role: "baseline", GUID: hex.EncodeToString(p.GUID[:]), Name: p.Name, DN: p.DN,
+			Attrs:    []string{"msDS-MinimumPasswordLength"},
+			Expected: ad.PSOSettings{MinLength: 12}, New: ad.PSOSettings{MinLength: 15}}}}
+}
+
+// setBaselineMinLength sets the live baseline PSO's min_length.
+func (e *env) setBaselineMinLength(t *testing.T, n int) ad.PSOInfo {
+	t.Helper()
+	ctx := context.Background()
+	all, err := e.ad.ListPSOs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range all {
+		if p.Name == "PSO-Baseline" {
+			p.Settings.MinLength = n
+			if err := e.ad.UpdatePSO(ctx, p.DN, p.Settings); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+	}
+	t.Fatal("no PSO-Baseline")
+	return ad.PSOInfo{}
+}
+
+func (e *env) buildOpts(t *testing.T, opts Options) *Plan {
+	t.Helper()
+	p, err := BuildWith(context.Background(), e.cfg, e.hash, e.ad, e.reg, e.host, opts)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	return p
+}
+
+func TestPlanShowsStagedNotChange(t *testing.T) {
+	e, pso, ent := installedStaged(t)
+	opts := Options{Staged: []stage.Entry{ent}, Now: stagedAt}
+	p := e.buildOpts(t, opts)
+	if c := find(p, "pso", "update", pso.Name); c != nil {
+		t.Fatalf("pending staged setting planned as a change: %+v", c)
+	}
+	want := "staged  pso PSO-Baseline  min_length 12 → 15 for " + ent.Due.Local().Format("2006-01-02 15:04 MST") + " (s20270110T090000-ab12)"
+	if !slices.Equal(p.Staged, []string{want}) {
+		t.Fatalf("staged lines %q, want %q", p.Staged, want)
+	}
+	var b bytes.Buffer
+	p.Render(&b)
+	if !strings.Contains(b.String(), want+"\n") {
+		t.Fatalf("render lacks the staged line:\n%s", b.String())
+	}
+	for _, w := range p.Warnings {
+		if strings.Contains(w, "staged") {
+			t.Fatalf("warning %q", w)
+		}
+	}
+	// apply re-plans with the same entries and time: no change, no write.
+	if err := ApplyWith(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host, opts); err != nil {
+		t.Fatalf("ApplyWith: %v", err)
+	}
+	if got, _ := e.ad.ReadPSOByGUID(context.Background(), pso.GUID); got.Settings.MinLength != 12 {
+		t.Fatalf("min_length %d after apply, want 12", got.Settings.MinLength)
+	}
+	// Without staged entries the same state is an ordinary change.
+	if find(e.build(t), "pso", "update", pso.Name) == nil {
+		t.Fatal("no pso update without staged entries")
+	}
+}
+
+// TestPlanStagedDueNotReverted: once due, until the result is imported, a
+// live value equal to the expected or the staged value is no change; any
+// other is planned against the config as usual.
+func TestPlanStagedDueNotReverted(t *testing.T) {
+	for _, c := range []struct {
+		live   int
+		change bool
+	}{{15, false}, {12, false}, {13, true}} {
+		e, pso, ent := installedStaged(t)
+		e.setBaselineMinLength(t, c.live)
+		p := e.buildOpts(t, Options{Staged: []stage.Entry{ent}, Now: ent.Due.Add(time.Minute)})
+		ch := find(p, "pso", "update", pso.Name)
+		if (ch != nil) != c.change {
+			t.Fatalf("live %d: change %+v, want one: %t", c.live, ch, c.change)
+		}
+		if ch != nil && ch.Op.PSO.MinLength != 15 {
+			t.Fatalf("live %d: planned min_length %d, want the config's 15", c.live, ch.Op.PSO.MinLength)
+		}
+		want := "staged  pso PSO-Baseline  min_length 12 → 15 (s20270110T090000-ab12) due, awaiting adhibp-pso"
+		if !slices.Equal(p.Staged, []string{want}) {
+			t.Fatalf("live %d: staged lines %q, want %q", c.live, p.Staged, want)
+		}
+	}
+}
+
+func TestPlanWarnsYAMLDiffersFromStaged(t *testing.T) {
+	e, pso, ent := installedStaged(t)
+	ent.PSOs[0].New.MinLength = 16
+	p := e.buildOpts(t, Options{Staged: []stage.Entry{ent}, Now: stagedAt})
+	want := "staged change s20270110T090000-ab12 sets min_length to 16, the config now says 15: cancel and re-stage to change it"
+	if !slices.Contains(p.Warnings, want) {
+		t.Fatalf("warnings %q, want %q", p.Warnings, want)
+	}
+	if find(p, "pso", "update", pso.Name) != nil {
+		t.Fatal("the warning must not turn into a change")
+	}
+}
+
+func TestPlanIncludeStaged(t *testing.T) {
+	e, pso, ent := installedStaged(t)
+	opts := Options{Staged: []stage.Entry{ent}, IncludeStaged: true, Now: stagedAt}
+	p := e.buildOpts(t, opts)
+	c := find(p, "pso", "update", pso.Name)
+	if c == nil || c.Op.PSO.MinLength != 15 {
+		t.Fatalf("no pso update to 15: %+v", c)
+	}
+	if !p.IncludeStaged || !slices.Equal(p.IncludedStaged, []string{ent.ID}) {
+		t.Fatalf("included %t %q", p.IncludeStaged, p.IncludedStaged)
+	}
+	if !slices.Equal(p.Staged, []string{"staged  pso PSO-Baseline  min_length 12 → 15 included in this apply (s20270110T090000-ab12)"}) {
+		t.Fatalf("staged lines %q", p.Staged)
+	}
+	// apply must be given the same choice.
+	if err := ApplyWith(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host, Options{Staged: opts.Staged, Now: stagedAt}); !errors.Is(err, ErrStalePlan) {
+		t.Fatalf("apply without include-staged: %v", err)
+	}
+	if err := ApplyWith(context.Background(), p, e.cfg, e.hash, e.ad, e.reg, e.host, opts); err != nil {
+		t.Fatalf("ApplyWith: %v", err)
+	}
+	if got, _ := e.ad.ReadPSOByGUID(context.Background(), pso.GUID); got.Settings.MinLength != 15 {
+		t.Fatalf("min_length %d after apply, want 15", got.Settings.MinLength)
+	}
+}
+
+func TestDesiredCarriesStaged(t *testing.T) {
+	e, _, ent := installedStaged(t)
+	ctx := context.Background()
+	d, err := DesiredState(ctx, e.cfg, e.ad, e.reg, e.host, 2, "cafe", Options{Staged: []stage.Entry{ent}, Now: stagedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base drift.PSOWant
+	for _, w := range d.PSOs {
+		if w.Role == "baseline" {
+			base = w
+		} else if len(w.Staged) != 0 {
+			t.Fatalf("rotate PSO has staged rows %+v", w.Staged)
+		}
+	}
+	if base.Settings.MinLength != 12 {
+		t.Fatalf("desired min_length %d, want the expected 12", base.Settings.MinLength)
+	}
+	if want := []drift.StagedWant{{Attr: "min_length", Value: "15", Due: ent.Due, ID: ent.ID}}; !slices.Equal(base.Staged, want) {
+		t.Fatalf("staged rows %+v, want %+v", base.Staged, want)
+	}
+	// With no staged entries desired.json is what it was before staging.
+	e.setBaselineMinLength(t, 15)
+	marshal := func(opts Options) []byte {
+		d, err := DesiredState(ctx, e.cfg, e.ad, e.reg, e.host, 2, "cafe", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Written = time.Time{}
+		b, err := d.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	plain := marshal(Options{})
+	if !bytes.Equal(plain, marshal(Options{Staged: nil, Now: stagedAt})) || bytes.Contains(plain, []byte(`"staged"`)) {
+		t.Fatalf("desired.json changed without staged entries:\n%s", plain)
 	}
 }

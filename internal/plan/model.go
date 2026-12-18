@@ -15,6 +15,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
@@ -344,7 +345,14 @@ const pscName = "Password Settings Container"
 
 // psoTarget is a managed PSO by name and DN (planned DN if the plan
 // creates it).
-type psoTarget struct{ Name, DN string }
+type psoTarget struct {
+	Name, DN string
+	// Want is what plan wants the PSO's settings to be: the config's,
+	// with staged settings not yet desired (Options.Staged) left as they
+	// are; Staged are those settings as drift rows.
+	Want   ad.PSOSettings
+	Staged []drift.StagedWant
+}
 
 func (m *model) warn(format string, a ...any) {
 	m.warnings = append(m.warnings, fmt.Sprintf(format, a...))
