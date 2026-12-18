@@ -565,7 +565,7 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 	if strings.TrimSpace(at) == "" {
 		return usagef("--at <time> is required\n%s", stageUsage)
 	}
-	cfg, _, sha, err := stagingConfig(c)
+	cfg, raw, sha, err := stagingConfig(c)
 	if err != nil {
 		return err
 	}
@@ -591,6 +591,9 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 	}
 	reg, err := registry(host)
 	if err != nil {
+		return err
+	}
+	if err := onlyStageableEdits(reg, raw); err != nil {
 		return err
 	}
 	// Planned as apply would: pending entries keep their settings at the
@@ -660,6 +663,34 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 	// The hourly drift check must accept the new values once due.
 	if err := e.desiredForStaged(ctx, adm, reg, host, s.Entries); err != nil {
 		return fmt.Errorf("staged %s, but desired.json was not rewritten (%w): the hourly drift check reports the new values once adhibp-pso writes them, until the next adhibp apply rewrites it", ent.ID, err)
+	}
+	return nil
+}
+
+// stageableKeyRE matches the config keys of the stageable PSO settings.
+var stageableKeyRE = regexp.MustCompile(`^domains\[\d+\]\.policies\.(baseline\.(min_length|history|complexity|max_age|min_age|lockout\.(threshold|duration|window))|rotate\.(max_age|min_age))$`)
+
+// onlyStageableEdits refuses a config that differs from the latest version
+// in a key other than a stageable PSO setting: the staged_pso version the
+// import records holds the whole file, so those edits would be recorded as
+// applied without ever being applied.
+func onlyStageableEdits(reg *plan.ApplyRegistry, raw []byte) error {
+	latest, err := reg.LatestVersion()
+	if err != nil {
+		return fmt.Errorf("no recorded config version (apply the config first): %w", err)
+	}
+	changes, err := config.Diff(latest.Config, raw)
+	if err != nil {
+		return fmt.Errorf("compare with version %d: %w", latest.ID, err)
+	}
+	var other []string
+	for _, ch := range changes {
+		if !stageableKeyRE.MatchString(ch.Path) {
+			other = append(other, ch.Path)
+		}
+	}
+	if len(other) > 0 {
+		return usagef("the config also changes %s since version %d: apply the other edits first (adhibp apply), then stage", strings.Join(other, ", "), latest.ID)
 	}
 	return nil
 }

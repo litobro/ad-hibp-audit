@@ -176,3 +176,22 @@ func TestOverdueStagedEntryWarns(t *testing.T) {
 		t.Fatalf("stage list: exit %d\n%s%s", code, out, h.err.String())
 	}
 }
+
+// I3: stage refuses a config that differs from the latest version in
+// anything but the stageable PSO settings: the staged_pso version would
+// record those edits as applied.
+func TestStageRefusesOtherConfigEdits(t *testing.T) {
+	h := oldPolicyInstalled(t)
+	h.editConfig("grace_days: 14", "grace_days: 21")
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new standard")
+	if code != 2 || !strings.Contains(h.err.String(), "domains[0].audit.grace_days") ||
+		!strings.Contains(h.err.String(), "apply the other edits first (adhibp apply), then stage") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+	// Only the PSO settings differ: staged.
+	h.editConfig("grace_days: 21", "grace_days: 14")
+	if code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new standard"); code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+}

@@ -303,7 +303,8 @@ func TestStageRefusesNonPSOChange(t *testing.T) {
 	h.adm.AddOU(contractors)
 	h.writeStagingConfig(func(o *initOptions) { o.IncludeOUs = []string{staffOU, contractors} })
 	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "x")
-	if code != 2 || !strings.Contains(h.err.String(), "apply it normally first (adhibp apply), then stage") {
+	// Refused by the config check (I3) before the plan check.
+	if code != 2 || !strings.Contains(h.err.String(), "(adhibp apply), then stage") {
 		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
 	}
 	h.nothingStaged()
@@ -312,7 +313,7 @@ func TestStageRefusesNonPSOChange(t *testing.T) {
 	h, _, _ = stageReady(t)
 	h.editConfig("precedence: 20", "precedence: 25")
 	code, out = h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "x")
-	if code != 2 || !strings.Contains(h.err.String(), "apply it normally first (adhibp apply), then stage") {
+	if code != 2 || !strings.Contains(h.err.String(), "(adhibp apply), then stage") {
 		t.Fatalf("precedence: exit %d\n%s%s", code, out, h.err.String())
 	}
 	h.nothingStaged()
