@@ -253,7 +253,8 @@ func grant(right, targetDN, targetName, trustee string) ACESpec {
 // read on each managed PSO and List Contents plus Read Control on the
 // Password Settings Container (sync, for the hourly drift check), and with
 // policies.staging read plus write property on each of
-// ad.StageableAttributes of each managed PSO (pso), nothing else. It is the one
+// ad.StageableAttributes of each managed PSO and List Contents plus Read
+// Control on the Password Settings Container (pso), nothing else. It is the one
 // source for grant, revoke and the desired state. Group and PSO DNs are
 // those the plan found or will create.
 func WantedACEs(m *model) []ACESpec {
@@ -284,6 +285,9 @@ func WantedACEs(m *model) []ACESpec {
 				specs = append(specs, grant(rightWritePSO+a, p.DN, "PSO "+p.Name, m.PSO.SAM))
 			}
 		}
+		// As for the sync gMSA: without List Contents on the container a
+		// hardened domain hides the PSOs from it.
+		specs = append(specs, grant(rightListPSOContainer, ad.PSOContainer(m.DomainDN), pscName, m.PSO.SAM))
 	}
 	return specs
 }

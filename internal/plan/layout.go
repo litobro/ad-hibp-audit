@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -66,10 +67,11 @@ const (
 //     O_APPEND open asks for; never FILE_WRITE_DATA), SYSTEM and
 //     Administrators read;
 //   - events\pso: the PSO gMSA writes, sync and Administrators read (as
-//     events\audit).
+//     events\audit);
+//   - logs\pso: the PSO gMSA writes, Administrators read (as logs\audit).
 //
-// The PSO gMSA gets nothing else: no access to snapshot.json, state\sync or
-// anything else a sync gMSA can write. apply creates the four files with
+// The PSO gMSA also traverses logs. It gets nothing else: no access to
+// snapshot.json, state\sync or anything else a sync gMSA can write. apply creates the four files with
 // valid empty contents, since the PSO gMSA cannot create files.
 const (
 	psoReadSDDL   = "(A;;FR;;;{pso})"
@@ -79,6 +81,7 @@ const (
 	psoDueSDDL    = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sync})"
 	psoResultSDDL = "O:BAD:PAI(A;;FR;;;SY)(A;;FR;;;BA)(A;;0x12019d;;;{pso})"
 	psoEventsSDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{pso})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)"
+	psoLogsSDDL   = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{pso})(A;OICI;0x1200a9;;;BA)"
 )
 
 // Templates of the staged change files' ACLs, for the CLI, which rewrites
@@ -124,15 +127,18 @@ func layout(root string) []PathSpec {
 
 // withStaging returns the layout l of root with the PSO gMSA's entries
 // (policies.staging): its read of adhibp.yaml, its traverse of the root,
-// state and events, state\pso with its files (after state\names.key) and
-// events\pso (after events\audit).
+// state, events and logs, state\pso with its files (after state\names.key),
+// events\pso (after events\audit), logs\pso (after logs\audit), and the
+// sync's relay-pso.cursor among the state\sync service data files.
 func withStaging(root string, l []PathSpec) []PathSpec {
 	j := func(rel string) string { return root + `\` + rel }
 	var withPSO []PathSpec
 	for _, p := range l {
 		switch p.Path {
-		case root, j("state"), j("events"):
+		case root, j("state"), j("events"), j("logs"):
 			p.SDDL += psoTravSDDL
+		case j(`state\sync`):
+			p.Contents = append(slices.Clone(p.Contents), "relay-pso.cursor")
 		case j("adhibp.yaml"):
 			p.SDDL += psoReadSDDL
 			p.Note = "Administrators write, the gMSAs read"
@@ -148,6 +154,8 @@ func withStaging(root string, l []PathSpec) []PathSpec {
 				PathSpec{Path: j(`state\pso\results.jsonl`), Init: InitText, SDDL: psoResultSDDL, Note: "results: the PSO gMSA reads and appends, Administrators read"})
 		case j(`events\audit`):
 			withPSO = append(withPSO, PathSpec{Path: j(`events\pso`), Init: InitDir, SDDL: psoEventsSDDL, Note: "PSO service writes; sync and Administrators read"})
+		case j(`logs\audit`):
+			withPSO = append(withPSO, PathSpec{Path: j(`logs\pso`), Init: InitDir, SDDL: psoLogsSDDL, Note: "PSO service diagnostic log and stop-hang dumps: PSO writes, Administrators read"})
 		}
 	}
 	return withPSO

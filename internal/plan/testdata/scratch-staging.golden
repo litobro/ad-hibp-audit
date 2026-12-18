@@ -1,4 +1,4 @@
-Changes (70; [DA] needs Domain Admin):
+Changes (72; [DA] needs Domain Admin):
   1. create gmsa gmsa-hibp-sync$ [DA]
        in CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com; dNSHostName gmsa-hibp-sync.corp.contoso.com; AES only; may retrieve its password: PWAUDIT01$
   2. create gmsa gmsa-hibp-aud$ [DA]
@@ -52,92 +52,96 @@ Changes (70; [DA] needs Domain Admin):
  26. create path C:\ProgramData\adhibp\spool\cli
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (CLI admin events awaiting syslog: SYSTEM and Administrators only)
  27. create path C:\ProgramData\adhibp\logs
-       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>) (traverse)
+       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<gmsa-hibp-sync$>)(A;;0x1200a9;;;<gmsa-hibp-aud$>)(A;;0x1200a9;;;<gmsa-hibp-pso$>) (traverse)
  28. create path C:\ProgramData\adhibp\logs\sync
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;<gmsa-hibp-sync$>)(A;OICI;0x1200a9;;;BA) (sync diagnostic log and stop-hang dumps: sync writes, Administrators read)
  29. create path C:\ProgramData\adhibp\logs\audit
        folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;<gmsa-hibp-aud$>)(A;OICI;0x1200a9;;;BA) (audit diagnostic log and stop-hang dumps: audit writes, Administrators read)
- 30. create group PSO-Baseline [DA]
+ 30. create path C:\ProgramData\adhibp\logs\pso
+       folder created with its ACL; O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;<gmsa-hibp-pso$>)(A;OICI;0x1200a9;;;BA) (PSO service diagnostic log and stop-hang dumps: PSO writes, Administrators read)
+ 31. create group PSO-Baseline [DA]
        global security group CN=PSO-Baseline,CN=Users,DC=corp,DC=contoso,DC=com
- 31. create group PSO-Rotate [DA]
+ 32. create group PSO-Rotate [DA]
        global security group CN=PSO-Rotate,CN=Users,DC=corp,DC=contoso,DC=com
- 32. register ou OU=Staff,DC=corp,DC=contoso,DC=com
+ 33. register ou OU=Staff,DC=corp,DC=contoso,DC=com
        record objectGUID 000003a0-0000-0000-0000-000000000000 (no directory change)
- 33. create pso PSO-Baseline [DA]
+ 34. create pso PSO-Baseline [DA]
        precedence 20, min length 15, complexity false, history 24, max age never, min age 0, lockout 10 / 15m / 15m, reversible false; applies to PSO-Baseline
- 34. create pso PSO-Rotate [DA]
+ 35. create pso PSO-Rotate [DA]
        precedence 10, min length 15, complexity false, history 24, max age 14d, min age 0, lockout 10 / 15m / 15m, reversible false; applies to PSO-Rotate
- 35. grant ace domain head [DA]
-       DS-Replication-Get-Changes to gmsa-hibp-aud$ (OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
  36. grant ace domain head [DA]
+       DS-Replication-Get-Changes to gmsa-hibp-aud$ (OA;;CR;1131f6aa-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
+ 37. grant ace domain head [DA]
        DS-Replication-Get-Changes-All to gmsa-hibp-aud$ (OA;;CR;1131f6ad-9c07-11d1-f79f-00c04fc2dcd2;;<gmsa-hibp-aud$>)
- 37. grant ace group PSO-Baseline
+ 38. grant ace group PSO-Baseline
        write member to gmsa-hibp-sync$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-sync$>)
- 38. grant ace group PSO-Rotate
+ 39. grant ace group PSO-Rotate
        write member to gmsa-hibp-aud$ (OA;;WP;bf9679c0-0de6-11d0-a285-00aa003049e2;;<gmsa-hibp-aud$>)
- 39. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
-       write pwdLastSet on descendant users to gmsa-hibp-aud$ (OA;CIIO;WP;bf967a0a-0de6-11d0-a285-00aa003049e2;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
  40. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
+       write pwdLastSet on descendant users to gmsa-hibp-aud$ (OA;CIIO;WP;bf967a0a-0de6-11d0-a285-00aa003049e2;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
+ 41. grant ace OU=Staff,DC=corp,DC=contoso,DC=com
        reset password on descendant users to gmsa-hibp-aud$ (OA;CIIO;CR;00299570-246d-11d0-a768-00aa006e0529;bf967aba-0de6-11d0-a285-00aa003049e2;<gmsa-hibp-aud$>)
- 41. grant ace PSO PSO-Baseline
+ 42. grant ace PSO PSO-Baseline
        read PSO to gmsa-hibp-sync$ (A;;0x20094;;;<gmsa-hibp-sync$>)
- 42. grant ace PSO PSO-Rotate
+ 43. grant ace PSO PSO-Rotate
        read PSO to gmsa-hibp-sync$ (A;;0x20094;;;<gmsa-hibp-sync$>)
- 43. grant ace Password Settings Container [DA]
+ 44. grant ace Password Settings Container [DA]
        list PSO container to gmsa-hibp-sync$ (A;;0x20004;;;<gmsa-hibp-sync$>)
- 44. grant ace PSO PSO-Baseline
-       read PSO settings to gmsa-hibp-pso$ (A;;0x20094;;;<gmsa-hibp-pso$>)
  45. grant ace PSO PSO-Baseline
-       write PSO msDS-MinimumPasswordLength to gmsa-hibp-pso$ (OA;;WP;b21b3439-4c3a-441c-bb5f-08f20e9b315e;;<gmsa-hibp-pso$>)
- 46. grant ace PSO PSO-Baseline
-       write PSO msDS-PasswordHistoryLength to gmsa-hibp-pso$ (OA;;WP;fed81bb7-768c-4c2f-9641-2245de34794d;;<gmsa-hibp-pso$>)
- 47. grant ace PSO PSO-Baseline
-       write PSO msDS-PasswordComplexityEnabled to gmsa-hibp-pso$ (OA;;WP;db68054b-c9c3-4bf0-b15b-0fb52552a610;;<gmsa-hibp-pso$>)
- 48. grant ace PSO PSO-Baseline
-       write PSO msDS-MaximumPasswordAge to gmsa-hibp-pso$ (OA;;WP;fdd337f5-4999-4fce-b252-8ff9c9b43875;;<gmsa-hibp-pso$>)
- 49. grant ace PSO PSO-Baseline
-       write PSO msDS-MinimumPasswordAge to gmsa-hibp-pso$ (OA;;WP;2a74f878-4d9c-49f9-97b3-6767d1cbd9a3;;<gmsa-hibp-pso$>)
- 50. grant ace PSO PSO-Baseline
-       write PSO msDS-LockoutThreshold to gmsa-hibp-pso$ (OA;;WP;b8c8c35e-4a19-4a95-99d0-69fe4446286f;;<gmsa-hibp-pso$>)
- 51. grant ace PSO PSO-Baseline
-       write PSO msDS-LockoutDuration to gmsa-hibp-pso$ (OA;;WP;421f889a-472e-4fe4-8eb9-e1d0bc6071b2;;<gmsa-hibp-pso$>)
- 52. grant ace PSO PSO-Baseline
-       write PSO msDS-LockoutObservationWindow to gmsa-hibp-pso$ (OA;;WP;b05bda89-76af-468a-b892-1be55558ecc8;;<gmsa-hibp-pso$>)
- 53. grant ace PSO PSO-Rotate
        read PSO settings to gmsa-hibp-pso$ (A;;0x20094;;;<gmsa-hibp-pso$>)
- 54. grant ace PSO PSO-Rotate
+ 46. grant ace PSO PSO-Baseline
        write PSO msDS-MinimumPasswordLength to gmsa-hibp-pso$ (OA;;WP;b21b3439-4c3a-441c-bb5f-08f20e9b315e;;<gmsa-hibp-pso$>)
- 55. grant ace PSO PSO-Rotate
+ 47. grant ace PSO PSO-Baseline
        write PSO msDS-PasswordHistoryLength to gmsa-hibp-pso$ (OA;;WP;fed81bb7-768c-4c2f-9641-2245de34794d;;<gmsa-hibp-pso$>)
- 56. grant ace PSO PSO-Rotate
+ 48. grant ace PSO PSO-Baseline
        write PSO msDS-PasswordComplexityEnabled to gmsa-hibp-pso$ (OA;;WP;db68054b-c9c3-4bf0-b15b-0fb52552a610;;<gmsa-hibp-pso$>)
- 57. grant ace PSO PSO-Rotate
+ 49. grant ace PSO PSO-Baseline
        write PSO msDS-MaximumPasswordAge to gmsa-hibp-pso$ (OA;;WP;fdd337f5-4999-4fce-b252-8ff9c9b43875;;<gmsa-hibp-pso$>)
- 58. grant ace PSO PSO-Rotate
+ 50. grant ace PSO PSO-Baseline
        write PSO msDS-MinimumPasswordAge to gmsa-hibp-pso$ (OA;;WP;2a74f878-4d9c-49f9-97b3-6767d1cbd9a3;;<gmsa-hibp-pso$>)
- 59. grant ace PSO PSO-Rotate
+ 51. grant ace PSO PSO-Baseline
        write PSO msDS-LockoutThreshold to gmsa-hibp-pso$ (OA;;WP;b8c8c35e-4a19-4a95-99d0-69fe4446286f;;<gmsa-hibp-pso$>)
- 60. grant ace PSO PSO-Rotate
+ 52. grant ace PSO PSO-Baseline
        write PSO msDS-LockoutDuration to gmsa-hibp-pso$ (OA;;WP;421f889a-472e-4fe4-8eb9-e1d0bc6071b2;;<gmsa-hibp-pso$>)
- 61. grant ace PSO PSO-Rotate
+ 53. grant ace PSO PSO-Baseline
        write PSO msDS-LockoutObservationWindow to gmsa-hibp-pso$ (OA;;WP;b05bda89-76af-468a-b892-1be55558ecc8;;<gmsa-hibp-pso$>)
- 62. create eventlog Application/adhibp
+ 54. grant ace PSO PSO-Rotate
+       read PSO settings to gmsa-hibp-pso$ (A;;0x20094;;;<gmsa-hibp-pso$>)
+ 55. grant ace PSO PSO-Rotate
+       write PSO msDS-MinimumPasswordLength to gmsa-hibp-pso$ (OA;;WP;b21b3439-4c3a-441c-bb5f-08f20e9b315e;;<gmsa-hibp-pso$>)
+ 56. grant ace PSO PSO-Rotate
+       write PSO msDS-PasswordHistoryLength to gmsa-hibp-pso$ (OA;;WP;fed81bb7-768c-4c2f-9641-2245de34794d;;<gmsa-hibp-pso$>)
+ 57. grant ace PSO PSO-Rotate
+       write PSO msDS-PasswordComplexityEnabled to gmsa-hibp-pso$ (OA;;WP;db68054b-c9c3-4bf0-b15b-0fb52552a610;;<gmsa-hibp-pso$>)
+ 58. grant ace PSO PSO-Rotate
+       write PSO msDS-MaximumPasswordAge to gmsa-hibp-pso$ (OA;;WP;fdd337f5-4999-4fce-b252-8ff9c9b43875;;<gmsa-hibp-pso$>)
+ 59. grant ace PSO PSO-Rotate
+       write PSO msDS-MinimumPasswordAge to gmsa-hibp-pso$ (OA;;WP;2a74f878-4d9c-49f9-97b3-6767d1cbd9a3;;<gmsa-hibp-pso$>)
+ 60. grant ace PSO PSO-Rotate
+       write PSO msDS-LockoutThreshold to gmsa-hibp-pso$ (OA;;WP;b8c8c35e-4a19-4a95-99d0-69fe4446286f;;<gmsa-hibp-pso$>)
+ 61. grant ace PSO PSO-Rotate
+       write PSO msDS-LockoutDuration to gmsa-hibp-pso$ (OA;;WP;421f889a-472e-4fe4-8eb9-e1d0bc6071b2;;<gmsa-hibp-pso$>)
+ 62. grant ace PSO PSO-Rotate
+       write PSO msDS-LockoutObservationWindow to gmsa-hibp-pso$ (OA;;WP;b05bda89-76af-468a-b892-1be55558ecc8;;<gmsa-hibp-pso$>)
+ 63. grant ace Password Settings Container [DA]
+       list PSO container to gmsa-hibp-pso$ (A;;0x20004;;;<gmsa-hibp-pso$>)
+ 64. create eventlog Application/adhibp
        register the Event Log source
- 63. create eventlog adhibp-Operational
+ 65. create eventlog adhibp-Operational
        register the Event Log adhibp-Operational with source adhibp-op
- 64. create eventlog adhibp-Admin
+ 66. create eventlog adhibp-Admin
        register the Event Log adhibp-Admin with source adhibp-admin
- 65. grant logon-right gmsa-hibp-sync$
+ 67. grant logon-right gmsa-hibp-sync$
        Log on as a service (SeServiceLogonRight), local policy
- 66. grant logon-right gmsa-hibp-aud$
+ 68. grant logon-right gmsa-hibp-aud$
        Log on as a service (SeServiceLogonRight), local policy
- 67. grant logon-right gmsa-hibp-pso$
+ 69. grant logon-right gmsa-hibp-pso$
        Log on as a service (SeServiceLogonRight), local policy
- 68. create service adhibp-sync
+ 70. create service adhibp-sync
        start auto-delayed; account CORP\gmsa-hibp-sync$; command "C:\Program Files\adhibp\adhibp.exe" service sync --status-group S-1-5-21-1000-2000-3000-1102; recovery restart 1m, restart 5m, restart 15m (reset 1d)
- 69. create service adhibp-audit
+ 71. create service adhibp-audit
        start demand; account CORP\gmsa-hibp-aud$; command "C:\Program Files\adhibp\adhibp.exe" service audit; recovery restart 1m, restart 5m, restart 15m (reset 1d); sddl D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;<gmsa-hibp-sync$>)
- 70. create service adhibp-pso
+ 72. create service adhibp-pso
        start demand; account CORP\gmsa-hibp-pso$; command "C:\Program Files\adhibp\adhibp.exe" service pso; recovery restart 1m, restart 5m, restart 15m (reset 1d); sddl D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;<gmsa-hibp-sync$>)
 
 Warnings (2):

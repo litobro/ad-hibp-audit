@@ -133,6 +133,7 @@ func TestPlanStagingOn(t *testing.T) {
 		root + `\state\pso\due.json`:      "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sync})",
 		root + `\state\pso\results.jsonl`: "O:BAD:PAI(A;;FR;;;SY)(A;;FR;;;BA)(A;;0x12019d;;;{pso})",
 		root + `\events\pso`:              "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{pso})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)",
+		root + `\logs\pso`:                "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{pso})(A;OICI;0x1200a9;;;BA)",
 	}
 	for path, sddl := range wantPaths {
 		c := find(p, "path", "create", path)
@@ -149,7 +150,7 @@ func TestPlanStagingOn(t *testing.T) {
 	if s := sddlOf[root+`\adhibp.yaml`]; !strings.Contains(s, "(A;;FR;;;{pso})") {
 		t.Errorf("adhibp.yaml %s: the PSO gMSA cannot read it", s)
 	}
-	for _, f := range []string{root, root + `\state`, root + `\events`} {
+	for _, f := range []string{root, root + `\state`, root + `\events`, root + `\logs`} {
 		if s := sddlOf[f]; !strings.Contains(s, "(A;;0x1200a9;;;{pso})") {
 			t.Errorf("%s %s: the PSO gMSA cannot traverse it", f, s)
 		}
@@ -159,7 +160,7 @@ func TestPlanStagingOn(t *testing.T) {
 			continue
 		}
 		switch path {
-		case root + `\adhibp.yaml`, root, root + `\state`, root + `\events`:
+		case root + `\adhibp.yaml`, root, root + `\state`, root + `\events`, root + `\logs`:
 			if n := strings.Count(s, "{pso}"); n != 1 {
 				t.Errorf("%s: %d {pso} entries: %s", path, n, s)
 			}
@@ -208,26 +209,39 @@ func TestPSOGMSAHasNoOtherRights(t *testing.T) {
 	for _, g := range stageableGUIDs {
 		allowed[g] = true
 	}
-	n := 0
+	// Exactly: on each managed PSO read and the eight attribute writes, and
+	// List Contents plus Read Control on the Password Settings Container.
+	psc := dnKey(ad.PSOContainer(domainDN))
+	n, list := 0, 0
 	for _, a := range WantedACEs(m) {
 		if !strings.EqualFold(a.Trustee, psoSAM) {
 			continue
 		}
-		n++
-		if !psoDNs[dnKey(a.TargetDN)] {
-			t.Errorf("PSO gMSA ACE on %s: %+v", a.TargetDN, a)
-		}
 		if a.InheritUsers {
 			t.Errorf("inherited PSO gMSA ACE %+v", a)
 		}
+		switch dnKey(a.TargetDN) {
+		case psc:
+			list++
+			if a.Mask != ad.RightDSListChildren|ad.RightReadControl || a.ObjectType != (ad.GUID{}) {
+				t.Errorf("PSO gMSA ACE on the container: mask %#x object type %s", a.Mask, a.ObjectType)
+			}
+			continue
+		default:
+			if !psoDNs[dnKey(a.TargetDN)] {
+				t.Errorf("PSO gMSA ACE on %s: %+v", a.TargetDN, a)
+				continue
+			}
+		}
+		n++
 		read := a.Mask == ad.RightGenericRead && a.ObjectType == (ad.GUID{})
 		write := a.Mask == ad.RightDSWriteProperty && allowed[a.ObjectType]
 		if !read && !write {
 			t.Errorf("PSO gMSA ACE with mask %#x object type %s", a.Mask, a.ObjectType)
 		}
 	}
-	if n != 18 {
-		t.Fatalf("%d PSO gMSA ACEs, want 18 (9 per PSO)", n)
+	if n != 18 || list != 1 {
+		t.Fatalf("%d PSO gMSA ACEs on the PSOs (want 18, 9 per PSO), %d on the container (want 1)", n, list)
 	}
 	// No other identity is granted anything on the attribute GUIDs.
 	for _, a := range WantedACEs(m) {
@@ -356,15 +370,15 @@ func TestStagingTurnedOffRevokes(t *testing.T) {
 					t.Errorf("staging off, yet %s %s %s", c.Action, c.Kind, c.Target)
 				}
 			}
-			if revokes["PSO PSO-Baseline"] != 9 || revokes["PSO PSO-Rotate"] != 9 || len(revokes) != 2 {
-				t.Fatalf("revokes %v, want 9 on each PSO", revokes)
+			if revokes["PSO PSO-Baseline"] != 9 || revokes["PSO PSO-Rotate"] != 9 || revokes[ad.PSOContainer(domainDN)] != 1 || len(revokes) != 3 {
+				t.Fatalf("revokes %v, want 9 on each PSO and 1 on the container", revokes)
 			}
 			if err := e.apply(t, p); err != nil {
 				t.Fatalf("Apply: %v", err)
 			}
 			ctx := context.Background()
 			pso, _ := e.ad.FindGMSA(ctx, psoSAM)
-			for _, dn := range []string{"CN=PSO-Baseline," + ad.PSOContainer(domainDN), "CN=PSO-Rotate," + ad.PSOContainer(domainDN)} {
+			for _, dn := range []string{"CN=PSO-Baseline," + ad.PSOContainer(domainDN), "CN=PSO-Rotate," + ad.PSOContainer(domainDN), ad.PSOContainer(domainDN)} {
 				sd, _ := e.ad.ReadSD(ctx, dn)
 				for _, a := range sd.DACL.ACEs {
 					if a.SID == pso.SID {
@@ -405,8 +419,8 @@ func TestUninstallListsPSO(t *testing.T) {
 			aces++
 		}
 	}
-	if aces != 18 {
-		t.Fatalf("uninstall lists %d PSO gMSA ACEs, want 18", aces)
+	if aces != 19 {
+		t.Fatalf("uninstall lists %d PSO gMSA ACEs, want 19", aces)
 	}
 }
 
@@ -459,5 +473,66 @@ func TestDesiredStateStaging(t *testing.T) {
 	e2 := installed(t)
 	if d2 := e2.desired(t); d2.PSOSID != "" {
 		t.Fatalf("staging off: PSO SID %q", d2.PSOSID)
+	}
+}
+
+func TestStagingLayoutExtras(t *testing.T) {
+	root := `C:\R`
+	base, l := layout(root), withStaging(root, layout(root))
+	contents := func(l []PathSpec) []string {
+		i := slices.IndexFunc(l, func(p PathSpec) bool { return p.Path == root+`\state\sync` })
+		return l[i].Contents
+	}
+	if !slices.Contains(contents(l), "relay-pso.cursor") {
+		t.Errorf("staging: state\\sync contents %v", contents(l))
+	}
+	if slices.Contains(contents(base), "relay-pso.cursor") {
+		t.Errorf("staging off: state\\sync contents %v", contents(base))
+	}
+	i := slices.IndexFunc(l, func(p PathSpec) bool { return p.Path == root+`\logs\pso` })
+	if i < 0 || l[i].Init != InitDir || slices.IndexFunc(l, func(p PathSpec) bool { return p.Path == root+`\logs` }) > i {
+		t.Errorf("logs\\pso missing or before its parent")
+	}
+}
+
+// apply creates the staged change files only when they are missing: an
+// existing file keeps its contents, even when its ACL is set again.
+func TestStagingFilesCreateOnly(t *testing.T) {
+	e := newStagingEnv(t)
+	withApplyDB(t, e)
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatal(err)
+	}
+	root := e.host.Root()
+	files := map[string][]byte{
+		"staged.json":   []byte(`{"version":1,"entries":[{"id":"s20270101T000000-abcd"}]}` + "\n"),
+		"due.json":      []byte(`{"version":1,"due":["2027-01-01T00:00:00Z"]}` + "\n"),
+		"pause.json":    []byte(`{"until":"2027-01-01T00:00:00Z"}` + "\n"),
+		"results.jsonl": []byte(`{"id":"s1","outcome":"applied"}` + "\n"),
+	}
+	for f, b := range files {
+		p := e.host.Paths[root+`\state\pso\`+f]
+		p.Data = b
+		p.SDDL = "O:BAD:PAI(A;;FA;;;BA)" // drifted ACL: plan sets it again
+		e.host.Paths[root+`\state\pso\`+f] = p
+	}
+	p := e.build(t)
+	for f := range files {
+		c := find(p, "path", "set-acl", root+`\state\pso\`+f)
+		if c == nil || c.Op.Regenerate {
+			t.Fatalf("%s: change %+v", f, c)
+		}
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	for f, b := range files {
+		got := e.host.Paths[root+`\state\pso\`+f]
+		if !bytes.Equal(got.Data, b) || got.SDDL == "O:BAD:PAI(A;;FA;;;BA)" {
+			t.Errorf("%s after apply: %+v", f, got)
+		}
+	}
+	if again := e.build(t); len(again.Changes) != 0 {
+		t.Fatalf("plan after apply: %+v", again.Changes)
 	}
 }
