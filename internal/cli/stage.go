@@ -296,6 +296,26 @@ func stageChanges(ctx context.Context, cfg *config.Config, adm ad.Admin, p *plan
 		}
 		updates = append(updates, ch)
 	}
+	baseline, rotate := cfg.Domain().ResolvedPolicies()
+	// plan keeps a pending entry's settings at their expected values, so a
+	// config value that differs from the entry's new one is no change here:
+	// refuse it rather than stage the rest and leave that edit unapplied.
+	yaml := map[string]ad.PSOSettings{"baseline": configPSOSettings(baseline), "rotate": configPSOSettings(rotate)}
+	for _, en := range staged {
+		for _, pc := range en.PSOs {
+			y, ok := yaml[pc.Role]
+			if !ok {
+				continue
+			}
+			for _, a := range pc.Attrs {
+				if !stage.SameValue(a, pc.New, y) {
+					f := stage.Field(a)
+					return nil, usagef("staged change %s already sets %s to %s, the config now says %s: cancel it first (adhibp stage cancel %s)",
+						en.ID, f, drift.FormatPSOValue(f, pc.New), drift.FormatPSOValue(f, y), en.ID)
+				}
+			}
+		}
+	}
 	if len(updates) == 0 {
 		return nil, usagef("no PSO settings change to stage: edit the PSO settings in the config first")
 	}
@@ -303,7 +323,6 @@ func stageChanges(ctx context.Context, cfg *config.Config, adm ad.Admin, p *plan
 	if err != nil {
 		return nil, fmt.Errorf("list PSOs: %w", err)
 	}
-	baseline, rotate := cfg.Domain().ResolvedPolicies()
 	var out []stage.PSOChange
 	for _, ch := range updates {
 		var live *ad.PSOInfo
@@ -353,6 +372,13 @@ func stageChanges(ctx context.Context, cfg *config.Config, adm ad.Admin, p *plan
 		return nil, usagef("no PSO settings change to stage: edit the PSO settings in the config first")
 	}
 	return out, nil
+}
+
+// configPSOSettings is the settings a resolved config PSO asks for.
+func configPSOSettings(p config.PSO) ad.PSOSettings {
+	return ad.PSOSettings{Precedence: p.Precedence, MinLength: p.MinLength, History: p.History, Complexity: p.Complexity,
+		MaxAge: p.MaxAge.Std(), MinAge: p.MinAge.Std(), LockoutThreshold: p.Lockout.Threshold,
+		LockoutDuration: p.Lockout.Duration.Std(), LockoutWindow: p.Lockout.Window.Std()}
 }
 
 // stageList prints the pending staged changes.

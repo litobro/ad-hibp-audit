@@ -215,6 +215,57 @@ func TestStageWeakenWithFlag(t *testing.T) {
 	if p := h.psoByGUID(base.GUID); p.Settings.MinLength != 12 || !p.Settings.Complexity {
 		t.Fatalf("baseline PSO changed: %+v", p.Settings)
 	}
+	// With the entry on disk, plan wants the expected values: no PSO update.
+	h.writeStaged(s.Entries...)
+	code, out = h.cmdOut(runPlan)
+	if code != 0 || strings.Contains(out, "update pso") || !strings.Contains(out, "staged  pso "+base.Name) {
+		t.Fatalf("plan after stage: exit %d\n%s%s", code, out, h.err.String())
+	}
+}
+
+func TestStageRefusesConfigDifferingFromPending(t *testing.T) {
+	h, base, _ := stageReady(t)
+	// A pending entry stages the baseline's min_length 12 → 15; nothing has
+	// drifted (expected = live). The config now says 16 and complexity off.
+	ent := stage.Entry{ID: "s20261204T110000-ab12", Due: h.now.Add(72 * time.Hour), Created: h.now.Add(-time.Hour),
+		Caller: `CORP\alice`, Reason: "earlier", PSOs: []stage.PSOChange{{
+			Role: "baseline", GUID: hex.EncodeToString(base.GUID[:]), Name: base.Name, DN: base.DN,
+			Attrs:    []string{"msDS-MinimumPasswordLength"},
+			Expected: ad.PSOSettings{MinLength: 12}, New: ad.PSOSettings{MinLength: 15}}}}
+	h.writeStaged(ent)
+	h.editConfig("min_length: 15", "min_length: 16")
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "x")
+	want := "staged change " + ent.ID + " already sets min_length to 15, the config now says 16: cancel it first (adhibp stage cancel " + ent.ID + ")"
+	if code != 2 || !strings.Contains(h.err.String(), want) {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+
+	// The config equal to the pending value and nothing else to change:
+	// nothing to stage.
+	h.editConfig("min_length: 16", "min_length: 15")
+	for _, p := range h.allPSOs() {
+		p.Settings.Complexity = false
+		if p.GUID != base.GUID {
+			p.Settings.MinLength = 15
+		}
+		h.adm.SetPSO(p.GUID, p)
+	}
+	code, out = h.cmdOut(runStage, "--at", stageAt, "-m", "x")
+	if code != 2 || !strings.Contains(h.err.String(), "no PSO settings change to stage") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+}
+
+func (h *harness) allPSOs() []ad.PSOInfo {
+	h.t.Helper()
+	d, _ := h.desired()
+	var ps []ad.PSOInfo
+	for _, w := range d.PSOs {
+		ps = append(ps, h.psoByGUID(w.GUID))
+	}
+	return ps
 }
 
 func TestStageStrengthen(t *testing.T) {
