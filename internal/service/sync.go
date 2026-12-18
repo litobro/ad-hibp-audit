@@ -277,7 +277,12 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 		s.logf("sync: record run: %v", err)
 	}
 
-	if res.RecheckNeeded {
+	paused := snapErr == nil && snap != nil && snap.Paused(s.Now())
+	if res.RecheckNeeded && paused {
+		// A re-check would only report outcome=paused, and the account
+		// stays flagged, so every tick would start another: wait.
+		s.logf("sync: re-check needed; waiting for the pause to end")
+	} else if res.RecheckNeeded {
 		if AuditWindow(dom, s.Loc).Contains(s.Now()) {
 			if err := s.startAudit("recheck"); err != nil && !errors.Is(err, ErrSkipped) {
 				s.logf("sync: start re-check: %v", err)
