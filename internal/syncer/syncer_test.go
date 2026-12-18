@@ -154,7 +154,7 @@ func (e *env) user(sam, parent string, enabled bool) ad.GUID {
 
 func (e *env) run(t *testing.T, dry bool) (Result, error) {
 	t.Helper()
-	return Run(context.Background(), e.d, e.dom, e.reg, e.led, e.bus, dry)
+	return Run(context.Background(), e.d, e.dom, e.reg, e.led, e.bus, dry, false)
 }
 
 func (e *env) members(t *testing.T) map[ad.GUID]bool {
@@ -775,7 +775,7 @@ func TestSyncSkipsUnreadableUsersInDomainWideRead(t *testing.T) {
 	e.f.AddMember(groupDN, other)
 	// An unreadable object that is NOT a member of the group.
 	sd := &skipDir{dir: e.d, skipped: []ad.Skipped{{DN: "CN=hidden-kerberos,CN=Users,DC=corp,DC=contoso,DC=com", GUID: ug(900), HasGUID: true}}}
-	res, err := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
+	res, err := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +799,7 @@ func TestSyncAbortsWhenAnUnreadableUserIsAMember(t *testing.T) {
 	hidden := ug(900)
 	e.f.AddMember(groupDN, hidden)
 	sd := &skipDir{dir: e.d, skipped: []ad.Skipped{{DN: "CN=hidden,OU=Staff,DC=corp,DC=contoso,DC=com", GUID: hidden, HasGUID: true}}}
-	res, _ := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
+	res, _ := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false, false)
 	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError {
 		t.Fatalf("group result %+v, want ldap_error abort", gr)
 	}
@@ -810,9 +810,31 @@ func TestSyncAbortsWhenAnUnreadableUserHasNoGUID(t *testing.T) {
 	e := newEnv(t)
 	e.user("alice", staffOU, true)
 	sd := &skipDir{dir: e.d, skipped: []ad.Skipped{{DN: "CN=x,DC=corp,DC=contoso,DC=com"}}}
-	res, _ := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false)
+	res, _ := Run(context.Background(), sd, e.dom, e.reg, e.led, e.bus, false, false)
 	if gr := res.PerGroup[groupCN]; gr.Aborted != ReasonLDAPError {
 		t.Fatalf("group result %+v, want ldap_error abort", gr)
 	}
 	noWrites(t, e.f)
+}
+
+// TestSyncSummaryPausedField: 1600 carries paused=true|false; a paused run is
+// dry and writes nothing.
+func TestSyncSummaryPausedField(t *testing.T) {
+	e := newEnv(t)
+	if _, err := Run(context.Background(), e.d, e.dom, e.reg, e.led, e.bus, true, true); err != nil {
+		t.Fatal(err)
+	}
+	noWrites(t, e.f)
+	sum := e.bus.byID(events.EvSyncSummary)
+	if len(sum) != 1 || sum[0].Fields["paused"] != "true" || sum[0].Fields["dry_run"] != "true" {
+		t.Fatalf("paused 1600: %+v", sum)
+	}
+	e = newEnv(t)
+	if _, err := e.run(t, false); err != nil {
+		t.Fatal(err)
+	}
+	sum = e.bus.byID(events.EvSyncSummary)
+	if len(sum) != 1 || sum[0].Fields["paused"] != "false" {
+		t.Fatalf("normal 1600: %+v", sum)
+	}
 }

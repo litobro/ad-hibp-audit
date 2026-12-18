@@ -17,7 +17,7 @@ type Finding struct {
 	// Key is Kind + "|" + Object + "|" + Attribute, plus "|" + the ACE
 	// SDDL for ace, extra ace and guard rows: a stable id across checks.
 	Key       string
-	Kind      string // pso | group | ace | gmsa | service | path | logon-right | eventsource
+	Kind      string // pso | group | ace | gmsa | service | path | logon-right | eventsource | eventchannel
 	Adoptable bool   // only PSO setting rows and precedence
 	Hourly    bool   // the sync identity can check it
 }

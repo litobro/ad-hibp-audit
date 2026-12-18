@@ -409,7 +409,7 @@ var revertFindingKinds = map[string][]string{
 	"service":     {"service"},
 	"path":        {"path"},
 	"logon-right": {"logon-right"},
-	"eventlog":    {"eventsource"},
+	"eventlog":    {"eventsource", "eventchannel"},
 }
 
 // revertBookkeeping are the change actions that only record or forget a

@@ -10,6 +10,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -80,7 +81,8 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		return drift.Desired{}, nil, fmt.Errorf("plan: domain SID: %w", err)
 	}
 	out := drift.Desired{Format: drift.FormatVersion, Version: version, ConfigSHA256: cfgSHA, Written: time.Now().UTC(),
-		SyncSID: syncSID, AuditSID: auditSID, DomainAdminsSID: domSID + "-512", EventSource: EventSourceName}
+		SyncSID: syncSID, AuditSID: auditSID, DomainAdminsSID: domSID + "-512", EventSource: EventSourceName,
+		EventChannels: []string{outputs.LogOperational, outputs.LogAdmin}}
 
 	guids := map[string]ad.GUID{} // dnKey → objectGUID
 	guidOf := func(dn string) (ad.GUID, error) {

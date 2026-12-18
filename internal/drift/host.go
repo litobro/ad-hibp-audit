@@ -79,6 +79,18 @@ func (c *comparer) hostRows(h HostReader, adminRows bool) {
 			c.addHost(Finding{Object: c.want.EventSource, Attribute: "exists", Expected: "present", Found: "missing", Kind: "eventsource"}, false)
 		}
 	}
+	for _, ch := range c.want.EventChannels {
+		if !c.alive() {
+			return
+		}
+		ok, err := h.EventChannelExists(ch)
+		switch {
+		case err != nil:
+			c.hostErr("eventchannel "+ch+" exists", err)
+		case !ok:
+			c.addHost(Finding{Object: ch, Attribute: "exists", Expected: "present", Found: "missing", Kind: "eventchannel"}, false)
+		}
+	}
 }
 
 func (c *comparer) service(h HostReader, w ServiceWant, adminRows bool) {
@@ -190,6 +202,7 @@ type FakeHostReader struct {
 	Paths    map[string]string
 	Rights   map[string]bool
 	Sources  map[string]bool
+	Channels map[string]bool
 	Err      map[string]error
 }
 
@@ -227,6 +240,13 @@ func (f *FakeHostReader) EventSourceExists(name string) (bool, error) {
 		return false, err
 	}
 	return f.Sources[name], nil
+}
+
+func (f *FakeHostReader) EventChannelExists(name string) (bool, error) {
+	if err := f.Err[name]; err != nil {
+		return false, err
+	}
+	return f.Channels[name], nil
 }
 
 // hasFlag reports whether the SDDL ACE flags field holds the two-character

@@ -20,6 +20,10 @@ const (
 	OpUser      = "user"
 	OpSecretSet = "secret-set"
 	OpRunJob    = "run-job"
+	// OpFlags and OpDrift are read-only, like OpStatus and OpUser: they go to
+	// every caller the pipe admits and emit no event.
+	OpFlags = "flags"
+	OpDrift = "drift"
 )
 
 // SecretSMTP is the only secret name secret-set accepts.
@@ -61,6 +65,49 @@ type Response struct {
 	Error  string      `json:"error,omitempty"`
 	Status *Status     `json:"status,omitempty"`
 	User   *UserStatus `json:"user,omitempty"`
+	// Flags answers OpFlags, newest flag first. FlagsTruncated counts the
+	// oldest rows left out so the response fits MaxMessage.
+	Flags          []FlagRow  `json:"flags,omitempty"`
+	FlagsTruncated int        `json:"flags_truncated,omitempty"`
+	Drift          *DriftView `json:"drift,omitempty"`
+}
+
+// FlagRow is one open flag, from the audit snapshot.
+type FlagRow struct {
+	User      string    `json:"user"`
+	Status    string    `json:"status"`
+	FlaggedAt time.Time `json:"flagged_at"`
+	Deadline  time.Time `json:"deadline"`
+	Offences  int       `json:"offences"`
+}
+
+// DriftView is the answer to OpDrift. Truncated counts the open findings
+// left out so the response fits MaxMessage.
+type DriftView struct {
+	CheckedAt time.Time  `json:"checked_at,omitzero"`
+	Version   int64      `json:"version"`
+	Problem   string     `json:"problem,omitempty"`
+	Open      []DriftRow `json:"open"`
+	Truncated int        `json:"truncated,omitempty"`
+	// Redacted says Expected and Found were blanked on every row: the
+	// caller is not an administrator (ruling R4).
+	Redacted bool `json:"redacted,omitempty"`
+}
+
+// DriftRow is one open drift finding.
+type DriftRow struct {
+	Object    string    `json:"object"`
+	Attribute string    `json:"attribute"`
+	Expected  string    `json:"expected"`
+	Found     string    `json:"found"`
+	FirstSeen time.Time `json:"first_seen"`
+}
+
+// DriftSummary is the drift line of Status.
+type DriftSummary struct {
+	Open      int       `json:"open"`
+	CheckedAt time.Time `json:"checked_at,omitzero"`
+	Problem   string    `json:"problem,omitempty"`
 }
 
 // JobStatus is the live state of one scheduled job.
@@ -95,6 +142,18 @@ type Status struct {
 	CleanRuns    *int         `json:"clean_runs,omitempty"`
 	LastNightly  time.Time    `json:"last_nightly,omitzero"`
 	Errors       []string     `json:"errors,omitempty"`
+	// Pause is the active pause of the nightly pipeline, from the snapshot.
+	Pause *PauseInfo `json:"pause,omitempty"`
+	// Drift summarises drift.json; nil if it could not be read.
+	Drift *DriftSummary `json:"drift,omitempty"`
+}
+
+// PauseInfo describes an active pause.
+type PauseInfo struct {
+	Since  time.Time `json:"since"`
+	Until  time.Time `json:"until"`
+	By     string    `json:"by"`
+	Reason string    `json:"reason"`
 }
 
 // UserStatus is the answer to OpUser.
@@ -162,6 +221,8 @@ func ReadMessage(r io.Reader, v any) error {
 type Handler struct {
 	Status    func(ctx context.Context) Status
 	User      func(ctx context.Context, sam string) (UserStatus, error)
+	Flags     func(ctx context.Context) ([]FlagRow, error)
+	Drift     func(ctx context.Context) (DriftView, error)
 	SetSecret func(caller Caller, name, value, reason string) error
 	// RunJob starts a job under the service's own identity and returns once it
 	// has started. The server, not the client, records the caller.
@@ -190,6 +251,47 @@ func (h *Handler) Handle(ctx context.Context, req Request, caller Caller) Respon
 			return fail(err)
 		}
 		return Response{OK: true, User: &us}
+	case OpFlags:
+		if h.Flags == nil {
+			return fail(errors.New("flags unavailable"))
+		}
+		rows, err := h.Flags(ctx)
+		if err != nil {
+			return fail(err)
+		}
+		resp := Response{OK: true}
+		resp.Flags, resp.FlagsTruncated = fitRows(rows, func(rs []FlagRow, n int) Response {
+			return Response{OK: true, Flags: rs, FlagsTruncated: n}
+		})
+		return resp
+	case OpDrift:
+		if h.Drift == nil {
+			return fail(errors.New("drift unavailable"))
+		}
+		v, err := h.Drift(ctx)
+		if err != nil {
+			return fail(err)
+		}
+		if v.Open == nil {
+			v.Open = []DriftRow{}
+		}
+		if !caller.Admin {
+			// Ruling R4: the values can be ACLs or settings a status-group
+			// member has no business reading. The rows and counts stay.
+			rows := make([]DriftRow, len(v.Open))
+			for i, r := range v.Open {
+				r.Expected, r.Found = "", ""
+				rows[i] = r
+			}
+			v.Open, v.Redacted = rows, true
+		}
+		all := v.Open
+		v.Open, v.Truncated = fitRows(all, func(rs []DriftRow, n int) Response {
+			c := v
+			c.Open, c.Truncated = rs, n
+			return Response{OK: true, Drift: &c}
+		})
+		return Response{OK: true, Drift: &v}
 	case OpSecretSet:
 		if !caller.Admin {
 			return fail(ErrAccessDenied)
@@ -230,6 +332,28 @@ func (h *Handler) Handle(ctx context.Context, req Request, caller Caller) Respon
 	default:
 		return fail(fmt.Errorf("unknown op %q", req.Op))
 	}
+}
+
+// fitRows returns the longest prefix of rows whose response, built by mk,
+// fits in one message, and the number of rows left out. Callers sort the
+// most important rows first.
+func fitRows[T any](rows []T, mk func(rows []T, truncated int) Response) ([]T, int) {
+	fits := func(n int) bool {
+		b, err := json.Marshal(mk(rows[:n], len(rows)-n))
+		return err == nil && len(b)+1 <= MaxMessage
+	}
+	if fits(len(rows)) {
+		return rows, 0
+	}
+	lo, hi := 0, len(rows) // fits(lo) assumed; fits(hi) false
+	for hi-lo > 1 {
+		if mid := (lo + hi) / 2; fits(mid) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return rows[:lo], len(rows) - lo
 }
 
 // Serve reads one request from rw, answers it and returns. A malformed

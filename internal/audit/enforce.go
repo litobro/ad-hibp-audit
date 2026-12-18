@@ -21,6 +21,7 @@ const drainAll = 1 << 30
 const (
 	outApplied    = "applied"
 	outDryRun     = "dry_run"    // report-only: decided, not written
+	outPaused     = "paused"     // enforcement paused: decided, not written
 	outSuppressed = "suppressed" // breaker tripped
 	outQueued     = "queued"     // backlog wave limit
 	outDeferred   = "deferred"   // clear skipped on a partial run, or flag held by the unexpire brake
@@ -65,7 +66,10 @@ func (r *runner) apply() error {
 	defer r.emitUnexpireBrake()
 
 	allowed := map[ad.GUID]string{} // new flags: outcome when not applied
-	if r.kind == Nightly {
+	// While paused there is no backlog selection (it dequeues, enqueues and
+	// uses up the backlog run) and no hypothetical breaker (it stores the
+	// breached count): a paused run changes no ledger state.
+	if r.kind == Nightly && !r.paused {
 		if enforcing && r.privFailed {
 			// Suppressed below; no backlog selection, so the backlog run
 			// is not used up by a run that enforced nothing.
@@ -96,6 +100,14 @@ func (r *runner) apply() error {
 			// A partial run never clears or closes deleted accounts, and
 			// outside enforced mode it closes nothing at all.
 			a.outcome = outDeferred
+			continue
+		case r.paused:
+			// Before every case that can write, so none below does: each
+			// decision that would write is reported as not applied, like
+			// a dry run. Clears and closes a partial run defers (above)
+			// stay deferred and silent.
+			a.outcome = outPaused
+			r.emitDecision(a, false, map[string]string{"outcome": outPaused})
 			continue
 		case !enforcing && !isLedgerRemoval(a):
 			a.outcome = outDryRun

@@ -25,8 +25,9 @@ Licence: GPLv3.
    normal Windows prompt warns the user, and the password expires exactly
    `grace_days` later. When the user changes it to a clean password, the
    account is cleared and removed from the rotate group.
-5. **Tells you.** Events go to the Windows Application log, optionally to
-   syslog (CEF or JSON) and to a daily email digest, with immediate email for
+5. **Tells you.** Events go to the dedicated `adhibp-Operational` and
+   `adhibp-Admin` Windows event logs (and, by default, still to the Application
+   log), optionally to syslog (CEF or JSON) and to a daily email digest, with immediate email for
    severe events.
 
 It starts in **report-only** mode: it computes and reports everything and
@@ -168,7 +169,10 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
 | `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since, and whether the password is expired (`pwdLastSet = 0`, must change at next sign-in). |
 | `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. In every mode the audit still releases flagged users who now have a clean password (removes them from the rotate group and closes the flag) on complete runs. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
-| `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception list` and `exception remove <user>` too. Expired exceptions lapse by themselves. |
+| `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception extend <user> --expires <date\|90d> -m <reason>` renews one (same owner and reason), `exception list` and `exception remove <user> -m <reason>` too. Expired exceptions lapse by themselves. |
+| `pause <duration> -m <reason>` | Stops the nightly pipeline from writing to AD for at most 7 days (`90m`, `36h`, `2d`). See "Pausing". Exit 0 on success, 2 on a usage error (bad or too long duration, a missing reason, a reason with control characters such as a newline). |
+| `resume -m <reason>` | Ends the pause now. Refuses with "not paused" when there is none or it has already ended. |
+| `ui` | The full-screen dashboard. See "Dashboard". Needs an interactive console. |
 | `unflag <user>` | Removes the account from the rotate group and records it in the ledger. If the password is expired (`pwdLastSet = 0`, for example after `unexpire_failed`), it says so: unflag does not undo that, and the user must change the password at next sign-in. |
 | `run sync\|hashes\|audit` | Runs a job now. `hashes update` is the same as `run hashes`. |
 | `secrets set smtp` | Prompts for the SMTP password and sends it over the admin-only pipe to the sync service, which keeps it under DPAPI. |
@@ -261,8 +265,8 @@ are likely to change:
 | `domains[].enforcement.max_new_per_run` | Circuit breaker (default 200). |
 | `domains[].status_group` | Optional help-desk group allowed to read the status pipe. |
 | `schedule` | `timezone` (required, IANA), `sync` (`hourly`), `hashes` and `audit` (required, inside `audit.window`) times. |
-| `hashes` | `mode: full`, `max_age` (required, greater than 0; `init` and `import-v1` write `7d`), `concurrency` (default 32). A config without `hashes.max_age` fails validation. |
-| `outputs` | `eventlog`, `syslog` targets (format `cef` or `json`), `email`, `jsonl.dir`, `account_names`. |
+| `hashes` | `mode: full`, `max_age` (required, greater than 0; `init` and `import-v1` write `7d`), `concurrency` (default 32). A config without `hashes.max_age` fails validation. The store keeps the current and previous versions (about 31 GB each) and a refresh needs 1.1 × the current size free before it starts, so leave room for about 3 stores (roughly 100 GB) on the volume that holds `hashes`. |
+| `outputs` | `eventlog` (`true`, or a mapping with `enabled` and `legacy_application_log`, see "Event Log channels"), `syslog` targets (format `cef` or `json`), `email`, `jsonl.dir`, `account_names`. |
 
 `outputs.account_names` accepts only `plain` in this version. The event layer
 can hash or drop names, but the config does not select those modes yet.
@@ -563,10 +567,92 @@ the grant is gone (or the DACL cannot be read), the container's grant is
 reported missing (1400 `ace`) and the PSO rows are 1402 `not_readable`
 (`pso <name> exists`), not a 1400 `exists`.
 
+## Pausing
+
+`adhibp pause <duration> -m "<reason>"` suspends everything that changes AD
+or the ledger, for a change window or an incident, without touching the
+config. The duration is a Go duration (`90m`, `36h`) or whole days (`2d`) and
+at most 7 days; the reason must not contain control characters. `adhibp
+resume -m "<reason>"` ends it early.
+
+What stops while the pause is active:
+
+- The **sync** runs dry, as in report-only: it computes the group changes and
+  writes none. Its summary (1600) carries `paused=true`.
+- The **audit** still runs, replicates and decides, but writes nothing:
+  every decision that would write is reported with `outcome=paused`, like a
+  dry run. A paused nightly run still records `last_nightly`, but it does not
+  change the clean-run count, the backlog or the `auto` to `enforced`
+  promotion, and it does not use up the backlog run. Its start and end
+  events (1000, 1001) carry `paused=true`.
+
+A sync job or audit run already in progress finishes as it started; `pause`
+says so.
+
+What continues: the hash refresh, the reports, the status pipe, drift checks,
+the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.
+The dashboard header shows a bare `PAUSED`, and its Dashboard tab a line
+`PAUSED until ... by <caller>: <reason>` (no `since`).
+
+The pause is stored in `audit.db` (the CLI writes it; the sync gMSA cannot
+pause or resume) and reaches the sync through `snapshot.json`, so it survives
+service and host restarts. If `pause` cannot refresh `snapshot.json`, it
+removes the file (a missing snapshot makes the sync run dry) and exits 0 with a
+warning; if it cannot remove it either, it exits 1 and tells you to stop
+`adhibp-sync` (`sc stop adhibp-sync`), and you run `pause` again.
+
+Events: 1920 when it starts (`until`, `since`, `reason`, `caller`, `via`);
+1921 when it ends, with `detail=manual` (`resume`) or `detail=expired`; 1922
+(severity 7) at the first sync tick after each whole 24 hours of a pause. A
+pause that runs out stops affecting the sync at its end time, but nothing
+records that until the **next audit run**, which clears it and raises 1921
+`detail=expired`. `resume` after the end time answers "not paused: the pause
+ended at ...".
+
+## Dashboard
+
+`adhibp ui` opens a full-screen terminal dashboard. It works over RDP in a
+standard console window of at least 80 by 24, refreshes every 5 seconds, and
+needs an interactive terminal (it refuses redirected input). Run it from the
+install host; it reads the sync service's status pipe, so a `status_group`
+member can open it too.
+
+| Key | Tab |
+|---|---|
+| `d` | Dashboard: mode, pause, counts, jobs, flagged accounts, drift, recent events |
+| `f` | Flagged accounts: `/` searches, Enter opens an account, Esc goes back |
+| `h` | History: the rows of `history --all` (elevated administrators only; others see a note) |
+| `v` | Drift: open findings (the expected and found values for administrators only; others see `(admin only)`) |
+| `e` | Events: from the JSON lines folders (`events\audit`, `events\cli`, `outputs.jsonl.dir`); `i` filters by ID, `+` and `-` raise or lower the minimum severity |
+
+`Tab` and `Shift+Tab` cycle the tabs, arrows, PgUp, PgDn, Home and End move,
+`?` shows the key help, `q` or Ctrl+C quits; while an action runs they wait
+for it to finish. A stopped status pipe shows `STALE` and the last answer.
+
+**Actions** exist only for an **elevated member of Administrators**. Anyone
+else sees the same screens with no actions. Each action opens a form, shows
+the exact `adhibp` command line, asks you to confirm with `y`, and then runs the
+same function as the command, with the same reason requirement, admin check and
+1900 event; the 1900 (and 1920 or 1921) carries `via=ui` instead of `via=cli`.
+
+| Key | Action |
+|---|---|
+| `u` | `unflag` the selected account |
+| `x`, `X`, `R` | `exception add`, `extend`, `remove` |
+| `p`, `P` | `pause`, `resume` |
+| `o` | `enforce on`, `off` or `auto` |
+| `s`, `a`, `H` | `run sync`, `run audit` (with the `--outside-window` option), `run hashes` |
+
+Everything else stays CLI-only: `apply`, `rollback`, `drift revert` and
+`adopt`, `upgrade`, `secrets` and `uninstall`. The dashboard refuses to
+run any command outside its list, and no action can prompt: a command that would
+ask a question fails instead.
+
 ## Events
 
-Events go to the Windows Application log, source `adhibp`. The same records
-go to syslog (RFC 5424 over UDP, TCP or TLS) as CEF or JSON, and to a JSON
+Events go to the `adhibp-Operational` and `adhibp-Admin` Windows event logs
+and, by default, to the Application log, source `adhibp` (see "Event Log
+channels"). The same records go to syslog (RFC 5424 over UDP, TCP or TLS) as CEF or JSON, and to a JSON
 lines file if `outputs.jsonl.dir` is set.
 
 **CLI events reach the SIEM too.** Admin actions (1900, 1910, 1101 from
@@ -591,7 +677,13 @@ was renamed (the audit stops until the config names it again), or
 `traceback_unsafe` when `GOTRACEBACK` is `crash` or `wer`. The sync service
 raises 1302 at severity 7 (`nightly_stale`, or `nightly_unknown` when none is
 recorded) when the last nightly audit is older than 24 hours plus the window
-length, at most once a day per condition.
+length, at most once a day per condition. The hash store is watched too: a
+refresh refused for lack of space or an unreadable store raises 1300
+`no_space` or `current_unreadable` at severity 7 the night it happens, and the
+hourly watch raises 1300 `store_aging` (job `hashes`) once the store is within
+2 days of `hashes.max_age` and `store_stale` once it is past it, when every
+audit refuses the store and checks no account. A single failed download (1301)
+stays at 6; `store_aging` catches one that keeps failing.
 
 | ID | Event | Severity |
 |---|---|---|
@@ -613,11 +705,14 @@ length, at most once a day per condition.
 | 1700 | Heartbeat (hourly) | 0 |
 | 1900 | Admin action from the CLI or pipe | 3 |
 | 1910 | Enforcement mode changed (from, to, caller) | 5 |
+| 1920 | Paused (`until`, `since`, `reason`, `caller`, `via`) | 5 |
+| 1921 | Resumed (`detail` = `manual` or `expired`) | 3 |
+| 1922 | Still paused: first sync tick after each 24 h of a pause | 7 |
 | 1930 | Upgraded (`upgrade` succeeded) | 3 |
 | 1931 | Upgrade rolled back (automatic after a failed upgrade, or `upgrade --rollback`) | 7 |
 
 **1900 fields.** `caller` (the identity that ran the command), `action` (a
-fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`), `reason` (your `-m`
+fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`, `pause`, `resume`, `exception_extend`), `via` (`cli`, or `ui` for an action started from the dashboard), `reason` (your `-m`
 text), and where relevant `user` (the target account), `outcome` (`partial` or
 `failed`) and `detail` (a short code, such as `outside_window`). The `user`
 field follows `outputs.account_names`, so it is hashed or dropped when those
@@ -687,6 +782,67 @@ The email digest (counts, report-only lists, coverage gaps, store age, age of
 the last nightly audit) goes out
 daily, and alerts go out immediately at the configured severity or above.
 
+## Event Log channels
+
+Events are written to two dedicated classic event logs, shown in Event Viewer
+under Applications and Services Logs:
+
+| Log | Source | Gets |
+|---|---|---|
+| `adhibp-Operational` | `adhibp-op` | every event |
+| `adhibp-Admin` | `adhibp-admin` | events of severity 7 or more |
+
+Select by the log name in `Get-WinEvent -LogName adhibp-Operational` or
+`wevtutil qe adhibp-Admin`. Names with a slash, such as `adhibp/Operational`,
+are not used. The legacy `adhibp` source in the Application log keeps
+receiving every event while `outputs.eventlog.legacy_application_log` is
+`true`, which is the default (the old `eventlog: true` form still works and means
+the same):
+
+```yaml
+outputs:
+  eventlog:
+    enabled: true
+    legacy_application_log: true
+```
+
+**Migrating a SIEM.** Point collection at `adhibp-Operational` (and
+`adhibp-Admin` for alerts), check that the events arrive, then set
+`legacy_application_log: false` (`init --modify`, `plan`, `apply`). `plan`
+warns while it is `true`. If a channel is not registered when a service starts
+and legacy is `false`, the service forces it on and writes one line saying why
+to its diagnostic log (`logs\sync\service.log` or `logs\audit\service.log`;
+a command prints it on stderr), so no event is lost.
+
+`plan` and `apply` create the channels (`eventlog create adhibp-Operational`
+and `adhibp-Admin`), not `upgrade`; the registry keys are written under
+`HKLM\SYSTEM\CurrentControlSet\Services\EventLog\<log>` (20 MiB size limit). Between
+an upgrade and the next `apply`, events go to the Application log only, and
+the stop-timeout event 1310 goes to the Application log until `adhibp-Admin`
+exists. Each process checks which channels exist when it starts: an `apply`
+that registers them restarts a running `adhibp-sync`, which writes to them from
+then on; the audit service (it starts for each run) and each command use them
+from their next start. Drift checks the channels only after the next `apply`
+(it records them in `desired.json`).
+
+`uninstall --plan` lists both logs and the legacy source. Removing a log by
+hand leaves its `.evtx` file locked by the Event Log service until the next
+reboot; it is not deleted.
+
+## Upgrading from v2.2.x
+
+- Run `adhibp apply -m "upgrade"` after `upgrade`: it creates the Event Log
+  channels and rewrites `desired.json`.
+- `audit.db` gains schema 7 (the `pause` and `pause_history` tables). v2.2.x
+  refuses a newer schema, so `upgrade --rollback` to a v2.2.x build needs
+  `--restore-snapshot`; it lists the config versions and ledger changes that are lost.
+- A `snapshot.json` written during an active pause has a `pause` key that v2.2.x
+  does not know, so v2.2.x cannot read it and runs the sync dry until a new
+  snapshot is written. Resume before a rollback if that matters.
+- New: `exception extend <user> --expires <date|90d> -m <reason>` renews an
+  exception (same owner and reason, the 365-day limit counts from the
+  extension; 1900 `action=exception_extend`).
+
 ## State on the host
 
 Under `C:\ProgramData\adhibp\`:
@@ -695,7 +851,7 @@ Under `C:\ProgramData\adhibp\`:
 |---|---|
 | `adhibp.yaml` | The config. Administrators write; both gMSAs read. |
 | `state\sync\state.db` | Sync runs, coverage, the OUs the sync follows (sync only). |
-| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode, the last accepted store (audit gMSA and Administrators; the sync gMSA has no access). |
+| `state\audit\audit.db` | Flags ledger, backlog queue, exceptions, enforcement mode, the pause and its history, the last accepted store (audit gMSA and Administrators; the sync gMSA has no access). |
 | `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |

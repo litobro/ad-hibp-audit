@@ -30,7 +30,7 @@ func Diff(args []string, out, errOut io.Writer) int { return runDiff(args, defau
 func Show(args []string, out, errOut io.Writer) int { return runShow(args, defaultEnv(out, errOut)) }
 
 // ledgerKind says which audit.db table also records an admin action.
-var ledgerKind = map[string]string{"enforce_on": "mode", "enforce_off": "mode", "enforce_auto": "mode", "exception_add": "exception"}
+var ledgerKind = map[string]string{"enforce_on": "mode", "enforce_off": "mode", "enforce_auto": "mode", "exception_add": "exception", "pause": "pause", "resume": "pause"}
 
 type histRow struct {
 	id, caller, kind, reason, build string
@@ -48,7 +48,7 @@ func absorbs(l histRow, x state.AdminAction) bool {
 	if l.ledger == "" || l.ledger != ledgerKind[x.Action] || l.rawReason != x.Reason {
 		return false
 	}
-	if l.ledger == "mode" && l.rawCaller != x.Caller {
+	if l.ledger != "exception" && l.rawCaller != x.Caller {
 		return false
 	}
 	d := l.at.Sub(x.At)
@@ -66,7 +66,7 @@ func runHistory(args []string, e *env) int {
 	var n int
 	fs := e.newFlags("history")
 	c.add(fs, false)
-	fs.BoolVar(&all, "all", false, "also show admin actions, enforcement mode changes and exceptions")
+	fs.BoolVar(&all, "all", false, "also show admin actions, enforcement mode changes, exceptions and pauses")
 	fs.IntVar(&n, "n", 20, "number of rows to show (0 shows all)")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -75,13 +75,48 @@ func runHistory(args []string, e *env) int {
 	if len(pos) > 0 || n < 0 {
 		return e.finish("history", usagef("usage: adhibp history [--all] [-n N]"))
 	}
-	host, err := e.newHost(c.root)
+	rows, baseline, err := e.historyRowsN(&c, all, n)
 	if err != nil {
 		return e.finish("history", err)
 	}
+	if len(rows) == 0 {
+		fmt.Fprintln(e.out, noHistory)
+		return 0
+	}
+	tw := tabwriter.NewWriter(e.out, 0, 8, 2, ' ', 0)
+	fmt.Fprintln(tw, "id\ttime\tcaller\tkind\treason\tbuild")
+	for _, r := range rows {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.id, r.at.UTC().Format(time.RFC3339),
+			oneLine(r.caller), r.kind, oneLine(r.reason), oneLine(r.build))
+	}
+	if err := tw.Flush(); err != nil {
+		return e.finish("history", err)
+	}
+	if baseline {
+		fmt.Fprintln(e.out, "* baseline recorded at upgrade, not applied by this build")
+	}
+	return 0
+}
+
+// historyRows returns what `history` (with all, `history --all`) lists,
+// newest first. No history yet is no rows. A ledger that cannot be read is
+// noted on errOut and its rows left out.
+func (e *env) historyRows(c *common, all bool) ([]histRow, error) {
+	rows, _, err := e.historyRowsN(c, all, 0)
+	return rows, err
+}
+
+// historyRowsN is historyRows trimmed to the newest n rows (0: all).
+// baseline reports a baseline version among those read (the footnote
+// `history` prints).
+func (e *env) historyRowsN(c *common, all bool, n int) (rows []histRow, baseline bool, err error) {
+	host, err := e.newHost(c.root)
+	if err != nil {
+		return nil, false, err
+	}
 	reg, err := registry(host)
 	if err != nil {
-		return e.finish("history", hintRegistry(err))
+		return nil, false, hintRegistry(err)
 	}
 	limit := n
 	if all {
@@ -89,14 +124,11 @@ func runHistory(args []string, e *env) int {
 	}
 	vs, err := reg.Versions(limit)
 	if errors.Is(err, plan.ErrHistoryUnavailable) {
-		fmt.Fprintln(e.out, noHistory)
-		return 0
+		return nil, false, nil
 	}
 	if err != nil {
-		return e.finish("history", hintRegistry(err))
+		return nil, false, hintRegistry(err)
 	}
-	var rows []histRow
-	baseline := false
 	for _, v := range vs {
 		kind := v.Kind
 		if v.Baseline {
@@ -108,11 +140,11 @@ func runHistory(args []string, e *env) int {
 	if all {
 		xs, err := reg.AdminActions()
 		if err != nil && !errors.Is(err, plan.ErrHistoryUnavailable) {
-			return e.finish("history", hintRegistry(err))
+			return nil, false, hintRegistry(err)
 		}
 		more, lerr := c.ledgerRows()
 		if lerr != nil {
-			fmt.Fprintf(e.errOut, "history: enforcement mode changes and exceptions omitted: %v\n", lerr)
+			fmt.Fprintf(e.errOut, "history: enforcement mode changes, exceptions and pauses omitted: %v\n", lerr)
 		}
 		used := make([]bool, len(more))
 		for _, x := range xs {
@@ -132,32 +164,16 @@ func runHistory(args []string, e *env) int {
 		}
 		rows = append(rows, more...)
 	}
-	if len(rows) == 0 {
-		fmt.Fprintln(e.out, noHistory)
-		return 0
-	}
 	// Newest first; rows of equal time keep their source order (versions
 	// first) so output is stable.
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].at.After(rows[j].at) })
 	if n > 0 && len(rows) > n {
 		rows = rows[:n]
 	}
-	tw := tabwriter.NewWriter(e.out, 0, 8, 2, ' ', 0)
-	fmt.Fprintln(tw, "id\ttime\tcaller\tkind\treason\tbuild")
-	for _, r := range rows {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.id, r.at.UTC().Format(time.RFC3339),
-			oneLine(r.caller), r.kind, oneLine(r.reason), oneLine(r.build))
-	}
-	if err := tw.Flush(); err != nil {
-		return e.finish("history", err)
-	}
-	if baseline {
-		fmt.Fprintln(e.out, "* baseline recorded at upgrade, not applied by this build")
-	}
-	return 0
+	return rows, baseline, nil
 }
 
-// ledgerRows reads mode changes and exception creations from audit.db,
+// ledgerRows reads mode changes, exception creations and pause changes from audit.db,
 // read-only. The ledger being absent is an error the caller turns into a note.
 func (c *common) ledgerRows() ([]histRow, error) {
 	db, err := c.openLedger(true)
@@ -183,6 +199,22 @@ func (c *common) ledgerRows() ([]histRow, error) {
 			reason = x.SAM + ": " + reason
 		}
 		rows = append(rows, histRow{"-", x.Owner, "exception", reason, "", x.Created, "exception", x.Owner, x.Reason})
+	}
+	ps, err := db.PauseHistory()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range ps {
+		kind, reason := "pause", p.Reason
+		switch p.Action {
+		case "resume":
+			kind = "resume"
+		case "expired":
+			kind = "pause_expired"
+		default:
+			reason = "until " + p.Until.UTC().Format(time.RFC3339) + ": " + p.Reason
+		}
+		rows = append(rows, histRow{"-", p.By, kind, reason, "", p.At, "pause", p.By, p.Reason})
 	}
 	return rows, nil
 }

@@ -44,6 +44,8 @@ type Desired struct {
 	// LogonRights are the SIDs that need "log on as a service".
 	LogonRights []string `json:"logon_rights"`
 	EventSource string   `json:"event_source"`
+	// EventChannels are the dedicated Event Log names that must be registered.
+	EventChannels []string `json:"event_channels,omitempty"`
 }
 
 // PSOWant is a managed PSO. Fields names the settings the config sets
@@ -111,6 +113,9 @@ type HostReader interface {
 	PathSDDL(path string) (string, error)
 	HasLogonRight(sid string) (bool, error)
 	EventSourceExists(name string) (bool, error)
+	// EventChannelExists reports whether the dedicated log is registered
+	// (source key present and log File value set).
+	EventChannelExists(name string) (bool, error)
 }
 
 // Read loads a desired.json, refusing any format other than FormatVersion.

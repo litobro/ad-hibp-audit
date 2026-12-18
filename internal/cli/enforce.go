@@ -54,7 +54,7 @@ func runEnforce(args []string, e *env) int {
 	e.send(events.EvEnforceMode, map[string]string{"from": string(from), "to": string(to), "caller": caller})
 	e.adminAction("enforce_"+args[0], reason)
 	fmt.Fprintf(e.out, "enforcement mode: %s -> %s\n", from, to)
-	if err := e.refreshSnapshot(&c, db, to); err != nil {
+	if err := e.refreshSnapshot(&c, db, to == state.ModeReportOnly, "enforce"); err != nil {
 		if to == state.ModeReportOnly {
 			fmt.Fprintf(e.errOut, "enforce: the ledger is now report-only, but snapshot.json could not be refreshed or removed: %v\n"+
 				"enforce: the %s service may keep changing scope groups until the next audit run. Stop it now (sc stop %s), fix the problem and run this command again.\n",
@@ -73,11 +73,11 @@ func runEnforce(args []string, e *env) int {
 // learns the mode only from it, follows the new mode at its next run. The
 // ledger is already changed when this runs.
 //
-// For report-only a failed refresh must not leave an older snapshot telling
+// For report-only (or a pause: removeOnFail) a failed refresh must not leave an older snapshot telling
 // the sync to keep writing: the snapshot is removed instead, since a missing
 // snapshot means a dry sync (the next audit run writes a new one). An error
 // is returned only when the sync cannot be shown the new mode at all.
-func (e *env) refreshSnapshot(c *common, db *state.AuditDB, to state.Mode) error {
+func (e *env) refreshSnapshot(c *common, db *state.AuditDB, removeOnFail bool, cmd string) error {
 	err := func() error {
 		cfg, _, _, err := c.loadConfig()
 		if err != nil {
@@ -85,13 +85,13 @@ func (e *env) refreshSnapshot(c *common, db *state.AuditDB, to state.Mode) error
 		}
 		return service.RefreshSnapshot(c.paths(), cfg.Domain().Identities.Sync.GMSA, db, e.now())
 	}()
-	if err == nil || to != state.ModeReportOnly {
+	if err == nil || !removeOnFail {
 		return err
 	}
 	if rmErr := os.Remove(c.paths().Snapshot()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 		return fmt.Errorf("%v; removing it failed too: %w", err, rmErr)
 	}
-	fmt.Fprintf(e.errOut, "enforce: warning: snapshot.json could not be refreshed (%v), so it was removed: the %s service runs dry until the next audit run writes it again\n",
-		err, service.SyncServiceName)
+	fmt.Fprintf(e.errOut, "%s: warning: snapshot.json could not be refreshed (%v), so it was removed: the %s service runs dry until the next audit run writes it again\n",
+		cmd, err, service.SyncServiceName)
 	return nil
 }

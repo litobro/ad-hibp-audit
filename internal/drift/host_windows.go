@@ -123,3 +123,5 @@ func (syncReader) PathSDDL(path string) (string, error) {
 func (syncReader) HasLogonRight(string) (bool, error) { return false, ad.ErrNotReadable }
 
 func (syncReader) EventSourceExists(string) (bool, error) { return false, ad.ErrNotReadable }
+
+func (syncReader) EventChannelExists(string) (bool, error) { return false, ad.ErrNotReadable }

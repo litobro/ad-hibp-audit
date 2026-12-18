@@ -67,6 +67,7 @@ type syncEnv struct {
 	err     error
 	stop    context.CancelFunc
 	dry     []bool // the dryRun argument of every SyncRun call
+	paused  []bool // the paused argument of every SyncRun call
 }
 
 func newSyncEnv(t *testing.T) *syncEnv {
@@ -93,8 +94,9 @@ func newSyncEnv(t *testing.T) *syncEnv {
 		}
 		return ad.NewFake(), nil
 	}
-	s.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, bus syncer.Emitter, dry bool) (syncer.Result, error) {
+	s.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, bus syncer.Emitter, dry, paused bool) (syncer.Result, error) {
 		e.dry = append(e.dry, dry)
+		e.paused = append(e.paused, paused)
 		ev, _ := events.New(events.EvSyncSummary, map[string]string{"added": "1"})
 		bus.Emit(ev)
 		return e.result, e.err
@@ -436,7 +438,7 @@ func TestRunJobRefusesWhileRunning(t *testing.T) {
 	e := newSyncEnv(t)
 	release := make(chan struct{})
 	started := make(chan struct{}, 2)
-	e.svc.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, _ syncer.Emitter, _ bool) (syncer.Result, error) {
+	e.svc.SyncRun = func(_ context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, _ syncer.Emitter, _, _ bool) (syncer.Result, error) {
 		started <- struct{}{}
 		<-release
 		return syncer.Result{}, nil
@@ -470,7 +472,7 @@ func TestPipeJobNeverRunsWithoutAStopContext(t *testing.T) {
 func TestPipeJobStopsWithTheServiceAndDrains(t *testing.T) {
 	e := newSyncEnv(t)
 	started := make(chan struct{})
-	e.svc.SyncRun = func(ctx context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, _ syncer.Emitter, _ bool) (syncer.Result, error) {
+	e.svc.SyncRun = func(ctx context.Context, _ ad.Directory, _ *config.Domain, _ syncer.Registry, _ syncer.FlagReader, _ syncer.Emitter, _, _ bool) (syncer.Result, error) {
 		close(started)
 		<-ctx.Done() // a pipe job runs on the service's stop context
 		return syncer.Result{}, ctx.Err()
@@ -622,5 +624,216 @@ func TestSyncJobLogsTheCauseOfAnLDAPAbort(t *testing.T) {
 	all := strings.Join(lines, "\n")
 	if !strings.Contains(all, "rule 1") || !strings.Contains(all, "ldap_error") || !strings.Contains(all, `Code 51 "Busy"`) {
 		t.Fatalf("log lacks the rule index and cause:\n%s", all)
+	}
+}
+
+// writePausedSnap publishes an enforced snapshot carrying a pause.
+func (e *syncEnv) writePausedSnap(t *testing.T, p *state.SnapshotPause) {
+	t.Helper()
+	snap := state.Snapshot{Version: state.SnapshotVersion, WrittenAt: e.svc.Now(), Mode: state.ModeEnforced, OpenFlags: []state.SnapshotFlag{}, Pause: p}
+	if err := state.WriteSnapshot(e.svc.Paths.Snapshot(), snap, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncDryWhilePaused(t *testing.T) {
+	now := at(2, 0)
+	snap := &state.Snapshot{Mode: state.ModeEnforced, Pause: &state.SnapshotPause{Since: now.Add(-time.Hour), Until: now.Add(time.Hour), By: `CORP\admin`, Reason: "patching"}}
+	if !syncDry(snap, nil, now) {
+		t.Fatal("an active pause must make the sync dry")
+	}
+	snap.Pause.Until = now.Add(-time.Second)
+	if syncDry(snap, nil, now) {
+		t.Fatal("an expired pause must not make the sync dry")
+	}
+	snap.Pause = nil
+	if syncDry(snap, nil, now) {
+		t.Fatal("no pause, enforced: not dry")
+	}
+}
+
+func TestSyncPausedRunsDryAndTellsTheSyncer(t *testing.T) {
+	e := newSyncEnv(t)
+	e.writePausedSnap(t, &state.SnapshotPause{Since: e.now.Add(-time.Hour), Until: e.now.Add(time.Hour), By: `CORP\admin`, Reason: "patching"})
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.dry) != 1 || !e.dry[0] || !e.paused[0] {
+		t.Fatalf("dry %v paused %v, want both true", e.dry, e.paused)
+	}
+	e.writeSnap(t, state.ModeEnforced)
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.dry[1] || e.paused[1] {
+		t.Fatalf("no pause: dry %v paused %v", e.dry, e.paused)
+	}
+}
+
+// TestSyncPausedStillDownloadsAndChecksDrift: a pause stops only the audit's
+// and the sync's writes; hash downloads and drift checks go on.
+func TestSyncPausedStillDownloadsAndChecksDrift(t *testing.T) {
+	e := newDriftEnv(t)
+	e.writePausedSnap(t, &state.SnapshotPause{Since: e.now.Add(-time.Hour), Until: e.now.Add(time.Hour), By: `CORP\admin`, Reason: "patching"})
+	downloads := 0
+	e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+		downloads++
+		return hashstore.Manifest{Version: "20261204T001500Z", Count: 1}, nil
+	}
+	if err := e.svc.hashesJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if downloads != 1 {
+		t.Fatalf("hash download ran %d times while paused", downloads)
+	}
+	e.setMinLength(8)
+	if err := e.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if ev := e.bus.byID(events.EvDriftDetected); len(ev) == 0 {
+		t.Fatalf("no drift finding while paused; events: %+v", e.bus.evs)
+	}
+}
+
+func TestStillPausedDaily(t *testing.T) {
+	e := newSyncEnv(t)
+	since := at(2, 0)
+	until := since.Add(72 * time.Hour)
+	e.writePausedSnap(t, &state.SnapshotPause{Since: since, Until: until, By: `CORP\admin`, Reason: "patching"})
+	tick := func(d time.Duration) int {
+		e.now = since.Add(d)
+		e.writePausedSnapAt(t, since, until)
+		if err := e.svc.syncJob(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return len(e.bus.byID(events.EvStillPaused))
+	}
+	for _, c := range []struct {
+		at   time.Duration
+		want int
+	}{
+		{time.Hour, 0}, {23 * time.Hour, 0}, {24 * time.Hour, 1}, {24*time.Hour + 30*time.Minute, 1},
+		{25 * time.Hour, 1}, {47 * time.Hour, 1}, {48 * time.Hour, 2}, {71 * time.Hour, 2}, {73 * time.Hour, 2},
+	} {
+		if got := tick(c.at); got != c.want {
+			t.Fatalf("after tick at Since+%s: %d 1922 events, want %d", c.at, got, c.want)
+		}
+	}
+	ev := e.bus.byID(events.EvStillPaused)[0]
+	if ev.Fields["caller"] != `CORP\admin` || ev.Fields["reason"] != "patching" || ev.Fields["since"] == "" || ev.Fields["until"] == "" {
+		t.Fatalf("1922 fields: %+v", ev.Fields)
+	}
+}
+
+func (e *syncEnv) writePausedSnapAt(t *testing.T, since, until time.Time) {
+	t.Helper()
+	e.writePausedSnap(t, &state.SnapshotPause{Since: since, Until: until, By: `CORP\admin`, Reason: "patching"})
+}
+
+// TestStillPausedSurvivesAConnectFailure: the 1922 is sent on the first tick
+// after each 24 h even when that tick cannot reach a DC.
+func TestStillPausedSurvivesAConnectFailure(t *testing.T) {
+	for _, name := range []string{"pick", "open"} {
+		t.Run(name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			since := at(2, 0)
+			until := since.Add(72 * time.Hour)
+			e.now = since.Add(24 * time.Hour)
+			e.writePausedSnapAt(t, since, until)
+			if name == "pick" {
+				e.svc.PickDC = func(context.Context, string, string, []string) (string, error) { return "", errors.New("no DC") }
+			} else {
+				e.svc.OpenDir = func(context.Context, string, string) (ad.Directory, error) { return nil, errors.New("refused") }
+			}
+			if err := e.svc.syncJob(context.Background()); err == nil {
+				t.Fatal("want a connect error")
+			}
+			if n := len(e.bus.byID(events.EvStillPaused)); n != 1 {
+				t.Fatalf("%d 1922 events, want 1", n)
+			}
+		})
+	}
+}
+
+// TestHashesJobAlertsWhenItCannotRun: a refresh refused for lack of space or
+// an unreadable store does not fix itself, so it is emailed (severity 7) on
+// the first night, days before the store passes hashes.max_age. A failed
+// download (1301) may be transient and stays below the alert threshold; the
+// store watch catches it if it persists.
+func TestHashesJobAlertsWhenItCannotRun(t *testing.T) {
+	for _, c := range []struct {
+		err    error
+		detail string
+	}{
+		{hashstore.ErrNoSpace, "no_space"},
+		{hashstore.ErrCurrentUnreadable, "current_unreadable"},
+	} {
+		t.Run(c.detail, func(t *testing.T) {
+			e := newSyncEnv(t)
+			e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+				return hashstore.Manifest{}, c.err
+			}
+			_ = e.svc.hashesJob(context.Background())
+			ev := e.bus.byID(events.EvStoreInvalid)
+			if len(ev) != 1 || ev[0].Fields["detail"] != c.detail || ev[0].Severity < alertSeverity {
+				t.Fatalf("1300: %+v", ev)
+			}
+		})
+	}
+	e := newSyncEnv(t)
+	e.svc.UpdateStore = func(context.Context, string, func(context.Context, *hashstore.Writer) error, func(string) (uint64, error)) (hashstore.Manifest, error) {
+		return hashstore.Manifest{}, errors.New("range 0x00042: 503")
+	}
+	_ = e.svc.hashesJob(context.Background())
+	if ev := e.bus.byID(events.EvDownloadFailed); len(ev) != 1 || ev[0].Severity >= alertSeverity {
+		t.Fatalf("1301: %+v", ev)
+	}
+}
+
+// TestStoreWatchWarnsBeforeMaxAge: the hourly watch emails 1300 store_aging
+// once the store is within 2 days of hashes.max_age (7d here), at most once a
+// day, and 1300 store_stale once it is past it, when every audit refuses it.
+func TestStoreWatchWarnsBeforeMaxAge(t *testing.T) {
+	e := newSyncEnv(t)
+	m := writeTinyStore(t, e.svc.Paths.Root)
+	e.svc.started = m.Finished
+	e.writeSnapNightly(t, m.Finished) // keep the nightly check out of it
+	check := func(age time.Duration) []events.Event {
+		t.Helper()
+		e.now = m.Finished.Add(age)
+		e.writeSnapNightly(t, e.now.Add(-time.Hour))
+		if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return e.bus.byID(events.EvStoreInvalid)
+	}
+	if ev := check(4 * 24 * time.Hour); len(ev) != 0 {
+		t.Fatalf("4d: %+v", ev)
+	}
+	ev := check(5*24*time.Hour + time.Hour)
+	if len(ev) != 1 || ev[0].Fields["detail"] != "store_aging" || ev[0].Severity < alertSeverity ||
+		ev[0].Fields["job"] != "hashes" || ev[0].Fields["limit"] != "168h0m0s" || ev[0].Fields["duration"] != "121h0m0s" {
+		t.Fatalf("5d1h: %+v", ev)
+	}
+	if ev := check(5*24*time.Hour + 5*time.Hour); len(ev) != 1 {
+		t.Fatalf("again within a day: %+v", ev)
+	}
+	ev = check(7*24*time.Hour + time.Hour)
+	if len(ev) != 2 || ev[1].Fields["detail"] != "store_stale" || ev[1].Severity < alertSeverity {
+		t.Fatalf("7d1h: %+v", ev)
+	}
+}
+
+// TestStoreWatchWithoutStore: no store yet (a new install) is not a store
+// alert; the nightly watch reports a nightly that never happens.
+func TestStoreWatchWithoutStore(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.started = e.now
+	e.writeSnapNightly(t, e.now.Add(-time.Hour))
+	if err := e.svc.nightlyWatchJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ev := e.bus.byID(events.EvStoreInvalid); len(ev) != 0 {
+		t.Fatalf("1300: %+v", ev)
 	}
 }

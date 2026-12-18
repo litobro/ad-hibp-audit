@@ -100,7 +100,9 @@ func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Out
 		return nil, err
 	}
 	oc := cfg.Outputs
-	var extra []outputs.Option
+	// Under the SCM stderr goes nowhere: an output's notices (an Event Log
+	// channel not registered) go to the service's diagnostic log.
+	extra := []outputs.Option{outputs.WithNotice(func(s string) { logf("outputs: %s", s) })}
 	if oc.JSONL != nil && oc.JSONL.Dir != "" {
 		extra = append(extra, outputs.WithJSONLDir(oc.JSONL.Dir))
 	}
@@ -108,9 +110,9 @@ func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Out
 		extra = append(extra, edit(&oc)...) // later options win
 	}
 	bus, err := outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
-	if err != nil && oc.EventLog {
+	if err != nil && oc.EventLog.Enabled {
 		logf("outputs: %v; continuing without the Event Log", err)
-		oc.EventLog = false
+		oc.EventLog.Enabled = false
 		bus, err = outputs.NewBus(oc, p.Spool(svc), secrets, extra...)
 	}
 	if err != nil {

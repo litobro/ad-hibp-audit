@@ -48,6 +48,7 @@ type options struct {
 	ctx        context.Context
 	closeWait  time.Duration
 	onSpool    func()
+	notice     func(string)
 }
 
 // WithNamesKey sets the HMAC key used when account_names is "hashed". Without
@@ -78,6 +79,12 @@ func WithBackoff(f func(attempt int) time.Duration) Option {
 // (default 5s); anything left is discarded.
 func WithCloseTimeout(d time.Duration) Option { return func(o *options) { o.closeWait = d } }
 
+// WithNotice sets where the bus reports a degraded output it can still
+// use, such as an Event Log channel that is not registered (default: a
+// line on stderr). Services pass their diagnostic log: stderr is discarded
+// under the SCM.
+func WithNotice(f func(string)) Option { return func(o *options) { o.notice = f } }
+
 // Bus delivers events to every configured output.
 type Bus struct {
 	mode  string
@@ -106,6 +113,9 @@ func NewBus(cfg config.Outputs, spoolDir string, secrets SecretSource, opts ...O
 	o.ctx = ctx
 	for _, f := range opts {
 		f(&o)
+	}
+	if o.notice == nil {
+		o.notice = func(s string) { fmt.Fprintln(os.Stderr, "adhibp: "+s) }
 	}
 	if o.host == "" {
 		if h, err := os.Hostname(); err == nil {
@@ -137,8 +147,8 @@ func NewBus(cfg config.Outputs, spoolDir string, secrets SecretSource, opts ...O
 	if o.jsonlDir != "" {
 		built = append(built, newJSONLSink(o.jsonlDir))
 	}
-	if cfg.EventLog {
-		el, err := newEventLogSink()
+	if cfg.EventLog.Enabled {
+		el, err := newEventLogSink(cfg.EventLog.LegacyApplicationLog, o.notice)
 		if err != nil {
 			return fail(fmt.Errorf("event log: %w", err))
 		}

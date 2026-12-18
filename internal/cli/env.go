@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/cli/wizard"
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -29,9 +31,10 @@ type env struct {
 
 	now    func() time.Time
 	caller func() string
-	// emit delivers an event. The default (deliverEvent) writes to the
-	// Event Log and the configured syslog targets and JSON lines folder,
-	// falling back to stderr; it never panics.
+	// emit delivers an event. When nil, send uses deliverEvent on the env
+	// at hand (a copy of an env delivers through its own errOut and flags),
+	// which writes to the Event Log and the configured syslog targets and
+	// JSON lines folder, falling back to stderr; it never panics.
 	emit func(events.Event)
 	// flags is the running command's flag set; deliverEvent reads its
 	// --root and --config.
@@ -61,11 +64,18 @@ type env struct {
 	startErr error // set when startAudit failed (so run withdraws its override)
 	// isTTY reports whether stdin is a terminal.
 	isTTY func() bool
+	// isAdmin reports whether this process runs as an elevated member of
+	// BUILTIN\Administrators (always false off Windows).
+	isAdmin func() bool
 	// wizard asks the questions of `init` interactively, filling o.
 	wizard func(o *initOptions, in io.Reader, out io.Writer) error
 	// modWizard asks the questions of `init --modify`; validate checks one
 	// answer (the real wizard shows its error and asks again).
 	modWizard func(fields []wizard.Field, validate func(key, value string) error, in io.Reader, out io.Writer) ([]wizard.Field, error)
+
+	// via says where the command was issued from: "cli" (the default,
+	// also used when empty) or "ui". It is recorded with admin actions.
+	via string
 
 	// svc drives the adhibp services through the SCM (upgrade).
 	svc svcManager
@@ -81,6 +91,9 @@ type env struct {
 	keepSecurity func(from, to string) error
 	// readDesired reads state\desired.json (drift.Read when nil).
 	readDesired func(path string) (drift.Desired, error)
+	// program runs the dashboard (a full-screen Bubble Tea program on
+	// e.out when nil).
+	program func(m tea.Model) error
 }
 
 // defaultEnv wires the production implementations.
@@ -88,6 +101,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 	e := &env{
 		out: out, errOut: errOut, in: os.Stdin,
 		now:          time.Now,
+		via:          "cli",
 		caller:       currentCaller,
 		pickDC:       ad.PickDC,
 		replDC:       ad.ReplicationDC,
@@ -99,6 +113,7 @@ func defaultEnv(out, errOut io.Writer) *env {
 		dialPipe:     dialStatusPipe,
 		startAudit:   startAuditService,
 		isTTY:        stdinIsTTY,
+		isAdmin:      processIsAdmin,
 		wizard:       runWizard,
 		modWizard:    runModWizard,
 		startSync:    startSyncService,
@@ -111,9 +126,11 @@ func defaultEnv(out, errOut io.Writer) *env {
 		keepSecurity: copySecurity,
 		readDesired:  drift.Read,
 	}
-	e.emit = e.deliverEvent
 	return e
 }
+
+// admin calls isAdmin; an env without one is not an administrator.
+func (e *env) admin() bool { return e.isAdmin != nil && e.isAdmin() }
 
 // common holds the flags every command shares.
 type common struct {
@@ -204,7 +221,7 @@ func needReason(reason string) (string, error) {
 // failure to build or deliver the event is reported on stderr and never
 // aborts the command.
 func (e *env) adminAction(action, reason string, kv ...string) {
-	f := map[string]string{"caller": e.caller(), "action": action, "version": version.Version}
+	f := map[string]string{"caller": e.caller(), "action": action, "version": version.Version, "via": e.viaOrCLI()}
 	if reason != "" {
 		f["reason"] = reason
 	}
@@ -217,11 +234,23 @@ func (e *env) adminAction(action, reason string, kv ...string) {
 	e.recordAdminAction(f)
 }
 
+// viaOrCLI is the origin recorded with an admin action.
+func (e *env) viaOrCLI() string {
+	if e.via == "" {
+		return "cli"
+	}
+	return e.via
+}
+
 // send builds and emits an event, logging a plain error if it cannot.
 func (e *env) send(id int, f map[string]string) {
 	ev, err := events.New(id, f)
 	if err != nil {
 		fmt.Fprintf(e.errOut, "adhibp: could not record event %d: %v\n", id, err)
+		return
+	}
+	if e.emit == nil {
+		e.deliverEvent(ev)
 		return
 	}
 	e.emit(ev)

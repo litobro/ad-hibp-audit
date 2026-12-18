@@ -42,3 +42,19 @@ func TestReaderOf(t *testing.T) {
 		t.Fatal("unknown must be both")
 	}
 }
+
+func TestRestartClassifiesEventLogKeys(t *testing.T) {
+	for _, k := range []string{"outputs.eventlog.enabled", "outputs.eventlog.legacy_application_log"} {
+		if _, ok := readerTable[k]; !ok {
+			t.Errorf("%s is not classified", k)
+		}
+		if !NeedsSyncRestart([]KeyChange{{Path: k}}) {
+			t.Errorf("%s must restart the sync service", k)
+		}
+	}
+	// An old install's `eventlog: true` becoming the mapping is a
+	// key-shape change the diff reports under the parent and leaves.
+	if !NeedsSyncRestart([]KeyChange{{Path: "outputs.eventlog"}}) {
+		t.Error("the parent key must restart the sync service")
+	}
+}

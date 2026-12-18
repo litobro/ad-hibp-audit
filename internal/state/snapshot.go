@@ -33,14 +33,30 @@ var ErrBadSnapshot = errors.New("state: invalid snapshot")
 // the early re-check trigger and the status pipe), the mode and the last
 // nightly run. It holds no hashes.
 type Snapshot struct {
-	Version     int            `json:"version"`
-	WrittenAt   time.Time      `json:"written_at"`
-	Mode        Mode           `json:"mode"`
-	CleanRuns   int            `json:"clean_runs"`
-	BacklogDone bool           `json:"backlog_done"`
-	LastNightly time.Time      `json:"last_nightly"`
-	Counts      map[string]int `json:"counts,omitempty"`
-	OpenFlags   []SnapshotFlag `json:"flags"`
+	Version     int       `json:"version"`
+	WrittenAt   time.Time `json:"written_at"`
+	Mode        Mode      `json:"mode"`
+	CleanRuns   int       `json:"clean_runs"`
+	BacklogDone bool      `json:"backlog_done"`
+	LastNightly time.Time `json:"last_nightly"`
+	// Pause is set only while a pause is active, so a snapshot without one
+	// has no "pause" key and an older build still reads it.
+	Pause     *SnapshotPause `json:"pause,omitempty"`
+	Counts    map[string]int `json:"counts,omitempty"`
+	OpenFlags []SnapshotFlag `json:"flags"`
+}
+
+// SnapshotPause is the active pause as the sync service sees it.
+type SnapshotPause struct {
+	Since  time.Time `json:"since"`
+	Until  time.Time `json:"until"`
+	By     string    `json:"by"`
+	Reason string    `json:"reason"`
+}
+
+// Paused reports whether a pause is active at now.
+func (s *Snapshot) Paused(now time.Time) bool {
+	return s.Pause != nil && s.Pause.Until.After(now)
 }
 
 // SnapshotFlag is one open flag.
@@ -67,6 +83,13 @@ func (a *AuditDB) Snapshot(now time.Time, counts map[string]int) (Snapshot, erro
 	}
 	if s.LastNightly, err = a.LastNightly(); err != nil {
 		return s, err
+	}
+	p, err := a.Pause(now)
+	if err != nil {
+		return s, err
+	}
+	if p != nil {
+		s.Pause = &SnapshotPause{Since: p.Since.UTC(), Until: p.Until.UTC(), By: p.By, Reason: p.Reason}
 	}
 	flags, err := a.Flags()
 	if err != nil {
@@ -173,6 +196,17 @@ func (s *Snapshot) validate(now time.Time) error {
 	if err := errors.Join(future("written_at", s.WrittenAt), future("last_nightly", s.LastNightly)); err != nil {
 		return err
 	}
+	if p := s.Pause; p != nil {
+		if !p.Until.After(p.Since) {
+			return errors.New("pause until is not after since")
+		}
+		if p.Until.After(s.WrittenAt.Add(MaxPause + snapshotSkew)) {
+			return fmt.Errorf("pause until %s is too far ahead", p.Until.Format(time.RFC3339))
+		}
+		if HasControl(p.By) || HasControl(p.Reason) {
+			return errors.New("control character in pause by or reason")
+		}
+	}
 	for k, v := range s.Counts {
 		if v < 0 {
 			return fmt.Errorf("negative count %s", k)
@@ -188,7 +222,7 @@ func (s *Snapshot) validate(now time.Time) error {
 			return fmt.Errorf("flag %d: duplicate guid", i)
 		}
 		seen[f.GUID] = true
-		if hasControl(f.SAM) || hasControl(f.Status) {
+		if HasControl(f.SAM) || HasControl(f.Status) {
 			return fmt.Errorf("flag %d: control character in sam or status", i)
 		}
 		if f.Status != StatusFlagged && f.Status != StatusEnforceFailed {
@@ -228,7 +262,11 @@ func (s *Snapshot) FlagOf(g ad.GUID) *Flag {
 	return nil
 }
 
-func hasControl(s string) bool {
+// HasControl reports whether s holds a C0 or C1 control character, DEL, or
+// a Unicode line or paragraph separator (U+2028, U+2029): the characters
+// the snapshot validator refuses. Text published in snapshot.json (a pause
+// reason, its author) is checked with it before it is written.
+func HasControl(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == 0x2028 || r == 0x2029 {
 			return true

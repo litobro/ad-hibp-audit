@@ -1,4 +1,4 @@
-Changes (41; [DA] needs Domain Admin):
+Changes (43; [DA] needs Domain Admin):
   1. create gmsa gmsa-hibp-sync$ [DA]
        in CN=Managed Service Accounts,DC=corp,DC=contoso,DC=com; dNSHostName gmsa-hibp-sync.corp.contoso.com; AES only; may retrieve its password: PWAUDIT01$
   2. create gmsa gmsa-hibp-aud$ [DA]
@@ -73,14 +73,19 @@ Changes (41; [DA] needs Domain Admin):
        list PSO container to gmsa-hibp-sync$ (A;;0x20004;;;<gmsa-hibp-sync$>)
  37. create eventlog Application/adhibp
        register the Event Log source
- 38. grant logon-right gmsa-hibp-sync$
+ 38. create eventlog adhibp-Operational
+       register the Event Log adhibp-Operational with source adhibp-op
+ 39. create eventlog adhibp-Admin
+       register the Event Log adhibp-Admin with source adhibp-admin
+ 40. grant logon-right gmsa-hibp-sync$
        Log on as a service (SeServiceLogonRight), local policy
- 39. grant logon-right gmsa-hibp-aud$
+ 41. grant logon-right gmsa-hibp-aud$
        Log on as a service (SeServiceLogonRight), local policy
- 40. create service adhibp-sync
+ 42. create service adhibp-sync
        start auto-delayed; account CORP\gmsa-hibp-sync$; command "C:\Program Files\adhibp\adhibp.exe" service sync --status-group S-1-5-21-1000-2000-3000-1102; recovery restart 1m, restart 5m, restart 15m (reset 1d)
- 41. create service adhibp-audit
+ 43. create service adhibp-audit
        start demand; account CORP\gmsa-hibp-aud$; command "C:\Program Files\adhibp\adhibp.exe" service audit; recovery restart 1m, restart 5m, restart 15m (reset 1d); sddl D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)(A;;LCRP;;;<gmsa-hibp-sync$>)
 
-Warnings (1):
+Warnings (2):
+  ! outputs.eventlog.legacy_application_log is true: events are written to both the Application log and adhibp-Operational; set it to false once SIEM collection reads adhibp-Operational
   ! C:\ProgramData\adhibp\adhibp.yaml does not exist: the services read their config there

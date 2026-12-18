@@ -65,7 +65,7 @@ type SyncService struct {
 
 	PickDC      func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
-	SyncRun     func(ctx context.Context, d ad.Directory, dom *config.Domain, reg syncer.Registry, ledger syncer.FlagReader, bus syncer.Emitter, dryRun bool) (syncer.Result, error)
+	SyncRun     func(ctx context.Context, d ad.Directory, dom *config.Domain, reg syncer.Registry, ledger syncer.FlagReader, bus syncer.Emitter, dryRun, paused bool) (syncer.Result, error)
 	UpdateStore func(ctx context.Context, root string, fetch func(ctx context.Context, w *hashstore.Writer) error, free func(path string) (uint64, error)) (hashstore.Manifest, error)
 	// UpdateStoreWith is UpdateStore with options (an administrator's
 	// allow-unreadable-current override).
@@ -101,6 +101,12 @@ type SyncService struct {
 	// alerted in this process, should drift.json not be writable.
 	driftState   *drift.State
 	driftAlerted map[string]time.Time
+
+	// stillSince and stillSent are the pause (by its Since) that event 1922
+	// was last sent for and the last whole 24 h multiple sent. They are in
+	// memory only: a service restart during a pause may repeat one 1922.
+	stillSince time.Time
+	stillSent  int64
 }
 
 // NewSyncService wires the production dependencies.
@@ -199,6 +205,15 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	defer s.syncMu.Unlock()
 	dom := s.Cfg.Domain()
 	started := s.Now()
+	var ledger syncer.FlagReader = emptyFlags{}
+	snap, snapErr := s.snapshot()
+	if snapErr != nil {
+		s.logf("sync: audit snapshot unusable, no re-check detection; running dry: %v", snapErr)
+	} else if snap != nil {
+		ledger = snap
+		s.noteStillPaused(snap, started)
+	}
+
 	dc, err := s.PickDC(ctx, dom.Name, dom.DC.Prefer, dom.DC.Fallbacks)
 	if err != nil {
 		return fmt.Errorf("pick DC: %w", err)
@@ -214,15 +229,7 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 	}
 	defer reg.Close()
 
-	var ledger syncer.FlagReader = emptyFlags{}
-	snap, snapErr := s.snapshot()
-	if snapErr != nil {
-		s.logf("sync: audit snapshot unusable, no re-check detection; running dry: %v", snapErr)
-	} else if snap != nil {
-		ledger = snap
-	}
-
-	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr))
+	res, runErr := s.SyncRun(ctx, dir, dom, reg, ledger, s, syncDry(snap, snapErr, started), snapErr == nil && snap != nil && snap.Paused(started))
 	if n := len(res.Unreadable); n > 0 {
 		show := res.Unreadable
 		if n > 5 {
@@ -291,8 +298,12 @@ func (s *SyncService) syncJob(ctx context.Context) error {
 // snapshot: report-only, no snapshot, or one that cannot be read means a dry
 // run; auto or enforced means the sync writes. The config's
 // enforcement.mode only seeds a new audit.db.
-func syncDry(snap *state.Snapshot, err error) bool {
-	if err != nil || snap == nil {
+//
+// An active pause (snap.Paused(now)) also makes the sync dry: the operator
+// asked for no writes to AD. The sync still reads, so 1600 and the drift
+// check carry on.
+func syncDry(snap *state.Snapshot, err error, now time.Time) bool {
+	if err != nil || snap == nil || snap.Paused(now) {
 		return true
 	}
 	return snap.Mode != state.ModeAuto && snap.Mode != state.ModeEnforced
@@ -347,11 +358,13 @@ func (s *SyncService) hashesJobWith(ctx context.Context, allowUnreadable bool) e
 		end["store_version"] = m.Version
 		end["counts"] = "hashes=" + strconv.FormatUint(m.Count, 10)
 		end["outcome"] = "ok"
+	// no_space and an unreadable store do not fix themselves: alert on the
+	// first night, not once the store has passed hashes.max_age.
 	case errors.Is(err, hashstore.ErrNoSpace):
-		emit(s, s.logf, events.EvStoreInvalid, map[string]string{"detail": "no_space"})
+		emitSev(s, s.logf, events.EvStoreInvalid, alertSeverity, map[string]string{"detail": "no_space"})
 		end["outcome"] = "no_space"
 	case errors.Is(err, hashstore.ErrCurrentUnreadable), errors.Is(err, hashstore.ErrPreviousUnreadable):
-		emit(s, s.logf, events.EvStoreInvalid, map[string]string{"detail": "current_unreadable"})
+		emitSev(s, s.logf, events.EvStoreInvalid, alertSeverity, map[string]string{"detail": "current_unreadable"})
 		end["outcome"] = "store_unreadable"
 	case ctx.Err() != nil:
 		end["outcome"] = "cancelled"
@@ -369,9 +382,10 @@ func (s *SyncService) hashesJobWith(ctx context.Context, allowUnreadable bool) e
 // stop enforcing without anyone finding out). detail is nightly_stale, or
 // nightly_unknown when no nightly is recorded or the snapshot cannot be
 // read, counted then from the service start. Each condition alerts at most
-// once a day.
+// once a day. It also runs the store watch (storeWatch).
 func (s *SyncService) nightlyWatchJob(context.Context) error {
 	now := s.Now()
+	s.storeWatch(now)
 	limit := 24*time.Hour + windowLength(s.Cfg.Domain().Audit.Window)
 	detail, base := "nightly_stale", time.Time{}
 	if snap, err := s.snapshot(); err == nil && snap != nil && !snap.LastNightly.IsZero() {
@@ -379,24 +393,65 @@ func (s *SyncService) nightlyWatchJob(context.Context) error {
 	} else {
 		detail, base = "nightly_unknown", s.started
 	}
-	if base.IsZero() || now.Sub(base) <= limit {
+	if base.IsZero() || now.Sub(base) <= limit || !s.watchDue(detail, now) {
 		return nil
 	}
+	emitSev(s, s.logf, events.EvRunMissedWindow, alertSeverity, map[string]string{
+		"job": "audit", "detail": detail, "duration": now.Sub(base).Round(time.Minute).String(),
+	})
+	return nil
+}
+
+// storeWarnLead is how long before hashes.max_age the store watch warns
+// (at most half of max_age).
+const storeWarnLead = 48 * time.Hour
+
+// storeWatch raises 1300 (severity 7) when the current store nears
+// hashes.max_age (store_aging) or has passed it (store_stale), after which
+// every audit refuses the store and checks no account. A refresh failing
+// night after night for any reason is thus noticed before the audit stops.
+// No store yet is not an alert. Each condition alerts at most once a day.
+func (s *SyncService) storeWatch(now time.Time) {
+	maxAge := s.Cfg.Hashes.MaxAge.Std()
+	if maxAge <= 0 {
+		return
+	}
+	m, err := s.storeManifest()
+	if err != nil || m.Finished.IsZero() {
+		return
+	}
+	age := now.Sub(m.Finished)
+	detail := ""
+	switch {
+	case age > maxAge:
+		detail = "store_stale"
+	case age > maxAge-min(storeWarnLead, maxAge/2):
+		detail = "store_aging"
+	default:
+		return
+	}
+	if !s.watchDue(detail, now) {
+		return
+	}
+	emitSev(s, s.logf, events.EvStoreInvalid, alertSeverity, map[string]string{
+		"job": "hashes", "detail": detail, "store_version": m.Version,
+		"duration": age.Round(time.Minute).String(), "limit": maxAge.String(),
+	})
+}
+
+// watchDue reports whether a watch condition may alert now (at most once a
+// day each), and records that it does.
+func (s *SyncService) watchDue(detail string, now time.Time) bool {
 	s.mu.Lock()
-	last, alerted := s.watchAlerted[detail]
-	if alerted && now.Sub(last) < 24*time.Hour {
-		s.mu.Unlock()
-		return nil
+	defer s.mu.Unlock()
+	if last, ok := s.watchAlerted[detail]; ok && now.Sub(last) < 24*time.Hour {
+		return false
 	}
 	if s.watchAlerted == nil {
 		s.watchAlerted = map[string]time.Time{}
 	}
 	s.watchAlerted[detail] = now
-	s.mu.Unlock()
-	emitSev(s, s.logf, events.EvRunMissedWindow, alertSeverity, map[string]string{
-		"job": "audit", "detail": detail, "duration": now.Sub(base).Round(time.Minute).String(),
-	})
-	return nil
+	return true
 }
 
 // windowLength is the length of an "HH:MM-HH:MM" window, 0 if malformed.
@@ -530,6 +585,11 @@ func (s *SyncService) StatusInfo(context.Context) Status {
 		st.CoverageGaps = &n
 	}
 	s.mu.Unlock()
+	if v, err := s.DriftInfo(context.Background()); err != nil {
+		st.Errors = append(st.Errors, "drift: "+err.Error())
+	} else {
+		st.Drift = &DriftSummary{Open: len(v.Open), CheckedAt: v.CheckedAt, Problem: v.Problem}
+	}
 	snap, err := s.snapshot()
 	switch {
 	case err != nil:
@@ -543,7 +603,59 @@ func (s *SyncService) StatusInfo(context.Context) Status {
 	st.Flagged = &n
 	st.Mode, st.CleanRuns = string(snap.Mode), &runs
 	st.LastNightly = snap.LastNightly
+	if snap.Paused(now) {
+		p := snap.Pause
+		st.Pause = &PauseInfo{Since: p.Since, Until: p.Until, By: p.By, Reason: p.Reason}
+	}
 	return st
+}
+
+// FlagsInfo answers the status pipe's "flags" operation from the audit
+// snapshot, newest flag first. No snapshot yet is an empty list.
+func (s *SyncService) FlagsInfo(context.Context) ([]FlagRow, error) {
+	snap, err := s.snapshot()
+	if err != nil {
+		return nil, fmt.Errorf("audit snapshot: %w", err)
+	}
+	rows := []FlagRow{}
+	if snap == nil {
+		return rows, nil
+	}
+	for _, f := range snap.OpenFlags {
+		rows = append(rows, FlagRow{User: f.SAM, Status: f.Status, FlaggedAt: f.FlaggedAt, Deadline: f.ExpiresAt, Offences: f.Offences})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].FlaggedAt.After(rows[j].FlaggedAt) })
+	return rows, nil
+}
+
+// DriftInfo answers the status pipe's "drift" operation from drift.json.
+// A missing file is an empty view with a zero CheckedAt. drift.json does not
+// record when the check ran, but the job rewrites it after every completed
+// check, so the file's modification time is the time of the last check.
+func (s *SyncService) DriftInfo(context.Context) (DriftView, error) {
+	path := s.Paths.DriftState()
+	st, err := drift.LoadState(path)
+	if err != nil {
+		return DriftView{}, err
+	}
+	v := DriftView{Version: st.Version, Problem: st.DesiredProblem, Open: make([]DriftRow, 0, len(st.Open))}
+	if fi, err := os.Stat(path); err == nil {
+		v.CheckedAt = fi.ModTime().UTC()
+	}
+	for _, o := range st.Open {
+		v.Open = append(v.Open, DriftRow{Object: o.Finding.Object, Attribute: o.Finding.Attribute, Expected: o.Finding.Expected, Found: o.Finding.Found, FirstSeen: o.FirstSeen})
+	}
+	sort.Slice(v.Open, func(i, j int) bool {
+		a, b := v.Open[i], v.Open[j]
+		if !a.FirstSeen.Equal(b.FirstSeen) {
+			return a.FirstSeen.Before(b.FirstSeen)
+		}
+		if a.Object != b.Object {
+			return a.Object < b.Object
+		}
+		return a.Attribute < b.Attribute
+	})
+	return v, nil
 }
 
 // UserInfo answers the status pipe's "user" operation: the account is found
@@ -604,7 +716,7 @@ func filetimeToTime(ft int64) time.Time {
 
 // Handler returns the pipe handler backed by this service.
 func (s *SyncService) Handler(secrets SecretStore) *Handler {
-	h := &Handler{Status: s.StatusInfo, User: s.UserInfo, RunJob: s.runJobRequest}
+	h := &Handler{Status: s.StatusInfo, User: s.UserInfo, Flags: s.FlagsInfo, Drift: s.DriftInfo, RunJob: s.runJobRequest}
 	if secrets != nil {
 		h.SetSecret = func(caller Caller, name, value, reason string) error {
 			if err := secrets.SetSMTPPassword(value); err != nil {
@@ -708,3 +820,33 @@ func (s *SyncService) WaitJobsTimeout(d time.Duration) bool {
 
 // WaitJobs waits for jobs started over the pipe to finish.
 func (s *SyncService) WaitJobs() { s.jobWG.Wait() }
+
+// noteStillPaused emits 1922 at the first sync tick at or after each whole
+// 24 h since the pause began, while the pause is active. The last multiple
+// sent is kept in memory (stillSince, stillSent), so a service restart may
+// repeat one 1922. It runs on every tick before the DC is picked, so a DC or
+// state.db outage does not lose it. An unreadable snapshot means no 1922 (the
+// pause cannot be read), and several missed multiples collapse into one 1922.
+func (s *SyncService) noteStillPaused(snap *state.Snapshot, now time.Time) {
+	if !snap.Paused(now) {
+		return
+	}
+	p := snap.Pause
+	n := int64(now.Sub(p.Since) / (24 * time.Hour))
+	s.mu.Lock()
+	if !s.stillSince.Equal(p.Since) {
+		s.stillSince, s.stillSent = p.Since, 0
+	}
+	due := n >= 1 && n > s.stillSent
+	if due {
+		s.stillSent = n
+	}
+	s.mu.Unlock()
+	if !due {
+		return
+	}
+	emit(s, s.logf, events.EvStillPaused, map[string]string{
+		"since": p.Since.UTC().Format(time.RFC3339), "until": p.Until.UTC().Format(time.RFC3339),
+		"reason": p.Reason, "caller": p.By,
+	})
+}

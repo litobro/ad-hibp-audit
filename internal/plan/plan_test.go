@@ -612,7 +612,7 @@ func TestEmitPS1Idempotent(t *testing.T) {
 		"New-ADGroup ":          "if (-not (Get-ADGroup -Filter 'sAMAccountName -eq $n')) {",
 		"New-ADServiceAccount ": "if (-not (Get-ADServiceAccount -Filter 'sAMAccountName -eq $sam')) {",
 		"New-ADObject ":         "if (-not (Get-ADObject -Filter 'distinguishedName -eq $dn')) {",
-		"New-EventLog ":         "if (-not [System.Diagnostics.EventLog]::SourceExists('adhibp')) {",
+		"New-EventLog ":         "[System.Diagnostics.EventLog]::SourceExists('adhibp",
 		"Add-KdsRootKey ":       "if (-not (Get-KdsRootKey)) {",
 		"CreateDirectory(":      "if (-not (Test-Path -LiteralPath $Path)) {",
 	}
@@ -971,5 +971,87 @@ func TestApplyExecErrorMarksMidRunFailures(t *testing.T) {
 	err = Apply(context.Background(), p2, e2.cfg, "different-hash", e2.ad, e2.reg, e2.host)
 	if !errors.Is(err, ErrStalePlan) || errors.As(err, &xe) {
 		t.Fatalf("pre-run err = %v (ExecError=%v)", err, errors.As(err, &xe))
+	}
+}
+
+func TestPlanCreatesChannels(t *testing.T) {
+	e := newEnv(t)
+	p := e.build(t)
+	for _, log := range []string{"adhibp-Operational", "adhibp-Admin"} {
+		c := find(p, "eventlog", "create", log)
+		if c == nil || c.Op.Type != opEventChannel || c.Op.Name != log {
+			t.Fatalf("no create change for %s: %+v", log, c)
+		}
+	}
+	if err := e.apply(t, p); err != nil {
+		t.Fatal(err)
+	}
+	if !e.host.Channels["adhibp-Operational"] || !e.host.Channels["adhibp-Admin"] {
+		t.Fatalf("channels not registered: %v", e.host.Channels)
+	}
+	objs, _ := e.reg.Registry()
+	var rows int
+	for _, o := range objs {
+		if o.Kind == KindEventChannel {
+			rows++
+		}
+	}
+	if rows != 2 {
+		t.Fatalf("%d registry rows of kind eventchannel, want 2", rows)
+	}
+	if p2 := e.build(t); find(p2, "eventlog", "create", "adhibp-Operational") != nil || find(p2, "eventlog", "create", "adhibp-Admin") != nil {
+		t.Fatalf("re-plan still creates channels:\n%s", render(p2))
+	}
+}
+
+func TestPlanWarnsLegacy(t *testing.T) {
+	const warn = "outputs.eventlog.legacy_application_log is true: events are written to both the Application log and adhibp-Operational; set it to false once SIEM collection reads adhibp-Operational"
+	e := newEnv(t)
+	if p := e.build(t); !hasWarning(p.Warnings, warn) {
+		t.Fatalf("legacy on: warning missing: %v", p.Warnings)
+	}
+	src, err := os.ReadFile(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := strings.Replace(string(src), "eventlog: true", "eventlog: {enabled: true, legacy_application_log: false}", 1)
+	if off == string(src) {
+		t.Fatal("test config has no eventlog: true")
+	}
+	if err := os.WriteFile(e.cfgPath, []byte(off), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.load(t)
+	if p := e.build(t); hasWarning(p.Warnings, "legacy_application_log") {
+		t.Fatalf("legacy off: warning present: %v", p.Warnings)
+	}
+}
+
+func TestUninstallRemovesChannels(t *testing.T) {
+	e := newEnv(t)
+	st, err := state.OpenApply(filepath.Join(t.TempDir(), "apply.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e.reg = st
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := Uninstall(st, e.host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"adhibp-Operational": KindEventChannel, "adhibp-Admin": KindEventChannel, "adhibp": KindEventSource}
+	for _, c := range cs {
+		if k, ok := want[c.Target]; ok && c.Kind == k {
+			if c.Action != "remove" {
+				t.Errorf("%s: action %s, want remove", c.Target, c.Action)
+			}
+			delete(want, c.Target)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("uninstall plan does not list %v", want)
 	}
 }

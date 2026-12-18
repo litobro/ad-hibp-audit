@@ -131,6 +131,12 @@ func runUninstall(args []string, e *env) int {
 	if err := plan.RenderChanges(e.out, cs); err != nil {
 		return e.finish("uninstall", err)
 	}
+	for _, c := range cs {
+		if c.Kind == plan.KindEventChannel {
+			fmt.Fprintln(e.out, "The Event Log keeps the .evtx files of the adhibp logs open: they are released at the next reboot.")
+			break
+		}
+	}
 	return 0
 }
 

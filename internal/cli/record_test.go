@@ -470,3 +470,25 @@ func TestBaselineRecordedByApply(t *testing.T) {
 		t.Fatalf("output:\n%s", h.out.String())
 	}
 }
+
+// TestApplyNewChannelsRestartsSync: an upgraded host's apply registers the
+// Event Log channels without changing the config. adhibp-sync decides its
+// channels when it starts, so a running one is restarted to use them.
+func TestApplyNewChannelsRestartsSync(t *testing.T) {
+	h := installed(t)
+	delete(h.host.Channels, "adhibp-Operational")
+	delete(h.host.Channels, "adhibp-Admin")
+	h.syncRestarts = 0
+	if code := h.apply("register the channels"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	if !h.host.Channels["adhibp-Operational"] || !h.host.Channels["adhibp-Admin"] {
+		t.Fatalf("channels not registered: %v", h.host.Channels)
+	}
+	if h.syncRestarts != 1 {
+		t.Fatalf("sync restarts %d, want 1", h.syncRestarts)
+	}
+	if out := h.out.String(); !strings.Contains(out, "restarted adhibp-sync (it writes to the new Event Log channels)") {
+		t.Fatalf("output:\n%s", out)
+	}
+}

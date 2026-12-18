@@ -47,3 +47,5 @@ func (a adminHost) PathSDDL(path string) (string, error) {
 func (a adminHost) HasLogonRight(sid string) (bool, error) { return a.h.HasLogonRight(sid) }
 
 func (a adminHost) EventSourceExists(name string) (bool, error) { return a.h.EventSource(name) }
+
+func (a adminHost) EventChannelExists(name string) (bool, error) { return a.h.EventChannel(name) }

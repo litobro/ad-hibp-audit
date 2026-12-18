@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -477,5 +478,136 @@ func TestDigestDriftLines(t *testing.T) {
 	d.Drift = nil
 	if body := (&emailSink{}).digestBody(time.Now(), d); strings.Contains(body, "drift") {
 		t.Fatalf("drift section without lines:\n%s", body)
+	}
+}
+
+type recWrite struct {
+	log, level string
+	id         uint32
+}
+
+type recWriter struct{ got []recWrite }
+
+func (r *recWriter) Write(log string, id uint32, level, _ string) error {
+	r.got = append(r.got, recWrite{log, level, id})
+	return nil
+}
+
+func TestEventLogSinkRouting(t *testing.T) {
+	logs := func(r *recWriter) []string {
+		var out []string
+		for _, w := range r.got {
+			out = append(out, w.log)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		sev    int
+		legacy bool
+		want   []string
+	}{
+		{5, true, []string{LogOperational, "Application"}},
+		{5, false, []string{LogOperational}},
+		{6, false, []string{LogOperational}},
+		{7, true, []string{LogOperational, LogAdmin, "Application"}},
+		{7, false, []string{LogOperational, LogAdmin}},
+		{9, false, []string{LogOperational, LogAdmin}},
+	} {
+		w := &recWriter{}
+		s := &eventLogSink{w: w, legacy: c.legacy}
+		e := mustEvent(t, 1920, nil)
+		e.Severity = c.sev
+		s.Write(e)
+		if got := logs(w); !slices.Equal(got, c.want) {
+			t.Errorf("sev %d legacy %v: wrote to %v, want %v", c.sev, c.legacy, got, c.want)
+		}
+		for _, g := range w.got {
+			if g.id != 1920 || g.level != eventLogLevel(c.sev) {
+				t.Errorf("sev %d: %+v", c.sev, g)
+			}
+		}
+	}
+	if SourceOf(LogOperational) != "adhibp-op" || SourceOf(LogAdmin) != "adhibp-admin" || SourceOf("Application") != "" {
+		t.Error("log to source mapping")
+	}
+	for _, n := range []string{LogOperational, LogAdmin, SourceOperational, SourceAdmin} {
+		if strings.Contains(n, "/") {
+			t.Errorf("%q: a slash name silently falls into the Application log", n)
+		}
+	}
+}
+
+func TestSinkLogsForcesLegacyWhenChannelsMissing(t *testing.T) {
+	for _, c := range []struct {
+		op, admin, legacy bool
+		wantLegacy        bool
+		forced            bool
+	}{
+		{true, true, false, false, false},
+		{true, true, true, true, false},
+		{false, false, false, true, true},
+		{true, false, false, true, true},
+		{false, true, false, true, true},
+		{false, false, true, true, false},
+	} {
+		skip, legacy, forced := sinkLogs(c.op, c.admin, c.legacy)
+		if legacy != c.wantLegacy || forced != c.forced || skip[LogOperational] == c.op || skip[LogAdmin] == c.admin {
+			t.Errorf("%+v: skip %v legacy %v forced %v", c, skip, legacy, forced)
+		}
+	}
+}
+
+func TestNowLogs(t *testing.T) {
+	for _, c := range []struct {
+		admin, legacy bool
+		want          []string
+	}{
+		{true, false, []string{LogAdmin}},
+		{true, true, []string{LogAdmin, LogLegacy}},
+		{false, false, []string{LogLegacy}},
+		{false, true, []string{LogLegacy}},
+	} {
+		if got := nowLogs(c.admin, c.legacy); !slices.Equal(got, c.want) {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}
+
+// TestEventLogNoticeReachesLogger: a sink that skips a channel says so
+// through the bus's notice function (the service diagnostic log under the
+// SCM), whether legacy was forced on or already on; with every channel
+// registered it says nothing.
+func TestEventLogNoticeReachesLogger(t *testing.T) {
+	for _, c := range []struct {
+		op, admin, legacy bool
+		want              []string
+	}{
+		{true, true, false, nil},
+		{true, true, true, nil},
+		{false, false, false, []string{"adhibp-Operational, adhibp-Admin", "not registered", "writing every event to the Application log instead", "next start"}},
+		{false, true, true, []string{"adhibp-Operational", "not registered", "Application log only"}},
+		{true, false, true, []string{"adhibp-Admin", "not registered"}},
+	} {
+		var got []string
+		eventLogPlan(c.op, c.admin, c.legacy, func(s string) { got = append(got, s) })
+		if c.want == nil {
+			if len(got) != 0 {
+				t.Errorf("%+v: notice %q", c, got)
+			}
+			continue
+		}
+		if len(got) != 1 {
+			t.Fatalf("%+v: notices %q, want one", c, got)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(got[0], w) {
+				t.Errorf("%+v: notice %q lacks %q", c, got[0], w)
+			}
+		}
+	}
+	var o options
+	WithNotice(func(string) {})(&o)
+	if o.notice == nil {
+		t.Fatal("WithNotice did not set the notice function")
 	}
 }

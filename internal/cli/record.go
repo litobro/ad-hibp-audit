@@ -61,7 +61,8 @@ func keyPaths(changes []config.KeyChange) string {
 const auditNextStart = "the audit service reads the new config at its next start; a running audit finishes with the old one"
 
 // recordApplied writes the config version for a successful apply and
-// restarts adhibp-sync, if it is running, when a key it reads changed. It returns the new
+// restarts adhibp-sync, if it is running, when a key it reads changed or
+// the apply changed an Event Log source or channel. It returns the new
 // version's id, or 0 when nothing was written. A history that is not
 // available (the registry still held, or admin\ missing) is retried once
 // and then reported on stderr without failing the apply. A failed restart
@@ -99,6 +100,9 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 		fx = effectsOf(changes)
 		restart = config.NeedsSyncRestart(changes)
 	}
+	// adhibp-sync picks its Event Log channels when it starts: one that is
+	// running while apply registers them would never write to them.
+	channels := have && changesEventLog(a.p)
 	id, err := reg.AddVersion(state.ConfigVersion{
 		AppliedAt: e.now().UTC(), Caller: e.caller(), Reason: a.reason, Kind: a.kind,
 		ExeVersion: version.Version, Config: a.raw, SHA256: a.sha, PlanSummary: a.p.Summary(),
@@ -110,7 +114,7 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 	if fx.auditChanged {
 		fmt.Fprintln(e.out, auditNextStart)
 	}
-	if restart {
+	if restart || channels {
 		// Only a running adhibp-sync is restarted; a stopped one is left
 		// stopped (first install: apply, then start the services).
 		restarted, err := e.restartSync(ctx)
@@ -122,13 +126,30 @@ func (e *env) writeVersion(ctx context.Context, reg *plan.ApplyRegistry, a appli
 			fmt.Fprintln(e.out, "adhibp-sync is not running; it reads the new config when it starts")
 			return id, nil
 		}
-		reads := "every key; no earlier version to compare"
-		if have {
-			reads = strings.Join(fx.syncPaths, ", ")
+		var why []string
+		switch {
+		case !have:
+			why = append(why, "it reads: every key; no earlier version to compare")
+		case restart:
+			why = append(why, "it reads: "+strings.Join(fx.syncPaths, ", "))
 		}
-		fmt.Fprintf(e.out, "restarted adhibp-sync (it reads: %s)\n", reads)
+		if channels {
+			why = append(why, "it writes to the new Event Log channels")
+		}
+		fmt.Fprintf(e.out, "restarted adhibp-sync (%s)\n", strings.Join(why, "; "))
 	}
 	return id, nil
+}
+
+// changesEventLog reports whether p registers or changes an Event Log
+// source or channel.
+func changesEventLog(p *plan.Plan) bool {
+	for _, c := range p.Changes {
+		if c.Kind == "eventlog" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeDesired writes state\desired.json for the hourly drift check after a
@@ -246,7 +267,7 @@ func (e *env) recordAdminAction(f map[string]string) {
 	var kv []string
 	for k, v := range f {
 		switch k {
-		case "caller", "action", "reason", "version":
+		case "caller", "action", "reason", "version", "via":
 		default:
 			kv = append(kv, k+"="+v)
 		}
@@ -254,6 +275,6 @@ func (e *env) recordAdminAction(f map[string]string) {
 	sort.Strings(kv)
 	_ = reg.AddAdminAction(state.AdminAction{
 		At: e.now().UTC(), Caller: f["caller"], Action: f["action"], Reason: f["reason"],
-		Detail: strings.Join(kv, " "), Via: "cli", ExeVersion: version.Version,
+		Detail: strings.Join(kv, " "), Via: e.viaOrCLI(), ExeVersion: version.Version,
 	})
 }

@@ -64,7 +64,7 @@ func TestSyslogSeverity(t *testing.T) {
 
 func TestSeverityTable(t *testing.T) {
 	want := map[int]int{1000: 1, 1001: 1, 1100: 5, 1101: 1, 1102: 9, 1103: 5, 1104: 5, 1105: 5, 1106: 6, 1107: 7,
-		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1400: 7, 1401: 1, 1402: 6, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5, 1930: 3, 1931: 7}
+		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1400: 7, 1401: 1, 1402: 6, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5, 1920: 5, 1921: 3, 1922: 7, 1930: 3, 1931: 7}
 	if len(want) != len(table) {
 		t.Errorf("table has %d ids, want %d", len(table), len(want))
 	}
@@ -266,5 +266,24 @@ func TestDriftEventsSurviveNameHiding(t *testing.T) {
 		if x.Fields["detail"] != "not_readable" || x.Fields["rows"] != "gmsa adhibp-sync$ state" {
 			t.Errorf("%s: 1402 %v", mode, x.Fields)
 		}
+	}
+}
+
+func TestEventsPauseFieldsSurviveHashedNames(t *testing.T) {
+	e := mk(t, EvPaused, map[string]string{"until": "2026-12-05T00:00:00Z", "since": "2026-12-04T20:00:00Z", "via": "ui", "caller": `CORP\admin`, "reason": "patching"})
+	out := ApplyNames(e, "hashed", []byte("k"))
+	for _, k := range []string{"until", "since", "via", "reason"} {
+		if out.Fields[k] != e.Fields[k] {
+			t.Errorf("%s = %q", k, out.Fields[k])
+		}
+	}
+	if c := out.Fields["caller"]; len(c) != 16 || strings.Contains(c, "admin") {
+		t.Errorf("caller = %q", c)
+	}
+	if _, err := New(EvResumed, nil); err != nil {
+		t.Error(err)
+	}
+	if _, err := New(EvStillPaused, nil); err != nil {
+		t.Error(err)
 	}
 }

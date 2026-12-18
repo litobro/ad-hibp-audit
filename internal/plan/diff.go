@@ -14,6 +14,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
@@ -93,6 +94,7 @@ const (
 	opPSOLink        = "pso-link"
 	opACE            = "ace"
 	opEventSource    = "eventsource"
+	opEventChannel   = "eventchannel"
 	opPath           = "path"
 	opMoveAside      = "move-aside"
 	opAdoptFile      = "adopt-file"
@@ -328,7 +330,7 @@ func (df *differ) run() error {
 			return err
 		}
 	}
-	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.revokes, df.guards, df.eventSource, df.logonRights, df.services}
+	steps := []func() error{df.kds, df.gmsas, df.paths, df.groups, df.ous, df.psos, df.aces, df.revokes, df.guards, df.eventSource, df.eventChannels, df.logonRights, df.services}
 	for _, s := range steps {
 		if err := s(); err != nil {
 			return err
@@ -1159,6 +1161,21 @@ func (df *differ) eventSource() error {
 	if !ok {
 		df.add(Change{Kind: "eventlog", Action: "create", Target: "Application/" + EventSourceName,
 			Detail: "register the Event Log source", Op: &Op{Type: opEventSource, Name: EventSourceName}})
+	}
+	return nil
+}
+
+// eventChannels plans the two dedicated Event Log channels.
+func (df *differ) eventChannels() error {
+	for _, log := range []string{outputs.LogOperational, outputs.LogAdmin} {
+		ok, err := df.host.EventChannel(log)
+		if err != nil {
+			return fmt.Errorf("plan: event channel %s: %w", log, err)
+		}
+		if !ok {
+			df.add(Change{Kind: "eventlog", Action: "create", Target: log,
+				Detail: "register the Event Log " + log + " with source " + outputs.SourceOf(log), Op: &Op{Type: opEventChannel, Name: log}})
+		}
 	}
 	return nil
 }

@@ -182,3 +182,26 @@ func TestCompareServiceNoWantedSDDLSkipped(t *testing.T) {
 		}
 	}
 }
+
+func TestDriftChannelMissing(t *testing.T) {
+	want := hostWant()
+	want.EventChannels = []string{"adhibp-Operational", "adhibp-Admin"}
+	h := hostFake()
+	h.Channels = map[string]bool{"adhibp-Operational": true, "adhibp-Admin": true}
+	if f, e := Compare(context.Background(), want, ad.NewFake(), h, true); len(f) != 0 || len(e) != 0 {
+		t.Fatalf("clean host: %v %v", f, e)
+	}
+	delete(h.Channels, "adhibp-Operational")
+	f, e := Compare(context.Background(), want, ad.NewFake(), h, true)
+	if len(e) != 0 || len(f) != 1 {
+		t.Fatalf("%v %v", f, e)
+	}
+	if f[0].Kind != "eventchannel" || f[0].Object != "adhibp-Operational" || f[0].Attribute != "exists" || f[0].Hourly {
+		t.Fatalf("%+v", f[0])
+	}
+	// The sync identity cannot read the registry key: not drift.
+	h.Err = map[string]error{"adhibp-Operational": ad.ErrNotReadable}
+	if f, _ := Compare(context.Background(), want, ad.NewFake(), h, false); len(f) != 0 {
+		t.Fatalf("an unreadable channel is not drift: %v", f)
+	}
+}

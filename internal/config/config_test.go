@@ -346,3 +346,42 @@ func TestReplicationConcurrency(t *testing.T) {
 		wantErr(t, "      grace_days: 14\n", "      grace_days: 14\n      replication_concurrency: "+n+"\n", "audit.replication_concurrency")
 	}
 }
+
+func TestEventLogConfigBoolAndMapping(t *testing.T) {
+	cases := []struct {
+		name, yaml string
+		want       EventLogConfig
+	}{
+		{"bool true", "eventlog: true", EventLogConfig{Enabled: true, LegacyApplicationLog: true}},
+		{"bool false", "eventlog: false", EventLogConfig{Enabled: false, LegacyApplicationLog: true}},
+		{"mapping legacy off", "eventlog: {enabled: true, legacy_application_log: false}", EventLogConfig{Enabled: true}},
+		{"mapping no legacy", "eventlog: {enabled: true}", EventLogConfig{Enabled: true, LegacyApplicationLog: true}},
+	}
+	for _, c := range cases {
+		var o Outputs
+		if err := yaml.Unmarshal([]byte(c.yaml), &o); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if o.EventLog != c.want {
+			t.Errorf("%s: got %+v, want %+v", c.name, o.EventLog, c.want)
+		}
+	}
+	var bad Outputs
+	if err := yaml.Unmarshal([]byte("eventlog: [1]"), &bad); err == nil {
+		t.Error("a sequence must be rejected")
+	}
+	// The mapping form round-trips (init writes it).
+	b, err := yaml.Marshal(Outputs{EventLog: EventLogConfig{Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Outputs
+	if err := yaml.Unmarshal(b, &back); err != nil || back.EventLog != (EventLogConfig{Enabled: true}) {
+		t.Fatalf("round trip %q: %+v %v", b, back.EventLog, err)
+	}
+	// The existing example config (eventlog: true) still parses.
+	cfg, err := Parse([]byte(example(t)))
+	if err != nil || !cfg.Outputs.EventLog.Enabled || !cfg.Outputs.EventLog.LegacyApplicationLog {
+		t.Fatalf("example config: %+v %v", cfg.Outputs.EventLog, err)
+	}
+}

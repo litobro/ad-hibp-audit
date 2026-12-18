@@ -2367,3 +2367,301 @@ func TestRunUnexpireFailedAlertsWhenGroupAddFails(t *testing.T) {
 		t.Fatalf("summary = %+v", s)
 	}
 }
+
+// --- pause (spec 7.1) ---
+
+// pause stores a pause row from an hour before runNow until `until`.
+func (e *env) pause(until time.Time) {
+	e.t.Helper()
+	since := until.Add(-2 * time.Hour)
+	if err := e.ledger.SetPause(state.PauseState{Since: since, Until: until, By: "alice", Reason: "change freeze"}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// decisionEvents returns every per-account decision event (1100-1107).
+func (e *env) decisionEvents() []events.Event {
+	var out []events.Event
+	for id := events.EvFlagged; id <= events.EvEnforceFailed; id++ {
+		out = append(out, e.bus.byID(id)...)
+	}
+	return out
+}
+
+func (e *env) flagRows() []state.Flag {
+	e.t.Helper()
+	f, err := e.ledger.Flags()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return f
+}
+
+// pausedEnv is an enforced domain (backlog not done, one queued account)
+// with a decision of every writing kind: a new breach, a flagged account
+// that changed to a clean password (clear), an enforce_failed retry, a
+// deleted ledger account (close), a breached rotate-group member with no
+// ledger row (adopt), a privileged breach (no grace), plus a report-only
+// account (password never expires).
+func pausedEnv(t *testing.T) (*env, map[string]ad.User) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 2)
+	us := map[string]ad.User{}
+	us["new"] = e.addUser(true, 90*24*time.Hour, nil)
+	us["clear"] = e.addUser(false, time.Hour, nil)
+	e.flagged(us["clear"], runNow.Add(-48*time.Hour), state.StatusFlagged)
+	us["retry"] = e.addUser(true, 90*24*time.Hour, nil)
+	e.flagged(us["retry"], runNow.Add(-24*time.Hour), state.StatusEnforceFailed)
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	us["adopt"] = e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember(rotateDN, us["adopt"].GUID)
+	us["priv"] = e.addUser(true, 90*24*time.Hour, nil)
+	e.dir.AddMember("CN=Domain Admins,CN=Users,"+testDomainDN, us["priv"].GUID)
+	us["noexp"] = e.addUser(true, 90*24*time.Hour, func(u *ad.User) { u.PwdNeverExpires = true })
+	if err := e.ledger.Enqueue(guidN(900), 42); err != nil {
+		t.Fatal(err)
+	}
+	// The first write would trip the unexpire brake.
+	e.dir.DenyUnexpire(us["new"].GUID)
+	return e, us
+}
+
+func TestAuditPausedWritesNothing(t *testing.T) {
+	e, us := pausedEnv(t)
+	e.pause(runNow.Add(6 * time.Hour))
+	before := e.flagRows()
+	_, n0, _ := e.ledger.Mode()
+
+	s := e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("paused run wrote to the directory: %v", e.dir.Calls)
+	}
+	if after := e.flagRows(); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Fatalf("paused run changed the ledger:\nbefore %+v\nafter  %+v", before, after)
+	}
+	if q, err := e.ledger.Dequeue(drainAll); err != nil || len(q) != 1 || q[0].GUID != guidN(900) {
+		t.Fatalf("queue after a paused run: %+v %v", q, err)
+	}
+	if done, _ := e.ledger.BacklogDone(); done {
+		t.Fatal("paused run used up the backlog run")
+	}
+	if m, n, _ := e.ledger.Mode(); m != state.ModeEnforced || n != n0 {
+		t.Fatalf("mode %s clean_runs %d, want enforced %d", m, n, n0)
+	}
+	if s.Flagged != 0 || s.Cleared != 0 || s.Queued != 0 || s.BreakerTripped {
+		t.Fatalf("summary = %+v", s)
+	}
+	if ev := e.bus.byID(events.EvCircuitBreaker); len(ev) != 0 {
+		t.Fatalf("1200 on a paused run: %+v", ev)
+	}
+	got := map[string]events.Event{}
+	for _, ev := range e.decisionEvents() {
+		got[ev.Account] = ev
+		if ev.ID == events.EvReportNoExpire || ev.ID == events.EvReportSPN || ev.ID == events.EvReportException {
+			continue
+		}
+		if ev.Fields["outcome"] != "paused" || ev.Fields["mode"] != "report-only" {
+			t.Errorf("event %d for %s: outcome %q mode %q, want paused report-only", ev.ID, ev.Account, ev.Fields["outcome"], ev.Fields["mode"])
+		}
+	}
+	for _, k := range []string{"new", "clear", "retry", "adopt", "priv"} {
+		if _, ok := got[us[k].SAM]; !ok {
+			t.Errorf("no decision event for the %s account", k)
+		}
+	}
+	if _, ok := got["gone"]; !ok {
+		t.Error("no decision event for the deleted account")
+	}
+	if ev, ok := got[us["noexp"].SAM]; !ok || ev.ID != events.EvReportNoExpire || ev.Fields["outcome"] == "paused" {
+		t.Errorf("report-only account: %+v (present %v)", ev, ok)
+	}
+}
+
+func TestAuditPausedKeepsCountersAndNightly(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, e.deps.Dom.Enforcement.ReportOnlyRuns-1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	e.pause(runNow.Add(6 * time.Hour))
+	_, n0, _ := e.ledger.Mode()
+	_, bcOK0, _ := e.ledger.LastBreachedCount()
+
+	s, err := e.run(Nightly)
+	// The service records last_nightly for a nightly that returns no error
+	// and was not blind: a paused nightly still ran (controller ruling R2).
+	if err != nil || s.Blind {
+		t.Fatalf("paused nightly would not be recorded as a nightly: err %v summary %+v", err, s)
+	}
+	if m, n, _ := e.ledger.Mode(); m != state.ModeAuto || n != n0 {
+		t.Fatalf("mode %s clean_runs %d, want auto %d", m, n, n0)
+	}
+	if done, _ := e.ledger.BacklogDone(); done {
+		t.Fatal("paused run marked the backlog done")
+	}
+	if _, ok, _ := e.ledger.LastBreachedCount(); ok != bcOK0 {
+		t.Fatal("paused run stored a breached count")
+	}
+	if ev := e.bus.byID(events.EvEnforceMode); len(ev) != 0 {
+		t.Fatalf("1910 on a paused run: %+v", ev)
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("directory writes: %v", e.dir.Calls)
+	}
+}
+
+func TestAuditPausedStoreRefusedKeepsCounter(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeAuto, 5)
+	e.pause(runNow.Add(8*24*time.Hour + 6*time.Hour))
+	e.clock.now = runNow.Add(8 * 24 * time.Hour) // store is stale
+	if _, err := e.run(Nightly); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, n, _ := e.ledger.Mode(); n != 5 {
+		t.Fatalf("clean_runs %d after a paused refused run, want 5", n)
+	}
+}
+
+func TestAuditPauseReadOnceAtStart(t *testing.T) {
+	e, _ := pausedEnv(t)
+	e.pause(runNow.Add(10 * time.Minute))
+	// Only the run's start sees runNow: from the next clock read on (the
+	// replication), the pause has lapsed.
+	e.clock.after, e.clock.then = 1, runNow.Add(time.Hour)
+
+	e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("run paused at its start wrote to the directory: %v", e.dir.Calls)
+	}
+	evs := e.decisionEvents()
+	if len(evs) == 0 {
+		t.Fatal("no decision events")
+	}
+	for _, ev := range evs {
+		if ev.ID == events.EvReportNoExpire {
+			continue
+		}
+		if ev.Fields["outcome"] != "paused" {
+			t.Errorf("event %d for %s: outcome %q, want paused", ev.ID, ev.Account, ev.Fields["outcome"])
+		}
+	}
+	if ev := e.bus.byID(events.EvResumed); len(ev) != 0 {
+		t.Fatalf("pause cleared mid-run: %+v", ev)
+	}
+	if p, _ := e.ledger.PauseRow(); p == nil {
+		t.Fatal("pause row removed by a run that started paused")
+	}
+}
+
+func TestAuditClearsExpiredPause(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.pause(runNow.Add(-time.Minute))
+
+	e.mustRun(Nightly)
+	if p, err := e.ledger.PauseRow(); err != nil || p != nil {
+		t.Fatalf("pause row after an expired pause: %+v %v", p, err)
+	}
+	ev := e.bus.byID(events.EvResumed)
+	if len(ev) != 1 || ev[0].Fields["detail"] != "expired" {
+		t.Fatalf("1921 = %+v", ev)
+	}
+	h, err := e.ledger.PauseHistory()
+	if err != nil || len(h) != 2 || h[1].Action != "expired" || h[1].By != "adhibp-audit" {
+		t.Fatalf("pause history %+v %v", h, err)
+	}
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+		t.Fatalf("breach not enforced after the pause expired: %+v", f)
+	}
+}
+
+func TestAuditAfterResumeApplies(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	u := e.addUser(true, 90*24*time.Hour, nil)
+	e.pause(runNow.Add(6 * time.Hour))
+
+	e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f != nil || len(e.dir.Calls) != 0 {
+		t.Fatalf("paused run flagged: %+v %v", f, e.dir.Calls)
+	}
+	if err := e.ledger.ClearPause("resume", "alice", "freeze over", runNow.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.now = runNow.Add(24 * time.Hour)
+	e.mustRun(Nightly)
+	if f := e.flagOf(u.GUID); f == nil || f.Status != state.StatusFlagged || !e.members()[u.GUID] {
+		t.Fatalf("breach not flagged after resume: %+v", f)
+	}
+}
+
+// A partial paused run defers clears and closes silently, as an unpaused
+// partial run does: only decisions that would write are reported as paused.
+func TestAuditPausedPartialDefersClose(t *testing.T) {
+	e := newEnv(t)
+	e.setMode(state.ModeEnforced, 1)
+	e.addUser(true, 90*24*time.Hour, nil)
+	gone := ad.GUID{0x02, 0x99}
+	if err := e.ledger.Flag(state.Flag{GUID: gone, SAM: "gone", FlaggedAt: runNow.Add(-72 * time.Hour), Status: state.StatusFlagged}); err != nil {
+		t.Fatal(err)
+	}
+	e.deps.ScopeGroupDNs = nil // scope unreadable: partial
+	e.pause(runNow.Add(6 * time.Hour))
+
+	s := e.mustRun(Nightly)
+	if !s.Partial {
+		t.Fatalf("run not partial: %+v", s)
+	}
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("directory writes: %v", e.dir.Calls)
+	}
+	for _, ev := range e.decisionEvents() {
+		if ev.Account == "gone" {
+			t.Fatalf("decision event for a deferred close on a partial run: %+v", ev)
+		}
+	}
+	if f := e.flagOf(gone); f == nil || f.Status != state.StatusFlagged {
+		t.Fatalf("deleted account's flag changed: %+v", f)
+	}
+}
+
+// A paused run says so on its start and end events (1000, 1001), as the
+// sync's 1600 does; an unpaused run's carry no paused field. The 1921 of an
+// expired pause follows the 1000.
+func TestAuditPausedMarksStartAndEnd(t *testing.T) {
+	e, _ := pausedEnv(t)
+	e.pause(runNow.Add(time.Hour))
+	e.mustRun(Nightly)
+	for _, id := range []int{events.EvJobStart, events.EvJobEnd} {
+		ev := e.bus.byID(id)
+		if len(ev) != 1 || ev[0].Fields["paused"] != "true" {
+			t.Fatalf("paused run: %d = %+v", id, ev)
+		}
+	}
+
+	e2 := newEnv(t)
+	e2.setMode(state.ModeEnforced, 1)
+	e2.pause(runNow.Add(-time.Minute))
+	e2.mustRun(Nightly)
+	for _, id := range []int{events.EvJobStart, events.EvJobEnd} {
+		ev := e2.bus.byID(id)
+		if len(ev) != 1 {
+			t.Fatalf("%d = %+v", id, ev)
+		}
+		if _, ok := ev[0].Fields["paused"]; ok {
+			t.Fatalf("unpaused run: %d has paused: %+v", id, ev[0])
+		}
+	}
+	var order []int
+	for _, ev := range e2.bus.ev {
+		if ev.ID == events.EvJobStart || ev.ID == events.EvResumed {
+			order = append(order, ev.ID)
+		}
+	}
+	if len(order) != 2 || order[0] != events.EvJobStart || order[1] != events.EvResumed {
+		t.Fatalf("order %v, want 1000 then 1921", order)
+	}
+}

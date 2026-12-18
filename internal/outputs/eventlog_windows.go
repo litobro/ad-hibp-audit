@@ -3,55 +3,56 @@
 package outputs
 
 import (
+	"fmt"
+	"sync"
+
 	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/litobro/ad-hibp-audit/internal/events"
 )
 
-// eventLogSource is registered by the installer (a later task).
-const eventLogSource = "adhibp"
-
-type eventLogSink struct{ l *eventlog.Log }
-
-func newEventLogSink() (sink, error) {
-	l, err := eventlog.Open(eventLogSource)
-	if err != nil {
-		return nil, err
-	}
-	return &eventLogSink{l: l}, nil
+// winWriter writes through one handle per registered source.
+type winWriter struct {
+	mu   sync.Mutex
+	logs map[string]*eventlog.Log
+	skip map[string]bool // logs not registered: writes to them are dropped
 }
 
-func (s *eventLogSink) Write(e events.Event) {
-	msg := string(events.JSON(e))
-	id := uint32(e.ID)
-	switch levelFor(e.Severity) {
-	case "error":
-		_ = s.l.Error(id, msg)
-	case "warning":
-		_ = s.l.Warning(id, msg)
-	default:
-		_ = s.l.Info(id, msg)
-	}
+func newWinWriter() *winWriter {
+	return &winWriter{logs: map[string]*eventlog.Log{}, skip: map[string]bool{}}
 }
 
-func (s *eventLogSink) Close() error { return s.l.Close() }
+// sourceForLog is the source whose registration routes to log.
+func sourceForLog(log string) (string, error) {
+	switch log {
+	case LogLegacy:
+		return SourceLegacy, nil
+	}
+	if s := SourceOf(log); s != "" {
+		return s, nil
+	}
+	return "", fmt.Errorf("outputs: no event source for log %q", log)
+}
 
-func eventLogLevel(sev int) string { return levelFor(sev) }
-
-// WriteEventLogNow writes e to the Application log synchronously through
-// its own handle, bypassing any bus and queue. The stop guard uses it for
-// 1310, which must be on record before the process exits even when the bus
-// itself is what hangs.
-func WriteEventLogNow(e events.Event) error {
-	l, err := eventlog.Open(eventLogSource)
+func (w *winWriter) Write(log string, id uint32, level, msg string) error {
+	if w.skip[log] {
+		return nil
+	}
+	src, err := sourceForLog(log)
 	if err != nil {
 		return err
 	}
-	s := &eventLogSink{l: l}
-	defer s.Close()
-	msg := string(events.JSON(e))
-	id := uint32(e.ID)
-	switch levelFor(e.Severity) {
+	w.mu.Lock()
+	l, ok := w.logs[src]
+	if !ok {
+		if l, err = eventlog.Open(src); err != nil {
+			w.mu.Unlock()
+			return err
+		}
+		w.logs[src] = l
+	}
+	w.mu.Unlock()
+	switch level {
 	case "error":
 		return l.Error(id, msg)
 	case "warning":
@@ -59,4 +60,58 @@ func WriteEventLogNow(e events.Event) error {
 	default:
 		return l.Info(id, msg)
 	}
+}
+
+func (w *winWriter) close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var first error
+	for _, l := range w.logs {
+		if err := l.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	w.logs = map[string]*eventlog.Log{}
+	return first
+}
+
+// registered reports whether log is registered; an error counts as not
+// registered, so nothing is written blind.
+func registered(log string) bool {
+	ok, err := ChannelRegistered(log)
+	return err == nil && ok
+}
+
+// newEventLogSink routes to the channels the registry says exist. A write to
+// an unregistered source succeeds silently and lands in the Application log
+// (eventlog.Open does not fail), so registration is checked here, once: a
+// running service picks up channels registered later at its next start. If
+// a channel is missing and legacy is off, legacy is forced on for this sink.
+// A skipped channel is reported through notice.
+func newEventLogSink(legacy bool, notice func(string)) (sink, error) {
+	w := newWinWriter()
+	skip, useLegacy := eventLogPlan(registered(LogOperational), registered(LogAdmin), legacy, notice)
+	w.skip = skip
+	legacyNow.Store(useLegacy)
+	return &eventLogSink{w: w, legacy: useLegacy, close: w.close}, nil
+}
+
+// WriteEventLogNow writes e synchronously through its own handles, bypassing
+// any bus and queue: to LogAdmin and, while the bus last built had
+// LegacyApplicationLog on (the default), to the Application log. The stop guard uses it for 1310, which must be on record
+// before the process exits even when the bus itself is what hangs.
+func WriteEventLogNow(e events.Event) error {
+	logs := nowLogs(registered(LogAdmin), legacyNow.Load())
+	w := newWinWriter()
+	defer w.close()
+	msg := string(events.JSON(e))
+	id := uint32(e.ID)
+	level := levelFor(e.Severity)
+	var first error
+	for _, l := range logs {
+		if err := w.Write(l, id, level, msg); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }

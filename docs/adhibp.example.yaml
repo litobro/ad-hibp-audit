@@ -65,7 +65,9 @@ hashes:
     max_age: 7d
     concurrency: 32
 outputs:
-    eventlog: true
+    eventlog:
+        enabled: true
+        legacy_application_log: true
     syslog:
         - target: tls://siem.corp.contoso.com:6514
           format: cef

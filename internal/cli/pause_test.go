@@ -1,0 +1,253 @@
+package cli
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/service"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+)
+
+func TestParsePauseDuration(t *testing.T) {
+	for in, want := range map[string]time.Duration{"2h": 2 * time.Hour, "90m": 90 * time.Minute, "3d": 72 * time.Hour, "7d": 168 * time.Hour} {
+		if got, err := parsePauseDuration(in); err != nil || got != want {
+			t.Errorf("%q: %v %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"8d", "169h", "0h", "-1h", "", "x", "0d", "-2d", "1.5d"} {
+		if _, err := parsePauseDuration(in); err == nil {
+			t.Errorf("%q accepted", in)
+		}
+	}
+}
+
+func pausedHarness(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.writeConfig(nil)
+	h.newLedger().Close()
+	return h
+}
+
+func (h *harness) ledgerRO() *state.AuditDB {
+	h.t.Helper()
+	db, err := state.OpenAudit(h.paths().AuditDB(), true)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return db
+}
+
+func TestPauseWritesRowEventAndSnapshot(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.out.String(), "a sync job or audit run already in progress finishes as it started") {
+		t.Fatalf("stdout %q", h.out.String())
+	}
+	db := h.ledgerRO()
+	defer db.Close()
+	p, err := db.Pause(h.now)
+	if err != nil || p == nil || !p.Until.Equal(h.now.Add(4*time.Hour)) || p.Reason != "patching" || p.By != `CORP\tester` {
+		t.Fatalf("pause = %+v %v", p, err)
+	}
+	ev := h.event(events.EvPaused)
+	if ev == nil {
+		t.Fatalf("events = %v", h.ids())
+	}
+	if f := ev.Fields; f["until"] != h.now.Add(4*time.Hour).UTC().Format(time.RFC3339) || f["reason"] != "patching" || f["caller"] != `CORP\tester` {
+		t.Fatalf("1920 = %v", f)
+	}
+	if f := h.event(events.EvAdminAction).Fields; f["action"] != "pause" || f["via"] != "cli" {
+		t.Fatalf("1900 = %v", f)
+	}
+	snap, err := state.ReadSnapshot(h.paths().Snapshot(), h.now)
+	if err != nil || snap.Pause == nil || !snap.Pause.Until.Equal(h.now.Add(4*time.Hour)) {
+		t.Fatalf("snapshot = %+v %v", snap, err)
+	}
+}
+
+func TestPauseRequiresReason(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runPause(h.args("4h"), h.e); code != 2 || len(h.events) != 0 {
+		t.Fatalf("exit %d events %v", code, h.ids())
+	}
+	for _, a := range [][]string{{}, {"4h", "extra", "-m", "x"}, {"9d", "-m", "x"}, {"soon", "-m", "x"}} {
+		if code := runPause(h.args(a...), h.e); code != 2 {
+			t.Fatalf("%v: exit %d", a, code)
+		}
+	}
+	db := h.ledgerRO()
+	defer db.Close()
+	if p, _ := db.PauseRow(); p != nil || len(h.events) != 0 {
+		t.Fatalf("row %+v events %v", p, h.ids())
+	}
+}
+
+func TestPauseRefusesControlCharactersInReason(t *testing.T) {
+	h := pausedHarness(t)
+	for _, r := range []string{"line one\nline two", "tab\there", "bell\a", "line\u2028sep", "para\u2029sep", "c1\u0085mid"} {
+		if code := runPause(h.args("4h", "-m", r), h.e); code != 2 {
+			t.Fatalf("%q: exit %d", r, code)
+		}
+	}
+	db := h.ledgerRO()
+	defer db.Close()
+	if p, _ := db.PauseRow(); p != nil || len(h.events) != 0 {
+		t.Fatalf("row %+v events %v", p, h.ids())
+	}
+}
+
+func TestPauseAgainReplaces(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runPause(h.args("4h", "-m", "first"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	if code := runPause(h.args("1d", "-m", "second"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	db := h.ledgerRO()
+	defer db.Close()
+	p, _ := db.Pause(h.now)
+	if p == nil || !p.Until.Equal(h.now.Add(24*time.Hour)) || p.Reason != "second" {
+		t.Fatalf("pause = %+v", p)
+	}
+	hist, _ := db.PauseHistory()
+	if len(hist) != 2 {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+func TestResume(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	h.reset()
+	if code := runResume(h.args("-m", "done"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	db := h.ledgerRO()
+	defer db.Close()
+	if p, _ := db.PauseRow(); p != nil {
+		t.Fatalf("row remains: %+v", p)
+	}
+	ev := h.event(events.EvResumed)
+	if ev == nil {
+		t.Fatalf("events = %v", h.ids())
+	}
+	if f := ev.Fields; f["detail"] != "manual" || f["caller"] != `CORP\tester` || f["reason"] != "done" {
+		t.Fatalf("1921 = %v", f)
+	}
+	if f := h.event(events.EvAdminAction).Fields; f["action"] != "resume" {
+		t.Fatalf("1900 = %v", f)
+	}
+	snap, err := state.ReadSnapshot(h.paths().Snapshot(), h.now)
+	if err != nil || snap.Pause != nil {
+		t.Fatalf("snapshot = %+v %v", snap, err)
+	}
+	hist, _ := db.PauseHistory()
+	if len(hist) != 2 || hist[1].Action != "resume" || hist[1].By != `CORP\tester` || hist[1].Reason != "done" {
+		t.Fatalf("history = %+v", hist)
+	}
+}
+
+func TestResumeRequiresReason(t *testing.T) {
+	h := pausedHarness(t)
+	runPause(h.args("4h", "-m", "x"), h.e)
+	h.reset()
+	if code := runResume(h.args(), h.e); code != 2 || len(h.events) != 0 {
+		t.Fatalf("exit %d", code)
+	}
+}
+
+func TestResumeWhenNotPaused(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runResume(h.args("-m", "x"), h.e); code != 1 || !strings.Contains(h.err.String(), "not paused") || len(h.events) != 0 {
+		t.Fatalf("exit %d err %q events %v", code, h.err.String(), h.ids())
+	}
+	// An expired row: still not paused; say when it ended.
+	runPause(h.args("1h", "-m", "x"), h.e)
+	h.reset()
+	h.now = h.now.Add(2 * time.Hour)
+	if code := runResume(h.args("-m", "x"), h.e); code != 1 || !strings.Contains(h.err.String(), "not paused") ||
+		!strings.Contains(h.err.String(), "2026-12-04T13:00:00Z") || len(h.events) != 0 {
+		t.Fatalf("exit %d err %q events %v", code, h.err.String(), h.ids())
+	}
+}
+
+// R1: a pause whose snapshot cannot be refreshed follows enforce off: the
+// snapshot is removed (a missing snapshot means a dry sync) and the command
+// exits 0 with a warning.
+func TestPauseSnapshotRefreshFailsRemovesSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.newLedger().Close() // no config: the refresh cannot resolve the sync gMSA
+	writeEnforcedSnapshot(t, h)
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if _, err := os.Stat(h.paths().Snapshot()); !os.IsNotExist(err) {
+		t.Fatalf("snapshot.json still present (stat err %v)", err)
+	}
+	if !strings.Contains(h.err.String(), "removed") {
+		t.Fatalf("stderr: %s", h.err.String())
+	}
+}
+
+func TestPauseFailsLoudlyWhenSnapshotCannotBeRemoved(t *testing.T) {
+	h := pausedHarness(t)
+	if err := os.MkdirAll(filepath.Join(h.paths().Snapshot(), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code := runPause(h.args("4h", "-m", "patching"), h.e)
+	if code != 1 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	for _, want := range []string{"recorded", "next audit run", "sc stop " + service.SyncServiceName, "again"} {
+		if !strings.Contains(h.err.String(), want) {
+			t.Fatalf("stderr lacks %q: %s", want, h.err.String())
+		}
+	}
+	if h.event(events.EvPaused) == nil {
+		t.Fatalf("events = %v", h.ids())
+	}
+}
+
+func TestResumeExitsNonZeroWhenRefreshFails(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runPause(h.args("4h", "-m", "x"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	if err := os.Remove(h.paths().Config()); err != nil {
+		t.Fatal(err)
+	}
+	h.reset()
+	if code := runResume(h.args("-m", "done"), h.e); code != 1 || !strings.Contains(h.err.String(), "dry") {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+}
+
+func TestAdminActionVia(t *testing.T) {
+	h := installed(t)
+	h.e.via = "ui"
+	h.reset()
+	h.e.adminAction("pause", "why")
+	if f := h.event(events.EvAdminAction).Fields; f["via"] != "ui" {
+		t.Fatalf("1900 = %v", f)
+	}
+	xs, err := h.historyReg().AdminActions()
+	if err != nil || len(xs) == 0 || xs[len(xs)-1].Via != "ui" {
+		t.Fatalf("admin actions = %+v %v", xs, err)
+	}
+	h.e.via = ""
+	h.e.adminAction("pause", "again")
+	xs, _ = h.historyReg().AdminActions()
+	if xs[len(xs)-1].Via != "cli" {
+		t.Fatalf("empty via recorded as %q", xs[len(xs)-1].Via)
+	}
+}

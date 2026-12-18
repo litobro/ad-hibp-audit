@@ -203,3 +203,40 @@ func TestHistoryAllKeepsEnforceRowAfterLedgerReset(t *testing.T) {
 		t.Fatalf("admin row hidden:\n%s", out)
 	}
 }
+
+func TestHistoryAllShowsPauses(t *testing.T) {
+	h := installed(t)
+	h.newLedger().Close()
+	h.now = h.now.Add(time.Hour)
+	if code := runPause(h.args("1h", "-m", "patching"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	if code := runResume(h.args("-m", "finished early"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	if code := runPause(h.args("1h", "-m", "again"), h.e); code != 0 {
+		t.Fatal(h.err.String())
+	}
+	db, err := state.OpenAudit(h.paths().AuditDB(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ClearPause("expired", "audit", "pause ended", h.now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	code, out := h.cmdOut(runHistory, "--all")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	for _, want := range []string{"pause_expired", "resume", "finished early", `CORP\tester`, "patching", "again", "2026-12-04T13:00:00Z"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("history lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "\npause ") == 0 && !strings.Contains(out, "  pause  ") {
+		t.Fatalf("no pause row:\n%s", out)
+	}
+}
