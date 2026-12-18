@@ -300,3 +300,30 @@ func TestPauseReadsOnSchema6(t *testing.T) {
 		t.Fatalf("PauseRow on schema 6: %+v %v", p, err)
 	}
 }
+
+// The audit's ExpirePause and the CLI's pause run in different processes on
+// the same audit.db. A pause committed between ExpirePause's read and its
+// delete must not fail the nightly with "database is locked" (Fable R3
+// review M5): the expiry takes the write lock before it reads.
+func TestExpirePauseRacesPause(t *testing.T) {
+	a, p := newAudit(t)
+	b, err := OpenAudit(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 400; i++ {
+			at := t0.Add(time.Duration(i) * time.Minute)
+			_ = b.SetPause(PauseState{Since: at.Add(-time.Hour), Until: at.Add(-time.Second), By: "alice", Reason: "x"})
+		}
+	}()
+	for i := 0; i < 400; i++ {
+		if _, _, err := a.ExpirePause(t0.Add(time.Duration(i)*time.Minute), "adhibp-audit"); err != nil {
+			t.Fatalf("ExpirePause %d: %v", i, err)
+		}
+	}
+	<-done
+}
