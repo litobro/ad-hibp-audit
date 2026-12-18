@@ -757,8 +757,11 @@ func TestPlanApplyImportResults(t *testing.T) {
 }
 
 // adhibp.yaml edited since staging: the version a staged change is
-// recorded with is the latest one's YAML; when that does not hold the
-// staged value, the import says so.
+// recorded with is the latest one's YAML with the staged values written
+// in (TestImportAfterRollbackWritesStagedValues); when they cannot be
+// written without changing another setting (here the rotate PSO would
+// inherit min_length 16, which the entry does not stage on it), it is the
+// latest one's YAML as is, and the import says so.
 func TestImportWarnsWhenVersionLacksStagedValue(t *testing.T) {
 	h, _, ent := importReady(t)
 	ent.PSOs[0].New.MinLength = 16 // version 1 says 15

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -193,5 +194,68 @@ func TestStageRefusesOtherConfigEdits(t *testing.T) {
 	h.editConfig("grace_days: 21", "grace_days: 14")
 	if code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new standard"); code != 0 {
 		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+}
+
+// I4: a rollback while a change is pending: the import records the
+// latest version's YAML with the staged values written in, so the drift
+// check is clean and plan proposes no revert.
+func TestImportAfterRollbackWritesStagedValues(t *testing.T) {
+	h := oldPolicyInstalled(t)
+	// v2: an unrelated, applied edit (the YAML holds the new PSO values
+	// too, so set them back for this apply).
+	h.editConfig("min_length: 15", "min_length: 12")
+	h.editConfig("complexity: false", "complexity: true")
+	h.editConfig("replicate: nearest", "replicate: dc7.corp.contoso.com")
+	if code := h.apply("replicate from dc7"); code != 0 {
+		t.Fatalf("apply v2: exit %d: %s", code, h.err.String())
+	}
+	h.editConfig("min_length: 12", "min_length: 15")
+	h.editConfig("complexity: true", "complexity: false")
+	if code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new standard"); code != 0 {
+		t.Fatalf("stage: exit %d\n%s%s", code, out, h.err.String())
+	}
+	if code := h.rollback("", "1", "--yes", "--discard-edits", "-m", "back to v1"); code != 0 {
+		t.Fatalf("rollback: exit %d: %s", code, h.err.String())
+	}
+	h.now = stageDue.Add(5 * time.Minute)
+	if err := h.psoService(&recBus{}).RunOnce(context.Background()); err != nil {
+		t.Fatalf("adhibp-pso: %v", err)
+	}
+	if n := h.importNow(); n != 1 {
+		t.Fatalf("imported %d: %s", n, h.err.String())
+	}
+	if strings.Contains(h.err.String(), "warning") {
+		t.Fatalf("stderr %s", h.err.String())
+	}
+	vs := h.versions()
+	if vs[0].Kind != "staged_pso" {
+		t.Fatalf("versions %+v", vs)
+	}
+	v, err := h.historyReg().VersionByID(vs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(v.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := cfg.Domain().Policies.Baseline; b.MinLength != 15 || b.Complexity || cfg.Domain().DC.Replicate != "nearest" || v.SHA256 != sha256Hex(v.Config) {
+		t.Fatalf("staged_pso version config:\n%s", v.Config)
+	}
+	// adhibp.yaml was version 3 (the rollback) with no edits: it now says
+	// what the staged_pso version says.
+	if string(h.configBytes()) != string(v.Config) {
+		t.Fatalf("adhibp.yaml not updated:\n%s", h.configBytes())
+	}
+	if _, err := os.Stat(h.paths().Config() + ".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if fs := h.hourlyDrift(h.now); len(fs) != 0 {
+		t.Fatalf("drift: %+v", fs)
+	}
+	h.reset()
+	if code, out := h.cmdOut(runPlan); strings.Contains(out, "update pso") {
+		t.Fatalf("plan: exit %d\n%s", code, out)
 	}
 }

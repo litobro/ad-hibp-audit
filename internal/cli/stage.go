@@ -131,7 +131,10 @@ func (e *env) desiredForStaged(ctx context.Context, adm ad.Admin, reg *plan.Appl
 // results.jsonl (it can write neither apply.db nor staged.json). An
 // applied entry whose PSOs read back with its new values becomes a config
 // version of kind staged_pso holding adhibp.yaml when that is still the
-// file it was staged from (else the latest version's YAML); one whose PSOs
+// file it was staged from, else the latest version's YAML with the staged
+// values written in (adhibp.yaml too when it is that version unedited;
+// the latest version's YAML as is, with a warning, when they cannot be
+// written without changing another setting); one whose PSOs
 // do not is an admin_actions row staged_unverified, and one whose PSOs
 // cannot be read stays for a later import. A drifted, write_failed or late one an
 // admin_actions row staged_<outcome>, with no 1900 (adhibp-pso raised
@@ -283,10 +286,21 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 		}
 		// The version records the config the change was staged from when
 		// adhibp.yaml still is that file (edit, stage, wait); else the
-		// latest version's.
+		// latest version's, with the staged values written in when they
+		// can be.
 		recRaw, recSHA, recCfg := curRaw, curSHA, curCfg
+		rewrite := false
 		if diskSHA == en.ConfigSHA256 {
 			recRaw, recSHA, recCfg = raw, diskSHA, cfg
+		} else if r2, c2, ok := withStagedValues(curRaw, en); ok {
+			// The file changed since staging (edited again, or replaced by
+			// a rollback or drift adopt --discard-edits): the latest
+			// version with the settings now in effect (spec 8.2). When
+			// adhibp.yaml is that version, with no edits of its own, it
+			// gets them too, as drift adopt writes them; else plan would
+			// propose reverting them.
+			recRaw, recSHA, recCfg = r2, sha256Hex(r2), c2
+			rewrite = diskSHA == curSHA && recSHA != curSHA
 		}
 		if !slices.ContainsFunc(vs, func(v state.ConfigVersion) bool {
 			return v.Kind == "staged_pso" && strings.HasPrefix(v.Reason, "staged "+en.ID+":")
@@ -298,6 +312,13 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 			}
 			fmt.Fprintf(e.out, "staged change %s applied at %s: recorded config version %d\n", en.ID, r.At.UTC().Format(time.RFC3339), id)
 			curRaw, curSHA, curCfg, curID = recRaw, recSHA, recCfg, id
+			if rewrite {
+				if err := e.rewriteConfigFile(c, raw, recRaw); err != nil {
+					fmt.Fprintf(e.errOut, "warning: staged change %s: adhibp.yaml not updated with its values (%v): plan proposes reverting them until it says what version %d says\n", en.ID, err, id)
+				} else {
+					raw, diskSHA, cfg = recRaw, recSHA, recCfg
+				}
+			}
 		}
 		e.warnStagedNotInConfig(en, curCfg, curID)
 		ids = append(ids, en.ID)
@@ -404,6 +425,96 @@ func verifyApplied(ctx context.Context, adm ad.Admin, en stage.Entry, later []st
 		}
 	}
 	return bad, nil
+}
+
+// rewriteConfigFile replaces adhibp.yaml (old bytes) with b, keeping the
+// old bytes in adhibp.yaml.bak.
+func (e *env) rewriteConfigFile(c *common, old, b []byte) error {
+	path := c.configPath()
+	if err := writeBak(path+".bak", old); err != nil {
+		return fmt.Errorf("write backup: %w", err)
+	}
+	if err := writeInPlace(path, b); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.out, "adhibp.yaml updated with the staged values (the previous file is in %s.bak)\n", path)
+	return nil
+}
+
+// withStagedValues writes en's new values into the config raw, as drift
+// adopt writes live values: the baseline keys, and the rotate's own
+// max_age and min_age where the rotate PSO does not take the value from
+// the baseline. ok is false, and nothing is to be recorded from it, when
+// the result does not parse or does not hold every new value of en.
+func withStagedValues(raw []byte, en stage.Entry) (out []byte, cfg *config.Config, ok bool) {
+	out = raw
+	set := func(role, f string, s ad.PSOSettings) bool {
+		var err error
+		out, err = config.SetPath(out, "domains[0].policies."+role+"."+f, adoptValue(f, s))
+		return err == nil
+	}
+	holds := func(c *config.Config, pc stage.PSOChange, a string) bool {
+		baseline, rotate := c.Domain().ResolvedPolicies()
+		y := configPSOSettings(baseline)
+		if pc.Role == "rotate" {
+			y = configPSOSettings(rotate)
+		}
+		return stage.SameValue(a, pc.New, y)
+	}
+	for _, pc := range en.PSOs {
+		if pc.Role != "baseline" {
+			continue
+		}
+		for _, a := range pc.Attrs {
+			if !set("baseline", stage.Field(a), pc.New) {
+				return nil, nil, false
+			}
+		}
+	}
+	cfg, err := config.Parse(out)
+	if err != nil {
+		return nil, nil, false
+	}
+	for _, pc := range en.PSOs {
+		if pc.Role != "rotate" {
+			continue
+		}
+		for _, a := range pc.Attrs {
+			if f := stage.Field(a); !holds(cfg, pc, a) && (f == "max_age" || f == "min_age") && !set("rotate", f, pc.New) {
+				return nil, nil, false
+			}
+		}
+	}
+	if cfg, err = config.Parse(out); err != nil {
+		return nil, nil, false
+	}
+	for _, pc := range en.PSOs {
+		for _, a := range pc.Attrs {
+			if !holds(cfg, pc, a) {
+				return nil, nil, false
+			}
+		}
+	}
+	// No other setting may change: a baseline value the rotate PSO
+	// inherits, when en does not stage it on the rotate PSO, would then
+	// be drift there.
+	before, err := config.Parse(raw)
+	if err != nil {
+		return nil, nil, false
+	}
+	b0, r0 := before.Domain().ResolvedPolicies()
+	b1, r1 := cfg.Domain().ResolvedPolicies()
+	was := map[string]ad.PSOSettings{"baseline": configPSOSettings(b0), "rotate": configPSOSettings(r0)}
+	now := map[string]ad.PSOSettings{"baseline": configPSOSettings(b1), "rotate": configPSOSettings(r1)}
+	for _, role := range []string{"baseline", "rotate"} {
+		for _, a := range ad.StageableAttributes {
+			staged := slices.ContainsFunc(en.PSOs, func(pc stage.PSOChange) bool { return pc.Role == role && slices.Contains(pc.Attrs, a) })
+			if !staged && !stage.SameValue(a, was[role], now[role]) {
+				return nil, nil, false
+			}
+		}
+	}
+	return out, cfg, true
 }
 
 // warnStagedNotInConfig warns when config version id, the one an applied
