@@ -725,6 +725,95 @@ The test account, group and exception only. The two event logs and their
 `.evtx` files stay with the install. `uninstall --plan` lists them, and the
 `.evtx` files are released only at the next reboot.
 
+## Check 10: staged PSO changes
+
+Proves release 4 (staged PSO changes) on the **production host**, with the
+real PSOs and no test PSOs: the PSO gMSA's rights, the refusal of a drifted
+change and one real change applied by `adhibp-pso` on a set date. It is the
+only check that changes the real policy, so take the usual change approval
+first, and run it after the cutover. The example change (history 24 to 15,
+complexity off) is a weakening one; substitute the real change and its due
+time (here 06:00 local on 2027-01-12, after the notice period). Use reason text
+without user names.
+
+### Steps
+
+1. `adhibp upgrade` to the release 4 build. `adhibp-pso` does not exist yet and
+   nothing else changes: `adhibp plan` says "No changes".
+2. In `adhibp.yaml` set `policies.staging: true` and `identities.pso` (for
+   example `gmsa: gmsa-hibp-pso`, `host: HOST01$`). Do not change any PSO
+   setting yet.
+3. `adhibp plan`. Expect: the gMSA `gmsa-hibp-pso` (create, enable), its "Log on
+   as a service" right, the service `adhibp-pso` (demand start), the folders
+   `state\pso`, `events\pso` and `logs\pso` with `staged.json`, `due.json`,
+   `pause.json` and `results.jsonl`, 9 ACEs per managed PSO (read plus eight
+   write-property) and one List Contents plus Read Control ACE on the Password
+   Settings Container, with the Domain Admin marks `[DA]` on the ACEs and the
+   gMSA. `adhibp apply -m "check 10"`. `adhibp plan` again says "No changes",
+   and `adhibp doctor gmsa-self` for the PSO gMSA (check 1) passes if it is run
+   as it.
+4. Verify the rights with `dsacls` (or `Get-Acl`) on each managed PSO and on
+   `CN=Password Settings Container,CN=System,<domain>`: the PSO gMSA has Read
+   (`GR`-level read) and write-property on exactly the eight attributes
+   `msDS-MinimumPasswordLength`, `msDS-PasswordHistoryLength`,
+   `msDS-PasswordComplexityEnabled`, `msDS-MaximumPasswordAge`,
+   `msDS-MinimumPasswordAge`, `msDS-LockoutThreshold`, `msDS-LockoutDuration`
+   and `msDS-LockoutObservationWindow`, and nothing else (no `precedence`, no
+   `msDS-PSOAppliesTo`, no generic write); on the container only List Contents
+   and Read Control. Check the file ACLs of `state\pso\*` (`icacls`) against
+   README "Staged PSO changes": `results.jsonl` gives the PSO gMSA read and
+   append only.
+5. **Drifted refusal.** Edit the PSO settings in `adhibp.yaml` to the real
+   change. `adhibp stage --at <now plus 1 hour, on the hour> --allow-weaken -m
+   "check 10"` (a time such as `"2026-12-18 14:00"`): it prints each setting
+   with `weakens`, exits 0 and raises 1802. Then edit one staged attribute on
+   the PSO by hand (history 24 to 23, with ADUC or `Set-ADFineGrainedPasswordPolicy`)
+   and wait for the tick at the due time: 1801 with `detail=drifted` in
+   `adhibp-Admin`, the PSOs unchanged but for your edit (nothing written), and
+   `adhibp-pso` log in `logs\pso\service.log` naming the setting. This is also the
+   proof that `adhibp-pso` can read PSOs by objectGUID as the PSO gMSA: if its
+   read fails, the result is `drifted` with a read error in the detail instead
+   of `expected X, found Y`, and the cause is a missing ACE (check the
+   Password Settings Container ACE and the per-PSO read ACE in step 4). Restore the
+   attribute by hand. `adhibp stage list` imports the result (a warning-free
+   run) and shows no staged changes; `adhibp history --all` has a
+   `staged_drifted` row.
+6. **The real change.** `adhibp stage --at "2027-01-12 06:00" --allow-weaken -m
+   "<reason>"`: exit 0, 1802 raised at severity 7, and a 1900 `action=stage`.
+   `adhibp stage list` shows the entry (due in local time and UTC, `weakens`).
+   `adhibp plan` shows the `staged` lines and "No changes" (pending changes
+   are not desired yet); `adhibp apply` would leave them. The hourly drift job
+   raises no 1400 while the entry is pending (read the log at the next tick
+   and the day after).
+7. **Morning of 2027-01-12.** At the 06:00 local sync tick (the first tick at or
+   after the due time): two 1800 events, one per PSO (baseline and rotate),
+   severity 7 because the change weakens, in `adhibp-Operational` and
+   `adhibp-Admin`, with `before` and `after`. The PSOs read history 15 and
+   complexity off (`Get-ADFineGrainedPasswordPolicy`). Then `adhibp stage list`
+   imports the result and shows no staged changes; `adhibp history` shows a new
+   version of kind `staged_pso`. The next hourly drift tick (07:00) raises no
+   1400, and `adhibp plan` says "No changes".
+
+### Pass and fail
+
+- Pass: every step shows what it says; the PSO gMSA holds exactly the rights
+  of step 4; nothing was written by the drifted run; the real change applied
+  once, at the due tick, with two 1800 events, and was imported as a
+  `staged_pso` version with no drift and no plan change after it.
+- Fail: a right beyond step 4, a write while a PSO had drifted, a change applied
+  before its due time or after more than 24 hours (a `late` 1801), a 1400
+  while the change was pending or after it applied, an import that does not
+  record a version, or a warning about `results.jsonl` (unknown or mistimed
+  results: something other than `adhibp-pso` wrote it). Stop and report back.
+
+### Cleanup
+
+Staging stays on if you will stage again. To turn it off: set
+`policies.staging: false`, remove `identities.pso`, `adhibp plan` and `adhibp
+apply -m "check 10 cleanup"` (this revokes the PSO gMSA's ACEs and warns about
+the leftovers), then stop and delete `adhibp-pso` and remove its logon right,
+gMSA and folders by hand as the warning says.
+
 ## Cutover
 
 Do this only after checks 1 to 5 pass. Check 6 is the first night of step 2.
