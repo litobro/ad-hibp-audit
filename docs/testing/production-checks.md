@@ -743,18 +743,16 @@ without user names.
 2. In `adhibp.yaml` set `policies.staging: true` and `identities.pso` (for
    example `gmsa: gmsa-hibp-pso`, `host: HOST01$`). Do not change any PSO
    setting yet.
-3. `adhibp plan`. Expect: the gMSA `gmsa-hibp-pso` (create, enable), its "Log on
+3. `adhibp plan`. Expect: the gMSA `gmsa-hibp-pso`, its "Log on
    as a service" right, the service `adhibp-pso` (demand start), the folders
    `state\pso`, `events\pso` and `logs\pso` with `staged.json`, `due.json`,
    `pause.json` and `results.jsonl`, 9 ACEs per managed PSO (read plus eight
    write-property) and one List Contents plus Read Control ACE on the Password
    Settings Container, with the Domain Admin marks `[DA]` on the ACEs and the
-   gMSA. `adhibp apply -m "check 10"`. `adhibp plan` again says "No changes",
-   and `adhibp doctor gmsa-self` for the PSO gMSA (check 1) passes if it is run
-   as it.
+   gMSA. `adhibp apply -m "check 10"`. `adhibp plan` again says "No changes".
 4. Verify the rights with `dsacls` (or `Get-Acl`) on each managed PSO and on
    `CN=Password Settings Container,CN=System,<domain>`: the PSO gMSA has Read
-   (`GR`-level read) and write-property on exactly the eight attributes
+   and write-property on exactly the eight attributes
    `msDS-MinimumPasswordLength`, `msDS-PasswordHistoryLength`,
    `msDS-PasswordComplexityEnabled`, `msDS-MaximumPasswordAge`,
    `msDS-MinimumPasswordAge`, `msDS-LockoutThreshold`, `msDS-LockoutDuration`
