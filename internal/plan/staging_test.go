@@ -536,3 +536,39 @@ func TestStagingFilesCreateOnly(t *testing.T) {
 		t.Fatalf("plan after apply: %+v", again.Changes)
 	}
 }
+
+// With staging off, an installed adhibp-pso service is named in a warning
+// with the manual steps; with no such service there is none.
+func TestStagingOffWarnsInstalledPSOService(t *testing.T) {
+	e := newStagingEnv(t)
+	withApplyDB(t, e)
+	if err := e.apply(t, e.build(t)); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("testdata/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setConfig(t, src)
+	warned := func(p *Plan) string {
+		for _, w := range p.Warnings {
+			if strings.Contains(w, PSOService) {
+				return w
+			}
+		}
+		return ""
+	}
+	w := warned(e.build(t))
+	for _, want := range []string{"service adhibp-pso is installed but policies.staging is off", "sc.exe stop adhibp-pso", "sc.exe delete adhibp-pso", `CORP\` + psoSAM} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warning %q lacks %q", w, want)
+		}
+	}
+	delete(e.host.Services, PSOService)
+	if w := warned(e.build(t)); w != "" {
+		t.Errorf("no service, yet warning %q", w)
+	}
+	if w := warned(newEnv(t).build(t)); w != "" {
+		t.Errorf("fresh install, staging off: warning %q", w)
+	}
+}

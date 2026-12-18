@@ -1449,6 +1449,23 @@ func (df *differ) services() error {
 			df.add(Change{Kind: "service", Action: "update", Target: s.Name, Detail: strings.Join(diffs, "; "), Op: &Op{Type: opService, Service: &spec}})
 		}
 	}
+	if df.m.PSO == nil {
+		// Staging was turned off (or identities.pso removed): plan revokes
+		// the PSO gMSA's ACEs, but removing a service is left to the
+		// administrator, as uninstall leaves every removal.
+		cur, exists, err := df.host.Service(PSOService)
+		if err != nil {
+			return fmt.Errorf("plan: service %s: %w", PSOService, err)
+		}
+		if exists {
+			acct := cur.Account
+			if acct == "" {
+				acct = "its gMSA"
+			}
+			df.warn("service %s is installed but policies.staging is off: stop and delete it by hand (sc.exe stop %s, sc.exe delete %s), "+
+				"then delete %s by hand if nothing else uses it (adhibp uninstall --plan lists it)", PSOService, PSOService, PSOService, acct)
+		}
+	}
 	return nil
 }
 
