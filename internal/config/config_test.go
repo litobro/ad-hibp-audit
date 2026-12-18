@@ -385,3 +385,29 @@ func TestEventLogConfigBoolAndMapping(t *testing.T) {
 		t.Fatalf("example config: %+v %v", cfg.Outputs.EventLog, err)
 	}
 }
+
+// A config with no eventlog key, or a null one, keeps the Application log
+// (the struct comment and README promise it): the CLI forces the output on
+// and must not drop admin events from the log a SIEM still reads.
+func TestEventLogAbsentKeepsLegacy(t *testing.T) {
+	for name, repl := range map[string]string{"absent": "", "null": "  eventlog:\n"} {
+		cfg, err := Parse([]byte(strings.Replace(example(t), "  eventlog: true\n", repl, 1)))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := cfg.Outputs.EventLog; got != (EventLogConfig{LegacyApplicationLog: true}) {
+			t.Errorf("%s: got %+v, want legacy on and the output off", name, got)
+		}
+	}
+}
+
+// Keys under the eventlog mapping are checked like every other key: a typo
+// must not silently turn an output off.
+func TestEventLogMappingRejectsUnknownKeys(t *testing.T) {
+	for _, bad := range []string{"{enabeld: true}", "{enabled: true, legacy_aplication_log: false}"} {
+		_, err := Parse([]byte(strings.Replace(example(t), "eventlog: true", "eventlog: "+bad, 1)))
+		if err == nil {
+			t.Errorf("eventlog: %s accepted", bad)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -117,5 +118,19 @@ func TestHourlyAlignsToTopOfHour(t *testing.T) {
 	got = Hourly().Next(time.Date(2027, 6, 1, 10, 17, 0, 0, ist))
 	if want := time.Date(2027, 6, 1, 11, 0, 0, 0, ist); !got.Equal(want) {
 		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// Hourly().Next(time.Now()) kept Go's monotonic clock reading, so the loop
+// compared run times on the monotonic clock: when Windows time sync moved
+// the wall clock, hourly jobs fired a few ms before the hour, were scheduled
+// again for the same hour and fired twice ("previous run still going;
+// skipped", two heartbeats; prod, every hour, 2026-12-17/18).
+func TestNextHasNoMonotonicReading(t *testing.T) {
+	now := time.Now()
+	for name, s := range map[string]Spec{"hourly": Hourly(), "daily": Daily("01:30", time.UTC)} {
+		if got := s.Next(now); strings.Contains(got.String(), "m=") {
+			t.Errorf("%s: Next carries a monotonic reading: %s", name, got)
+		}
 	}
 }

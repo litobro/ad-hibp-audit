@@ -654,7 +654,8 @@ time of each step: the event lists below are read from the logs by time.
    `adhibp-Admin` holds only events of severity 7 or more (for example a
    1300 or 1302 if the host raised one): no 1000, 1001 or 1600 is in it.
 4. `adhibp pause 2h -m "check 9"`. It prints `paused until ...` and that a
-   sync job or audit run already in progress finishes as it started; 1920 is in
+   sync job already in progress finishes as it started and an audit run in
+   progress writes nothing unless it has already started writing; 1920 is in
    `adhibp-Operational` (severity 5, with `until`, `reason`, `caller` and
    `via=cli`) and a 1900 with `action=pause`. `adhibp status` leads with a
    `PAUSED until ... (since ...) by ...: check 9` line. `adhibp pause 8d -m x`, `adhibp
@@ -695,8 +696,10 @@ time of each step: the event lists below are read from the logs by time.
 10. Dashboard as a **`status_group` member** who is not an administrator
     (`runas`): `adhibp ui` shows the same screens, `?` says the view is
     read-only, the keys `u x X R p P o s a H` do nothing, and the History tab says it
-    needs an elevated administrator. As an elevated administrator whose
-    prompt is not elevated, the result is the same.
+    needs an elevated administrator. An administrator whose prompt is not
+    elevated and who is not in `status_group` cannot read the status pipe:
+    every pane says access is denied, the dashboard says to run elevated or
+    join `status_group`, and the flagged count shows `?`.
 11. 80 by 24 over RDP: connect to the test host over RDP, open a plain
     console window sized 80 by 24 (`mode con cols=80 lines=24`) and run
     `adhibp ui`. Every tab fits, no line wraps, the footer is on the last row,

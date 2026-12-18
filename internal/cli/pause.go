@@ -91,7 +91,7 @@ func runPause(args []string, e *env) int {
 	})
 	e.adminAction("pause", reason, "until", until.Format(time.RFC3339))
 	fmt.Fprintf(e.out, "paused until %s (%s)\n", until.Local().Format("2006-01-02 15:04 MST"), d)
-	fmt.Fprintln(e.out, "a sync job or audit run already in progress finishes as it started")
+	fmt.Fprintln(e.out, "a sync job already in progress finishes as it started; an audit run in progress writes nothing unless it has already started writing")
 	// A failed refresh leaves the sync with an older snapshot that does not
 	// show the pause: like enforce off, remove it so the sync runs dry.
 	if err := e.refreshSnapshot(&c, db, true, "pause"); err != nil {

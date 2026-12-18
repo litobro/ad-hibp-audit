@@ -193,27 +193,46 @@ func WriteMessage(w io.Writer, v any) error {
 }
 
 // ReadMessage reads one JSON line (at most MaxMessage bytes) into v. Unknown
-// fields are rejected.
+// fields are rejected: the service reads requests with it.
 func ReadMessage(r io.Reader, v any) error {
+	line, err := readLine(r)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
+// ReadResponse reads one reply line like ReadMessage but ignores fields it
+// does not know: a newer service may add them, and an older client (the
+// installed build running `upgrade`) must still read its answer.
+func ReadResponse(r io.Reader, resp *Response) error {
+	line, err := readLine(r)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(line, resp)
+}
+
+// readLine reads one newline-terminated line of at most MaxMessage bytes.
+func readLine(r io.Reader) ([]byte, error) {
 	br := bufio.NewReaderSize(io.LimitReader(r, MaxMessage), 4096)
 	var line []byte
 	for {
 		chunk, err := br.ReadSlice('\n')
 		line = append(line, chunk...)
 		if err == nil {
-			break
+			return line, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if errors.Is(err, io.EOF) && len(line) >= MaxMessage {
-			return fmt.Errorf("message exceeds %d bytes", MaxMessage)
+			return nil, fmt.Errorf("message exceeds %d bytes", MaxMessage)
 		}
-		return fmt.Errorf("read message: %w", err)
+		return nil, fmt.Errorf("read message: %w", err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(line))
-	dec.DisallowUnknownFields()
-	return dec.Decode(v)
 }
 
 // Handler answers pipe requests. Its functions may be nil, in which case the

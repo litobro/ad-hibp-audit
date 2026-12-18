@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -59,14 +60,14 @@ func (e *env) deliverEvent(ev events.Event) {
 	}
 	all := sys
 	all.EventLog.Enabled = platformEventLog
-	if sendEvent(ev, all, spool) != nil {
+	if sendEvent(ev, all, spool, e.channelNotice) != nil {
 		if platformEventLog {
-			if err := sendEvent(ev, config.Outputs{EventLog: config.EventLogConfig{Enabled: true, LegacyApplicationLog: sys.EventLog.LegacyApplicationLog}, AccountNames: sys.AccountNames}, ""); err != nil {
+			if err := sendEvent(ev, config.Outputs{EventLog: config.EventLogConfig{Enabled: true, LegacyApplicationLog: sys.EventLog.LegacyApplicationLog}, AccountNames: sys.AccountNames}, "", e.channelNotice); err != nil {
 				fmt.Fprintf(e.errOut, "adhibp: event log unavailable (%v); event %d: %s\n", err, ev.ID, ev.Name)
 			}
 		}
 		if len(sys.Syslog) > 0 {
-			if err := sendEvent(ev, sys, spool); err != nil {
+			if err := sendEvent(ev, sys, spool, e.channelNotice); err != nil {
 				fmt.Fprintf(e.errOut, "adhibp: event %d not sent to syslog: %v\n", ev.ID, err)
 			}
 		}
@@ -98,15 +99,27 @@ func (e *env) writeCLIJSONL(root string, ev events.Event) error {
 // sendEvent delivers ev through a bus built from oc and closes it within
 // cliCloseWait. Only a bus that cannot be built is an error; once built,
 // delivery is best effort.
-func sendEvent(ev events.Event, oc config.Outputs, spool string) error {
+func sendEvent(ev events.Event, oc config.Outputs, spool string, notice func(string)) error {
 	if !oc.EventLog.Enabled && len(oc.Syslog) == 0 {
 		return nil
 	}
-	bus, err := outputs.NewBus(oc, spool, nil, outputs.WithCloseTimeout(cliCloseWait))
+	bus, err := outputs.NewBus(oc, spool, nil, outputs.WithCloseTimeout(cliCloseWait), outputs.WithNotice(notice))
 	if err != nil {
 		return err
 	}
 	bus.Emit(ev)
 	_ = bus.Close()
 	return nil
+}
+
+// channelNoticed makes the bus notice (the Event Log channels are not
+// registered) print once per process: every event builds its own bus.
+var channelNoticed atomic.Bool
+
+// channelNotice writes a bus notice to the command's errOut, which the
+// dashboard buffers, once per process.
+func (e *env) channelNotice(s string) {
+	if channelNoticed.CompareAndSwap(false, true) {
+		fmt.Fprintln(e.errOut, "adhibp: "+s)
+	}
 }

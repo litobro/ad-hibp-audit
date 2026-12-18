@@ -305,6 +305,13 @@ func (c *EventLogConfig) UnmarshalYAML(n *yaml.Node) error {
 		*c = EventLogConfig{Enabled: b, LegacyApplicationLog: true}
 		return nil
 	case yaml.MappingNode:
+		// n.Decode does not inherit the parent decoder's KnownFields: check
+		// the keys here so a typo cannot silently turn an output off.
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if k := n.Content[i].Value; k != "enabled" && k != "legacy_application_log" {
+				return fmt.Errorf("line %d: field %s not found in eventlog (want enabled, legacy_application_log)", n.Content[i].Line, k)
+			}
+		}
 		type plain EventLogConfig
 		v := plain{LegacyApplicationLog: true}
 		if err := n.Decode(&v); err != nil {
@@ -342,6 +349,10 @@ func parse(raw []byte, name string) (*Config, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	var c Config
+	// A missing outputs.eventlog keeps the Application log (decoding an
+	// absent key leaves this default alone; a null one is handled in
+	// UnmarshalYAML).
+	c.Outputs.EventLog.LegacyApplicationLog = true
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", name, err)
 	}

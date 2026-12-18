@@ -277,3 +277,78 @@ func TestSetPauseRefusesControlCharacters(t *testing.T) {
 		}
 	}
 }
+
+// Right after an upgrade audit.db is still at schema 6 until something opens
+// it read-write; a read-only open (history --all, the dashboard) must see no
+// pause rather than fail and drop every other ledger row (Fable R3 review M4).
+func TestPauseReadsOnSchema6(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	db, err := open(path, false, auditMigrations[:6])
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	a, err := OpenAudit(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if h, err := a.PauseHistory(); err != nil || len(h) != 0 {
+		t.Fatalf("PauseHistory on schema 6: %+v %v", h, err)
+	}
+	if p, err := a.PauseRow(); err != nil || p != nil {
+		t.Fatalf("PauseRow on schema 6: %+v %v", p, err)
+	}
+}
+
+// The audit's ExpirePause and the CLI's pause run in different processes on
+// the same audit.db. A pause committed between ExpirePause's read and its
+// delete must not fail the nightly with "database is locked" (Fable R3
+// review M5): the expiry takes the write lock before it reads.
+func TestExpirePauseRacesPause(t *testing.T) {
+	a, p := newAudit(t)
+	b, err := OpenAudit(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 400; i++ {
+			at := t0.Add(time.Duration(i) * time.Minute)
+			_ = b.SetPause(PauseState{Since: at.Add(-time.Hour), Until: at.Add(-time.Second), By: "alice", Reason: "x"})
+		}
+	}()
+	for i := 0; i < 400; i++ {
+		if _, _, err := a.ExpirePause(t0.Add(time.Duration(i)*time.Minute), "adhibp-audit"); err != nil {
+			t.Fatalf("ExpirePause %d: %v", i, err)
+		}
+	}
+	<-done
+}
+
+// resume (ClearPause) races the audit's own writes to audit.db the same way
+// ExpirePause did: it takes the write lock first (Fable v2.3.1 review M6).
+func TestClearPauseRacesWriter(t *testing.T) {
+	a, p := newAudit(t)
+	b, err := OpenAudit(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 400; i++ {
+			at := t0.Add(time.Duration(i) * time.Minute)
+			_ = b.SetPause(PauseState{Since: at, Until: at.Add(time.Hour), By: "alice", Reason: "x"})
+		}
+	}()
+	for i := 0; i < 400; i++ {
+		if err := a.ClearPause("resume", "bob", "done", t0.Add(time.Duration(i)*time.Minute)); err != nil && !errors.Is(err, ErrNotPaused) {
+			t.Fatalf("ClearPause %d: %v", i, err)
+		}
+	}
+	<-done
+}

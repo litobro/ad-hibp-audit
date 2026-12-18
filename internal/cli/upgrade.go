@@ -830,6 +830,9 @@ func (u *upgrade) manualRollback(ctx context.Context, now, restore, yes bool) in
 		if err != nil {
 			return e.finish("upgrade", err)
 		}
+		if err := refuseWhilePaused(paths.AuditDB(), e.now()); err != nil {
+			return e.finish("upgrade", err)
+		}
 		u.listLoss(snapDir, at)
 	} else if err := u.prevAccepts(ctx, snapDir); err != nil {
 		return e.finish("upgrade", err)
@@ -1080,6 +1083,27 @@ func (u *upgrade) versionsSince(at time.Time) ([]string, error) {
 		}
 	}
 	return ids, nil
+}
+
+// refuseWhilePaused refuses --restore-snapshot while a pause is active: the
+// snapshot's audit.db is from before the pause, so the build rolled back to
+// would enforce at its next nightly without anyone resuming. A missing or
+// unreadable audit.db is not a reason to refuse a recovery.
+func refuseWhilePaused(path string, now time.Time) error {
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	db, err := state.OpenAudit(path, true)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	p, err := db.Pause(now)
+	if err != nil || p == nil {
+		return nil
+	}
+	return fmt.Errorf("enforcement is paused until %s (%s: %s), and the snapshot's audit.db is from before the pause, so the rolled-back build would enforce at its next nightly: run adhibp resume -m <reason> first, then roll back and pause again if needed",
+		p.Until.UTC().Format(time.RFC3339), p.By, p.Reason)
 }
 
 // flagsSince counts audit.db flags rows changed after at, read-only.

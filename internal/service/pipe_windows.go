@@ -420,7 +420,7 @@ func Call(req Request) (Response, error) {
 		return Response{}, err
 	}
 	var resp Response
-	if err := ReadMessage(f, &resp); err != nil {
+	if err := ReadResponse(f, &resp); err != nil {
 		return Response{}, err
 	}
 	return resp, nil

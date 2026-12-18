@@ -188,7 +188,7 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `drift revert -m <reason> [--yes]` | Plans the last applied version against live state, shows the plan and the current differences, asks to confirm and applies, fixing only what drifted. Records a new version of kind `drift_revert`. |
 | `drift adopt <object> <attribute>... \| all -m <reason> [--yes] [--discard-edits]` | Writes the live values of the named drifted PSO settings into the config and applies that as a new version of kind `drift_adopt`. |
 | `version` | Prints the version, commit and build date. |
-| `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. |
+| `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. Run it with the new build (`.\adhibp-new.exe upgrade .\adhibp-new.exe -m ...`): it finds the install from the service, and a build up to v2.3.0 cannot read the reply of a newer service whose status has new fields, so run by the installed build it waits 60 s and rolls back (1931 `no_answer`). |
 | `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once no database (`apply.db`, `state.db`, `audit.db`) is at a higher schema than its copy in the snapshot taken before the upgrade from that build (`admin\upgrade-<previous version>\`) and the previous build's `plan` accepts the current state. If either fails because of a newer database schema or config keys, the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. A `plan` failure for any other reason (the directory unreachable, say) is shown with its first line: fix it and retry. Rolling back to a build from before config history always needs `--restore-snapshot`: its `apply.db` has no history tables, the new build adds them, and the old build refuses a schema newer than its own. It also recovers an install whose exe is missing while `.prev` exists. |
 | `service sync\|audit` | The service entry points. `apply` configures the services to run these; you do not run them by hand. |
 
@@ -579,15 +579,27 @@ What stops while the pause is active:
 
 - The **sync** runs dry, as in report-only: it computes the group changes and
   writes none. Its summary (1600) carries `paused=true`.
-- The **audit** still runs, replicates and decides, but writes nothing:
-  every decision that would write is reported with `outcome=paused`, like a
-  dry run. A paused nightly run still records `last_nightly`, but it does not
+- The **audit** still runs, replicates and decides, but writes nothing to AD
+  or the flag ledger (it still records the hash store baseline): every
+  decision that would write is reported with `outcome=paused`, like a dry
+  run. A paused nightly run still records `last_nightly`, but it does not
   change the clean-run count, the backlog or the `auto` to `enforced`
   promotion, and it does not use up the backlog run. Its start and end
-  events (1000, 1001) carry `paused=true`.
+  events (1000, 1001) carry `paused=true`. An audit run outside the window
+  (`run audit --outside-window`) is a nightly too.
 
-A sync job or audit run already in progress finishes as it started; `pause`
-says so.
+What a pause defers arrives at the first nightly after it ends: every
+breached account the paused runs left alone is flagged then, at once, and a
+large batch can trip `max_new_per_run` (the circuit breaker). A pause that
+ends after the night's nightly has run (paused) is enforced at the next
+night's nightly, not at once; `adhibp run audit --outside-window` brings it
+forward. The sync starts no re-check while paused.
+
+A sync job already in progress finishes as it started. An audit run in
+progress reads the pause again just before its write phase, so a pause taken
+while it scans stops its writes (its 1001 carries `paused=true`); one that has
+already started writing finishes. Resuming never unpauses a run that started
+paused. `pause` says so.
 
 What continues: the hash refresh, the reports, the status pipe, drift checks,
 the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.
@@ -615,7 +627,8 @@ ended at ...".
 standard console window of at least 80 by 24, refreshes every 5 seconds, and
 needs an interactive terminal (it refuses redirected input). Run it from the
 install host; it reads the sync service's status pipe, so a `status_group`
-member can open it too.
+member can open it too. Anyone else, an administrator in a prompt that is not
+elevated included, is refused by the pipe: the dashboard says so.
 
 | Key | Tab |
 |---|---|
@@ -821,7 +834,8 @@ an upgrade and the next `apply`, events go to the Application log only, and
 the stop-timeout event 1310 goes to the Application log until `adhibp-Admin`
 exists. Each process checks which channels exist when it starts: an `apply`
 that registers them restarts a running `adhibp-sync`, which writes to them from
-then on; the audit service (it starts for each run) and each command use them
+then on (if an `apply` registers them and then fails, the next `apply` has no
+Event Log change and does not restart it: restart `adhibp-sync` by hand); the audit service (it starts for each run) and each command use them
 from their next start. Drift checks the channels only after the next `apply`
 (it records them in `desired.json`).
 
@@ -835,13 +849,20 @@ reboot; it is not deleted.
   channels and rewrites `desired.json`.
 - `audit.db` gains schema 7 (the `pause` and `pause_history` tables). v2.2.x
   refuses a newer schema, so `upgrade --rollback` to a v2.2.x build needs
-  `--restore-snapshot`; it lists the config versions and ledger changes that are lost.
+  `--restore-snapshot`; it lists the config versions and ledger changes that are lost,
+  and it refuses while a pause is active (the snapshot's `audit.db` is normally from
+  before the pause, so the older build would enforce at its next nightly): resume
+  first, and pause again on the older build if it knows pauses. It refuses even
+  when the pause predates the upgrade and the snapshot holds it.
 - A `snapshot.json` written during an active pause has a `pause` key that v2.2.x
   does not know, so v2.2.x cannot read it and runs the sync dry until a new
   snapshot is written. Resume before a rollback if that matters.
 - New: `exception extend <user> --expires <date|90d> -m <reason>` renews an
   exception (same owner and reason, the 365-day limit counts from the
-  extension; 1900 `action=exception_extend`).
+  extension; 1900 `action=exception_extend`). The new date may also be
+  earlier than the old one, and the exception's `created` becomes the
+  extension time, so `history --all` shows an `exception` row at that time
+  next to the `exception_extend` one.
 
 ## State on the host
 

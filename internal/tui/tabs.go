@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +113,9 @@ func (m Model) dashboardView(w, h int) []string {
 			l += " (showing the last answer)"
 		}
 		info = append(info, " "+l)
+		if errors.Is(m.statusErr, fs.ErrPermission) {
+			info = append(info, " access denied: run elevated, or join status_group")
+		}
 	}
 	if st != nil {
 		if p := st.Pause; p != nil {
@@ -182,6 +187,9 @@ func (m Model) jobLines(inner int) []string {
 }
 
 func (m Model) flagTitle() string {
+	if m.flagsErr != nil && len(m.flags) == 0 && m.flagsPart == nil && (m.status == nil || m.status.Flagged == nil) {
+		return "Flagged (?) · f to open"
+	}
 	n := len(m.flags)
 	if m.flagsPart != nil {
 		n += m.flagsPart.More

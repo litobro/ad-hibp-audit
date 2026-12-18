@@ -837,3 +837,26 @@ func TestStoreWatchWithoutStore(t *testing.T) {
 		t.Fatalf("1300: %+v", ev)
 	}
 }
+
+// While paused a re-check could only end in outcome=paused, and the flagged
+// account stays flagged, so every sync tick in the window would start one:
+// the sync starts no re-check during a pause (Fable R3 review M6).
+func TestSyncJobNoRecheckWhilePaused(t *testing.T) {
+	e := newSyncEnv(t)
+	e.result = syncer.Result{RecheckNeeded: true}
+	e.now = at(2, 0)
+	e.writePausedSnap(t, &state.SnapshotPause{Since: e.now.Add(-time.Hour), Until: e.now.Add(time.Hour), By: `CORP\admin`, Reason: "patching"})
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.starter.starts != 0 {
+		t.Fatalf("%d re-check starts while paused, want 0", e.starter.starts)
+	}
+	e.now = at(3, 30) // the pause has lapsed
+	if err := e.svc.syncJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.starter.starts != 1 {
+		t.Fatalf("%d re-check starts after the pause, want 1", e.starter.starts)
+	}
+}

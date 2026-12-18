@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -25,7 +26,7 @@ func (a *AuditDB) PauseRow() (*PauseState, error) {
 	var since, until int64
 	p := &PauseState{}
 	err := a.db.QueryRow(`SELECT since, until, by, reason FROM pause WHERE id = 1`).Scan(&since, &until, &p.By, &p.Reason)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || noTable(err, "pause") {
 		return nil, nil
 	}
 	if err != nil {
@@ -90,15 +91,14 @@ func (a *AuditDB) ClearPause(action, by, reason string, at time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Delete first, like ExpirePause: the transaction takes the write lock
+	// before it reads, so a concurrent write cannot make it fail at once.
 	var until int64
-	err = tx.QueryRow(`SELECT until FROM pause WHERE id = 1`).Scan(&until)
+	err = tx.QueryRow(`DELETE FROM pause WHERE id = 1 RETURNING until`).Scan(&until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotPaused
 	}
 	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM pause WHERE id = 1`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,
@@ -108,18 +108,37 @@ func (a *AuditDB) ClearPause(action, by, reason string, at time.Time) error {
 	return tx.Commit()
 }
 
-// ExpirePause reads the pause row and, if its Until is not after at, deletes
-// it and records an "expired" change by by, all in one transaction, so a
-// pause or resume landing at the same moment is never lost or misrecorded.
-// It returns the row if it is still active, expired=true if it was cleared,
-// and (nil, false, nil) if there is no row.
+// ExpirePause deletes the pause row if its Until is not after at and records
+// an "expired" change by by, all in one transaction, so a pause or resume
+// landing at the same moment is never lost or misrecorded. The transaction
+// starts with the delete, so it takes the write lock (waiting out the busy
+// timeout) before it reads: a deferred transaction that read first could not
+// upgrade to a write after another connection committed, and failed the
+// nightly with "database is locked". It returns the row if it is still
+// active, expired=true if it was cleared, and (nil, false, nil) if there is
+// no row.
 func (a *AuditDB) ExpirePause(at time.Time, by string) (active *PauseState, expired bool, err error) {
 	tx, err := a.db.Begin()
 	if err != nil {
 		return nil, false, err
 	}
 	defer tx.Rollback()
-	var since, until int64
+	var until int64
+	err = tx.QueryRow(`DELETE FROM pause WHERE id = 1 AND until <= ? RETURNING until`, ts(at)).Scan(&until)
+	switch {
+	case err == nil:
+		if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,
+			ts(at), "expired", until, by, ""); err != nil {
+			return nil, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, false, err
+	}
+	var since int64
 	p := &PauseState{}
 	err = tx.QueryRow(`SELECT since, until, by, reason FROM pause WHERE id = 1`).Scan(&since, &until, &p.By, &p.Reason)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -129,20 +148,7 @@ func (a *AuditDB) ExpirePause(at time.Time, by string) (active *PauseState, expi
 		return nil, false, err
 	}
 	p.Since, p.Until = fromTS(since), fromTS(until)
-	if p.Until.After(at) {
-		return p, false, nil
-	}
-	if _, err := tx.Exec(`DELETE FROM pause WHERE id = 1`); err != nil {
-		return nil, false, err
-	}
-	if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,
-		ts(at), "expired", until, by, ""); err != nil {
-		return nil, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, false, err
-	}
-	return nil, true, nil
+	return p, false, nil
 }
 
 // PauseChange is one pause_history row.
@@ -154,6 +160,9 @@ type PauseChange struct {
 // PauseHistory returns every recorded pause change, oldest first.
 func (a *AuditDB) PauseHistory() ([]PauseChange, error) {
 	rows, err := a.db.Query(`SELECT at, action, until, by, reason FROM pause_history ORDER BY at, id`)
+	if noTable(err, "pause_history") {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -169,4 +178,11 @@ func (a *AuditDB) PauseHistory() ([]PauseChange, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// noTable reports whether err says table does not exist: a read-only open of
+// an audit.db still at schema 6 (before anything opened it read-write after
+// an upgrade to schema 7) has no pause tables, and that means no pause.
+func noTable(err error, table string) bool {
+	return err != nil && strings.Contains(err.Error(), "no such table: "+table)
 }
