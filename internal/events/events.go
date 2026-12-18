@@ -43,10 +43,12 @@ const (
 	EvHeartbeat     = 1700
 	// Staged PSO changes (design R4 10): applied (severity 7 when it
 	// weakens; the service sets it), not applied (drifted, paused,
-	// write_failed or late), and a weakening change staged.
+	// write_failed or late), a weakening change staged, and adhibp-pso
+	// not started by the sync for a due change.
 	EvStagedApplied    = 1800
 	EvStagedNotApplied = 1801
 	EvWeakenStaged     = 1802
+	EvPSONotStarted    = 1803
 	EvAdminAction      = 1900
 	EvEnforceMode      = 1910
 	// Pause (design R3): an operator pause of the nightly pipeline, its
@@ -92,6 +94,7 @@ var table = map[int]def{
 	EvStagedApplied:     {"Staged PSO change applied", 5},
 	EvStagedNotApplied:  {"Staged PSO change not applied", 7},
 	EvWeakenStaged:      {"Weakening PSO change staged", 7},
+	EvPSONotStarted:     {"Staged PSO change service not started", 7},
 	EvAdminAction:       {"Admin action", 3},
 	EvEnforceMode:       {"Enforcement mode changed", 5},
 	EvPaused:            {"Paused", 5},

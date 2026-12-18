@@ -903,8 +903,9 @@ func TestStartPSOJobDue(t *testing.T) {
 	if err := run(); err != nil || e.starter.starts != 0 {
 		t.Fatalf("no file: %v, %d starts", err, e.starter.starts)
 	}
-	// Due tomorrow, and 26 h ago: none.
-	writeDue(t, e, e.now.Add(24*time.Hour), e.now.Add(-26*time.Hour))
+	// Due tomorrow: none. (A due time older than 25 h starts it once a
+	// day: TestStartPSOJobOldDueOncePerDay.)
+	writeDue(t, e, e.now.Add(24*time.Hour))
 	if err := run(); err != nil || e.starter.starts != 0 {
 		t.Fatalf("not due: %v, %d starts", err, e.starter.starts)
 	}

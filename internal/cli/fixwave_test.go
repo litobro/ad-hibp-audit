@@ -152,3 +152,27 @@ func TestStageCancelRewritesDesired(t *testing.T) {
 		t.Fatal("cancelled values accepted after due")
 	}
 }
+
+// I1 (c): an entry more than 24 h past due with no final result is
+// flagged by plan, stage list and the import.
+func TestOverdueStagedEntryWarns(t *testing.T) {
+	h, _, ent := stagingInstalled(t)
+	want := "staged change " + ent.ID + " was due " + ent.Due.UTC().Format(time.RFC3339) + " and has no result: check adhibp-pso, then cancel or re-stage"
+	h.now = ent.Due.Add(23 * time.Hour)
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "paused"}) // not final
+	if h.importNow(); strings.Contains(h.err.String(), "has no result") {
+		t.Fatalf("23 h past due: %s", h.err.String())
+	}
+	h.now = ent.Due.Add(25 * time.Hour)
+	if h.importNow(); !strings.Contains(h.err.String(), want) {
+		t.Fatalf("import: %s", h.err.String())
+	}
+	h.reset()
+	if code, out := h.cmdOut(runPlan); !strings.Contains(out+h.err.String(), want) {
+		t.Fatalf("plan: exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.reset()
+	if code, out := h.cmdOut(func(a []string, e *env) int { return runStage(append([]string{"list"}, a...), e) }); !strings.Contains(out+h.err.String(), want) {
+		t.Fatalf("stage list: exit %d\n%s%s", code, out, h.err.String())
+	}
+}

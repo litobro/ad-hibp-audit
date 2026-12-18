@@ -89,6 +89,11 @@ type SyncService struct {
 
 	// psoDueLogged is when an unreadable due.json was last logged (once a day).
 	psoDueLogged time.Time
+	// psoAlerted is when each 1803 detail code last alerted (once a day);
+	// psoOldStarted is when adhibp-pso was last started for due times
+	// older than psoDueWindow only (once a day). Guarded by psoMu.
+	psoAlerted    map[string]time.Time
+	psoOldStarted time.Time
 
 	mu         sync.Mutex
 	gaps       *int
@@ -356,37 +361,52 @@ func (s *SyncService) startAudit(why string) error {
 	return nil
 }
 
-// psoDueWindow is how far back a due time still starts adhibp-pso: older
-// ones are the CLI import's or a 1801 "late" from an earlier start.
+// psoDueWindow is how far back a due time starts adhibp-pso every hour;
+// an older one starts it at most once a day (it records the entry late).
 const psoDueWindow = 25 * time.Hour
 
-// startPSOJob starts adhibp-pso when a staged change is due (any due.json
-// time in [now-25h, now]). The service itself handles pause, late and drift,
-// so a pause does not stop the start.
+// 1803 detail codes: why a due staged change did not start adhibp-pso.
+const (
+	psoDueUnreadable = "due_unreadable"
+	psoQueryFailed   = "query_failed"
+	psoStartFailed   = "start_failed"
+)
+
+// startPSOJob starts adhibp-pso when a staged change is due: every hour
+// for a due.json time in [now-25h, now], and at most once a day when every
+// due time is older (adhibp-pso then records it late, and the CLI import
+// removes it). The service itself handles pause, late and drift, so a
+// pause does not stop the start. A due change that cannot be started
+// raises 1803, at most once a day per cause.
 func (s *SyncService) startPSOJob(context.Context) error {
 	now := s.Now()
+	s.psoMu.Lock()
+	defer s.psoMu.Unlock()
 	d, err := stage.ReadDue(s.Paths.PSODue())
 	if err != nil {
 		if s.psoDueLogged.IsZero() || now.Sub(s.psoDueLogged) >= 24*time.Hour {
 			s.psoDueLogged = now
 			s.logf("start-pso: due.json unreadable, not started: %v", err)
 		}
+		s.psoAlert(now, psoDueUnreadable)
 		return nil
 	}
-	due := false
+	recent, old := false, false
 	for _, t := range d.Due {
-		if !t.Before(now.Add(-psoDueWindow)) && !t.After(now) {
-			due = true
-			break
+		switch {
+		case t.After(now):
+		case !t.Before(now.Add(-psoDueWindow)):
+			recent = true
+		default:
+			old = true
 		}
 	}
-	if !due {
+	if !recent && (!old || !s.psoOldStarted.IsZero() && now.Sub(s.psoOldStarted) < 24*time.Hour) {
 		return nil
 	}
-	s.psoMu.Lock()
-	defer s.psoMu.Unlock()
 	running, err := s.Starter.Running(PSOServiceName)
 	if err != nil {
+		s.psoAlert(now, psoQueryFailed)
 		return fmt.Errorf("query %s: %w", PSOServiceName, err)
 	}
 	if running {
@@ -396,10 +416,27 @@ func (s *SyncService) startPSOJob(context.Context) error {
 		if errors.Is(err, ErrAlreadyRunning) {
 			return fmt.Errorf("%w: pso already running", ErrSkipped)
 		}
+		s.psoAlert(now, psoStartFailed)
 		return fmt.Errorf("start %s: %w", PSOServiceName, err)
+	}
+	if !recent {
+		s.psoOldStarted = now
 	}
 	s.logf("start-pso: started %s", PSOServiceName)
 	return nil
+}
+
+// psoAlert raises 1803 with detail unless it was raised in the last 24 h.
+// The caller holds psoMu.
+func (s *SyncService) psoAlert(now time.Time, detail string) {
+	if t, ok := s.psoAlerted[detail]; ok && now.Sub(t) < 24*time.Hour {
+		return
+	}
+	if s.psoAlerted == nil {
+		s.psoAlerted = map[string]time.Time{}
+	}
+	s.psoAlerted[detail] = now
+	emit(s, s.logf, events.EvPSONotStarted, map[string]string{"detail": detail})
 }
 
 // hashesJob downloads a new hash store version (design section 6.2).

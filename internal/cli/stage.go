@@ -195,6 +195,11 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 	for _, en := range s.Entries {
 		if _, ok := final[en.ID]; ok {
 			done = append(done, en)
+		} else if now.Sub(en.Due) > overdueAfter {
+			// adhibp-pso records late for it once started: it was not
+			// started, or could not record a result.
+			fmt.Fprintf(e.errOut, "warning: staged change %s was due %s and has no result: check adhibp-pso, then cancel or re-stage\n",
+				en.ID, en.Due.UTC().Format(time.RFC3339))
 		}
 	}
 	if len(done) == 0 {
@@ -319,6 +324,10 @@ const (
 	maxResultAhead = 5 * time.Minute
 	resultSkew     = time.Minute
 )
+
+// overdueAfter is how long past due an entry may be without a final result
+// before the CLI flags it (adhibp-pso records late past 24 h).
+const overdueAfter = 24 * time.Hour
 
 // check is the verification of one applied entry (verifyAll).
 type check struct {
