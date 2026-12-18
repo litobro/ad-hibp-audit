@@ -618,7 +618,8 @@ ended at ...".
 standard console window of at least 80 by 24, refreshes every 5 seconds, and
 needs an interactive terminal (it refuses redirected input). Run it from the
 install host; it reads the sync service's status pipe, so a `status_group`
-member can open it too.
+member can open it too. Anyone else, an administrator in a prompt that is not
+elevated included, is refused by the pipe: the dashboard says so.
 
 | Key | Tab |
 |---|---|

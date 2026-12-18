@@ -696,8 +696,10 @@ time of each step: the event lists below are read from the logs by time.
 10. Dashboard as a **`status_group` member** who is not an administrator
     (`runas`): `adhibp ui` shows the same screens, `?` says the view is
     read-only, the keys `u x X R p P o s a H` do nothing, and the History tab says it
-    needs an elevated administrator. As an elevated administrator whose
-    prompt is not elevated, the result is the same.
+    needs an elevated administrator. An administrator whose prompt is not
+    elevated and who is not in `status_group` cannot read the status pipe:
+    every pane says access is denied, the dashboard says to run elevated or
+    join `status_group`, and the flagged count shows `?`.
 11. 80 by 24 over RDP: connect to the test host over RDP, open a plain
     console window sized 80 by 24 (`mode con cols=80 lines=24`) and run
     `adhibp ui`. Every tab fits, no line wraps, the footer is on the last row,
