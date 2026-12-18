@@ -373,3 +373,37 @@ func TestRelayReplicationFailedAlert(t *testing.T) {
 		t.Fatalf("relayed %+v", got)
 	}
 }
+
+func TestRelayPSOAlerts(t *testing.T) {
+	r := newRelayEnv(t)
+	if err := os.MkdirAll(r.p.PSOEvents(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(r.p.PSOEvents(), "events-2026-12-04.jsonl")
+	line := eventLine(t, events.EvPrivilegedFlag, r.now.Add(-time.Hour), map[string]string{"user": "admin1", "run_id": "p1"})
+	if err := os.WriteFile(f, line, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := &fakeSink{limit: -1}
+	for i := 0; i < 2; i++ {
+		n, err := relayAuditAlerts(context.Background(), r.p.PSOEvents(), r.p.PSORelayCursor(), r.now, out)
+		if err != nil || (i == 0 && n != 1) || (i == 1 && n != 0) {
+			t.Fatalf("pass %d: n=%d err=%v", i, n, err)
+		}
+	}
+	if _, err := os.Stat(r.p.RelayCursor()); err == nil {
+		t.Fatal("audit cursor written by the PSO relay")
+	}
+	// relayJob relays both directories, each with its own cursor.
+	s := &SyncService{Cfg: testConfig(), Paths: r.p, Now: func() time.Time { return r.now }, Relay: out}
+	s.Cfg.Domains[0].Policies.Staging = true
+	if err := os.WriteFile(f, append(line, eventLine(t, events.EvPrivilegedFlag, r.now.Add(-time.Minute), map[string]string{"user": "admin2", "run_id": "p2"})...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.relayJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.evs) != 2 {
+		t.Fatalf("%d events relayed, want 2", len(out.evs))
+	}
+}

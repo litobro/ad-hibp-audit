@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/hashstore"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
@@ -25,6 +27,7 @@ type fakeStarter struct {
 	running  bool
 	startErr error
 	starts   int
+	names    []string
 }
 
 func (f *fakeStarter) Running(string) (bool, error) {
@@ -36,13 +39,14 @@ func (f *fakeStarter) Running(string) (bool, error) {
 func (f *fakeStarter) Start(name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if name != AuditServiceName {
+	if name != AuditServiceName && name != PSOServiceName {
 		return fmt.Errorf("unexpected service %q", name)
 	}
 	if f.startErr != nil {
 		return f.startErr
 	}
 	f.starts++
+	f.names = append(f.names, name)
 	f.running = true
 	return nil
 }
@@ -858,5 +862,96 @@ func TestSyncJobNoRecheckWhilePaused(t *testing.T) {
 	}
 	if e.starter.starts != 1 {
 		t.Fatalf("%d re-check starts after the pause, want 1", e.starter.starts)
+	}
+}
+
+func writeDue(t *testing.T, e *syncEnv, times ...time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(e.svc.Paths.PSODir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(stage.Due{Version: 1, Due: times})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.svc.Paths.PSODue(), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hasJob(s *SyncService, name string) bool {
+	for _, j := range s.Jobs() {
+		if j.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStartPSOJobDue(t *testing.T) {
+	e := newSyncEnv(t)
+	if hasJob(e.svc, "start-pso") {
+		t.Fatal("start-pso present with staging off")
+	}
+	e.svc.Cfg.Domains[0].Policies.Staging = true
+	if !hasJob(e.svc, "start-pso") {
+		t.Fatal("start-pso missing with staging on")
+	}
+	run := func() error { return e.svc.startPSOJob(context.Background()) }
+
+	// No due.json at all.
+	if err := run(); err != nil || e.starter.starts != 0 {
+		t.Fatalf("no file: %v, %d starts", err, e.starter.starts)
+	}
+	// Due tomorrow, and 26 h ago: none.
+	writeDue(t, e, e.now.Add(24*time.Hour), e.now.Add(-26*time.Hour))
+	if err := run(); err != nil || e.starter.starts != 0 {
+		t.Fatalf("not due: %v, %d starts", err, e.starter.starts)
+	}
+	// Due exactly now (also 25 h ago is inclusive on its own).
+	writeDue(t, e, e.now)
+	if err := run(); err != nil || e.starter.starts != 1 || e.starter.names[0] != PSOServiceName {
+		t.Fatalf("due now: %v, %v", err, e.starter.names)
+	}
+	// Still running: skipped, no second start.
+	if err := run(); !errors.Is(err, ErrSkipped) || e.starter.starts != 1 {
+		t.Fatalf("running: %v, %d starts", err, e.starter.starts)
+	}
+	// 25 h ago is inside the window; already running counts as success.
+	e.starter.running, e.starter.startErr = false, ErrAlreadyRunning
+	writeDue(t, e, e.now.Add(-25*time.Hour))
+	if err := run(); err != nil && !errors.Is(err, ErrSkipped) {
+		t.Fatalf("raced start: %v", err)
+	}
+	e.starter.startErr = errors.New("access denied")
+	if err := run(); err == nil || errors.Is(err, ErrSkipped) {
+		t.Fatalf("start failure: %v", err)
+	}
+}
+
+func TestStartPSOJobUnreadableDueLogsOncePerDay(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.Cfg.Domains[0].Policies.Staging = true
+	var logs int
+	e.svc.Logf = func(string, ...any) { logs++ }
+	if err := os.MkdirAll(e.svc.Paths.PSODir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.svc.Paths.PSODue(), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := e.svc.startPSOJob(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		e.now = e.now.Add(time.Hour)
+	}
+	if logs != 1 || e.starter.starts != 0 {
+		t.Fatalf("%d logs, %d starts within a day", logs, e.starter.starts)
+	}
+	e.now = e.now.Add(24 * time.Hour)
+	_ = e.svc.startPSOJob(context.Background())
+	if logs != 2 {
+		t.Fatalf("%d logs after a day, want 2", logs)
 	}
 }
