@@ -1,0 +1,253 @@
+package stage
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+)
+
+// PSOChange is one PSO's part of a staged entry.
+type PSOChange struct {
+	Role     string         `json:"role"` // "baseline" | "rotate"
+	GUID     string         `json:"guid"` // 32 hex, wire order
+	Name     string         `json:"name"`
+	DN       string         `json:"dn"`
+	Attrs    []string       `json:"attrs"`    // subset of ad.StageableAttributes
+	Expected ad.PSOSettings `json:"expected"` // only Attrs are meaningful
+	New      ad.PSOSettings `json:"new"`
+}
+
+// Entry is one staged change.
+type Entry struct {
+	ID           string      `json:"id"`  // "s" + UTC yyyymmddThhmmss + "-" + 4 hex
+	Due          time.Time   `json:"due"` // UTC
+	Created      time.Time   `json:"created"`
+	Caller       string      `json:"caller"`
+	Reason       string      `json:"reason"`
+	ConfigSHA256 string      `json:"config_sha256"`
+	Weaken       bool        `json:"weaken"`
+	PSOs         []PSOChange `json:"psos"`
+}
+
+// Staged is the content of staged.json.
+type Staged struct {
+	Version int     `json:"version"`
+	Entries []Entry `json:"entries"`
+}
+
+// Due is the content of due.json: the due times of pending entries.
+type Due struct {
+	Version int         `json:"version"`
+	Due     []time.Time `json:"due"`
+}
+
+// Result is one line of results.jsonl. Outcome is applied, drifted, paused,
+// write_failed or late.
+type Result struct {
+	ID      string            `json:"id"`
+	At      time.Time         `json:"at"`
+	Outcome string            `json:"outcome"`
+	Detail  string            `json:"detail,omitempty"`
+	Before  map[string]string `json:"before,omitempty"`
+	After   map[string]string `json:"after,omitempty"`
+}
+
+// PauseFile is the content of pause.json; a zero Until means not paused.
+type PauseFile struct {
+	Until time.Time `json:"until"`
+}
+
+func decodeStrict(b []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+// ReadStaged reads staged.json. A missing file is an empty Staged.
+func ReadStaged(path string) (Staged, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Staged{Version: 1}, nil
+	}
+	if err != nil {
+		return Staged{}, err
+	}
+	var s Staged
+	if err := decodeStrict(b, &s); err != nil {
+		return Staged{}, fmt.Errorf("stage: %s: %w", path, err)
+	}
+	return s, nil
+}
+
+func validate(s Staged) error {
+	if s.Version != 1 {
+		return fmt.Errorf("stage: unsupported version %d", s.Version)
+	}
+	for _, e := range s.Entries {
+		if e.ID == "" {
+			return errors.New("stage: entry without id")
+		}
+		if e.Due.Location() != time.UTC || e.Created.Location() != time.UTC {
+			return fmt.Errorf("stage: %s: times must be UTC", e.ID)
+		}
+		for _, c := range e.PSOs {
+			for _, a := range c.Attrs {
+				if !slices.Contains(ad.StageableAttributes, a) {
+					return fmt.Errorf("stage: %s: %s is not a stageable attribute", e.ID, a)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// WriteStaged validates s and hands its JSON to write. It does not touch the
+// file system itself.
+func WriteStaged(write func(path string, b []byte) error, path string, s Staged) error {
+	if err := validate(s); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return write(path, append(b, '\n'))
+}
+
+// DueOf returns the sorted, unique due times of s.
+func DueOf(s Staged) Due {
+	d := Due{Version: 1, Due: []time.Time{}}
+	for _, e := range s.Entries {
+		d.Due = append(d.Due, e.Due.UTC())
+	}
+	slices.SortFunc(d.Due, func(a, b time.Time) int { return a.Compare(b) })
+	d.Due = slices.CompactFunc(d.Due, func(a, b time.Time) bool { return a.Equal(b) })
+	return d
+}
+
+// ReadDue reads due.json. A missing file is an empty Due.
+func ReadDue(path string) (Due, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Due{Version: 1}, nil
+	}
+	if err != nil {
+		return Due{}, err
+	}
+	var d Due
+	if err := decodeStrict(b, &d); err != nil {
+		return Due{}, fmt.Errorf("stage: %s: %w", path, err)
+	}
+	return d, nil
+}
+
+// ReadResults reads results.jsonl. A missing file is empty; an unparsable
+// last line (a torn append) is skipped, any other bad line is an error.
+func ReadResults(path string) ([]Result, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var lines [][]byte
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		if l := bytes.TrimSpace(sc.Bytes()); len(l) > 0 {
+			lines = append(lines, append([]byte(nil), l...))
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	var out []Result
+	for i, l := range lines {
+		var r Result
+		if err := json.Unmarshal(l, &r); err != nil {
+			if i == len(lines)-1 {
+				break
+			}
+			return nil, fmt.Errorf("stage: %s line %d: %w", path, i+1, err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// AppendResult appends r as one line, creating the file if needed.
+func AppendResult(path string, r Result) error {
+	r.At = r.At.UTC()
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// ReadPause reads pause.json against the real clock.
+func ReadPause(path string) (until time.Time, paused bool, err error) {
+	return ReadPauseAt(path, time.Now())
+}
+
+// ReadPauseAt reads pause.json. A missing file, a zero until or an until not
+// after now means not paused. An unparsable file means paused, with the error.
+func ReadPauseAt(path string, now time.Time) (until time.Time, paused bool, err error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, true, err
+	}
+	var p PauseFile
+	if err := decodeStrict(b, &p); err != nil {
+		return time.Time{}, true, fmt.Errorf("stage: %s: %w", path, err)
+	}
+	if p.Until.IsZero() || !p.Until.After(now) {
+		return p.Until, false, nil
+	}
+	return p.Until, true, nil
+}
+
+// Final reports whether outcome ends an entry; only "paused" does not.
+func Final(outcome string) bool { return outcome != "paused" }
+
+// NewID returns "s" + UTC yyyymmddThhmmss + "-" + 4 hex from rnd (crypto/rand
+// when rnd is nil).
+func NewID(now time.Time, rnd io.Reader) string {
+	if rnd == nil {
+		rnd = rand.Reader
+	}
+	var b [2]byte
+	if _, err := io.ReadFull(rnd, b[:]); err != nil {
+		panic("stage: no randomness: " + err.Error())
+	}
+	return "s" + now.UTC().Format("20060102T150405") + "-" + hex.EncodeToString(b[:])
+}
