@@ -38,6 +38,7 @@ type Plan struct {
 	// {audit} tokens in ACL templates.
 	SyncGMSA  string   `json:"sync_gmsa"`
 	AuditGMSA string   `json:"audit_gmsa"`
+	PSOGMSA   string   `json:"pso_gmsa,omitempty"` // {pso}, with policies.staging only
 	Changes   []Change `json:"changes"`
 	Warnings  []string `json:"warnings"`
 	// ExpiryWarnings count passwords that would expire at once when a PSO
@@ -165,7 +166,7 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 	}
 	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, ResetLedger: opts.ResetLedger,
 		RevertGuards: opts.RevertGuards, Changes: df.changes,
-		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
+		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM, PSOGMSA: m.psoSAM(),
 		Warnings: append(m.warnings, df.warnings...), ExpiryWarnings: df.expiry}, m, nil
 }
 
@@ -580,7 +581,7 @@ func (df *differ) kds() error {
 }
 
 func (df *differ) gmsas() error {
-	for _, id := range df.m.Identities {
+	for _, id := range df.m.identities() {
 		info, err := df.d.FindGMSA(df.ctx, id.SAM)
 		reg := df.registered(KindGMSA, id.SAM)
 		if errors.Is(err, ad.ErrNotFound) {
@@ -1180,24 +1181,34 @@ func (df *differ) eventChannels() error {
 	return nil
 }
 
-// resolveSDDL replaces {sync} and {audit}; ok is false if a gMSA has no SID yet.
+// resolveSDDL replaces {sync}, {audit} and {pso}; ok is false if a gMSA has
+// no SID yet (or, for {pso}, staging is off).
 func (df *differ) resolveSDDL(t string) (string, bool) {
-	return substituteSIDs(t, df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)])
+	return substituteSIDs(t, df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)], df.psoSID())
 }
 
-func substituteSIDs(t, syncSID, auditSID string) (string, bool) {
-	if (strings.Contains(t, "{sync}") && syncSID == "") || (strings.Contains(t, "{audit}") && auditSID == "") {
+// psoSID is the PSO gMSA's SID, "" if staging is off or it does not exist.
+func (df *differ) psoSID() string {
+	if df.m.PSO == nil {
+		return ""
+	}
+	return df.sids[strings.ToLower(df.m.PSO.SAM)]
+}
+
+func substituteSIDs(t, syncSID, auditSID, psoSID string) (string, bool) {
+	if (strings.Contains(t, "{sync}") && syncSID == "") || (strings.Contains(t, "{audit}") && auditSID == "") ||
+		(strings.Contains(t, "{pso}") && psoSID == "") {
 		return "", false
 	}
-	return strings.NewReplacer("{sync}", syncSID, "{audit}", auditSID).Replace(t), true
+	return strings.NewReplacer("{sync}", syncSID, "{audit}", auditSID, "{pso}", psoSID).Replace(t), true
 }
 
 // displaySDDL shows a template with account names in place of the tokens.
 func (df *differ) displaySDDL(t string) string {
-	return strings.NewReplacer("{sync}", "<"+df.m.Identities[0].SAM+">", "{audit}", "<"+df.m.Identities[1].SAM+">").Replace(t)
+	return strings.NewReplacer("{sync}", "<"+df.m.Identities[0].SAM+">", "{audit}", "<"+df.m.Identities[1].SAM+">", "{pso}", "<"+df.m.psoSAM()+">").Replace(t)
 }
 
-var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes", InitNone: "file"}
+var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes", InitNone: "file", InitText: "file"}
 
 // paths plans every managed folder and file. A missing path is created
 // with its descriptor in one step. An existing one must not be a reparse
@@ -1371,7 +1382,7 @@ func (df *differ) database(p PathSpec, folderForced bool) error {
 }
 
 func (df *differ) logonRights() error {
-	for _, id := range df.m.Identities {
+	for _, id := range df.m.identities() {
 		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
 			ok, err := df.host.HasLogonRight(sid)
 			if err != nil {
@@ -1388,8 +1399,13 @@ func (df *differ) logonRights() error {
 	if err != nil {
 		df.warn("could not tell whether a GPO defines Log on as a service: %v", err)
 	} else if gpo {
+		var sams []string
+		for _, id := range df.m.identities() {
+			sams = append(sams, id.SAM)
+		}
+		last := len(sams) - 1
 		df.warn("a GPO defines Log on as a service on this host and replaces local grants at the next refresh: add %s and %s to that GPO",
-			df.m.Identities[0].SAM, df.m.Identities[1].SAM)
+			strings.Join(sams[:last], ", "), sams[last])
 	}
 	return nil
 }
@@ -1559,7 +1575,8 @@ func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin
 
 // revokes plans, after the grants:
 //   - a revoke ace change for every explicit allow ACE on a revoke target
-//     whose trustee is the sync or audit gMSA and which is not exactly a
+//     whose trustee is an adhibp gMSA (sync, audit, pso, or one apply.db
+//     records that the config no longer names) and which is not exactly a
 //     WantedACEs entry for that target. Because the gMSAs are adhibp's,
 //     every such ACE is treated as adhibp's, recorded or not. Grants run
 //     first, so a broader ACE is replaced, never lost: the exact one is
@@ -1585,10 +1602,26 @@ func (df *differ) revokes() error {
 			Op:     &Op{Type: opForgetACE, Name: o.Name}})
 	}
 	sams := map[string]string{} // upper SID → sAMAccountName
-	for _, id := range df.m.Identities {
+	for _, id := range df.m.identities() {
 		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
 			sams[strings.ToUpper(sid)] = id.SAM
 		}
+	}
+	// A gMSA apply created or adopted that the config no longer names (the
+	// PSO gMSA once policies.staging is turned off) is still adhibp's: its
+	// ACEs are revoked like any other the config does not call for.
+	for _, o := range df.objs {
+		if o.Kind != KindGMSA || slices.ContainsFunc(df.m.identities(), func(id identity) bool { return strings.EqualFold(id.SAM, o.Name) }) {
+			continue
+		}
+		sid, err := df.sid(o.Name)
+		if errors.Is(err, ad.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("plan: SID of registered gMSA %s: %w", o.Name, err)
+		}
+		sams[strings.ToUpper(sid)] = o.Name
 	}
 	if len(sams) == 0 {
 		return nil
@@ -1746,7 +1779,7 @@ func (df *differ) guards() error {
 			continue
 		}
 		for _, e := range sd.DACL.ACEs {
-			hole, shown := drift.GuardHole(e, syncSID, auditSID, da)
+			hole, shown := drift.GuardHole(e, syncSID, auditSID, df.psoSID(), da)
 			if !hole {
 				continue
 			}

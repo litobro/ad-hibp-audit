@@ -756,3 +756,35 @@ func TestCompareInheritableWantedOnlyHereInheritedIsExtra(t *testing.T) {
 		t.Fatalf("%+v", fs)
 	}
 }
+
+// An ACE naming the PSO gMSA on a managed group is treated as the sync
+// gMSA's would be: an extra adhibp ACE (plan revokes it), not a guard hole.
+func TestDriftPSOGMSAIsAdhibp(t *testing.T) {
+	const psoSID = dom + "-1107"
+	extra := ad.ACE{Type: ad.AceAccessAllowedObject, Mask: ad.RightDSWriteProperty, ObjectFlags: ad.AceObjectTypePresent, ObjectType: ad.AttrMember, SID: psoSID}
+	for _, sid := range []string{syncSID, psoSID} {
+		f, d := fixture()
+		d.PSOSID = psoSID
+		e := extra
+		e.SID = sid
+		if sid == syncSID {
+			e.Mask |= ad.RightWriteDAC // differs from the wanted member ACE
+		}
+		f.SetSD(groupGUID, sdWith(daSID, aceMember, e))
+		got := one(t, f, d)
+		want := Finding{Object: "adhibp-flagged", Attribute: "extra ace", Expected: "none", Found: e.SDDL(),
+			Key: "ace|adhibp-flagged|extra ace|" + e.SDDL(), Kind: "ace", Hourly: true}
+		if got != want {
+			t.Fatalf("%s: got %+v\nwant %+v", sid, got, want)
+		}
+		if hole, _ := GuardHole(e, d.SyncSID, d.AuditSID, d.PSOSID, daSID); hole {
+			t.Fatalf("%s: GuardHole", sid)
+		}
+	}
+	// Without a PSO identity the same SID is just another trustee.
+	f, d := fixture()
+	f.SetSD(groupGUID, sdWith(daSID, aceMember, extra))
+	if got := one(t, f, d); got.Attribute != "guard" {
+		t.Fatalf("no PSO identity: got %+v, want a guard finding", got)
+	}
+}

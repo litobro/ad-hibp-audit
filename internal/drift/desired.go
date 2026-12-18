@@ -28,6 +28,7 @@ type Desired struct {
 	Written         time.Time `json:"written"`
 	SyncSID         string    `json:"sync_sid"`
 	AuditSID        string    `json:"audit_sid"`
+	PSOSID          string    `json:"pso_sid,omitempty"` // the PSO gMSA (policies.staging only)
 	DomainAdminsSID string    `json:"domain_admins_sid"`
 	// PSOContainer is the objectGUID of the Password Settings Container:
 	// a managed PSO the sync identity cannot find is drift only when it

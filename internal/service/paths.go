@@ -14,6 +14,8 @@ import (
 const (
 	SyncServiceName  = "adhibp-sync"
 	AuditServiceName = "adhibp-audit"
+	// PSOServiceName applies due staged PSO changes (policies.staging).
+	PSOServiceName = "adhibp-pso"
 )
 
 // DefaultRoot is the state directory on the host (design section 5.2).
@@ -64,6 +66,23 @@ func (p Paths) CLIEvents() string { return filepath.Join(p.Root, "events", "cli"
 
 // RelayCursor is the sync service's position in AuditEvents.
 func (p Paths) RelayCursor() string { return filepath.Join(p.SyncDir(), "relay.cursor") }
+
+// PSODir holds the staged PSO change files (policies.staging). The CLI
+// writes staged.json, due.json and pause.json (Administrators write); the
+// PSO service reads staged.json and pause.json and appends to
+// results.jsonl; the sync service reads due.json only.
+func (p Paths) PSODir() string     { return filepath.Join(p.Root, "state", "pso") }
+func (p Paths) PSOStaged() string  { return filepath.Join(p.PSODir(), "staged.json") }
+func (p Paths) PSODue() string     { return filepath.Join(p.PSODir(), "due.json") }
+func (p Paths) PSOResults() string { return filepath.Join(p.PSODir(), "results.jsonl") }
+func (p Paths) PSOPause() string   { return filepath.Join(p.PSODir(), "pause.json") }
+
+// PSOEvents holds the PSO service's event JSON lines, which the sync
+// service relays like AuditEvents.
+func (p Paths) PSOEvents() string { return filepath.Join(p.Root, "events", "pso") }
+
+// PSORelayCursor is the sync service's position in PSOEvents.
+func (p Paths) PSORelayCursor() string { return filepath.Join(p.SyncDir(), "relay-pso.cursor") }
 
 // Spool is the syslog spool of one service. Each service gets its own
 // directory so the two processes never share a spool file.

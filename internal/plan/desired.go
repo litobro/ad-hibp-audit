@@ -73,7 +73,8 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 
 	syncSID := df.sids[strings.ToLower(m.Identities[0].SAM)]
 	auditSID := df.sids[strings.ToLower(m.Identities[1].SAM)]
-	if (syncSID == "" || auditSID == "") && !tolerant {
+	psoSID := df.psoSID()
+	if (syncSID == "" || auditSID == "" || (m.PSO != nil && psoSID == "")) && !tolerant {
 		return drift.Desired{}, nil, errors.New("plan: desired state: the gMSAs do not exist yet (apply has not created them)")
 	}
 	domSID, err := d.DomainSID(ctx)
@@ -81,7 +82,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		return drift.Desired{}, nil, fmt.Errorf("plan: domain SID: %w", err)
 	}
 	out := drift.Desired{Format: drift.FormatVersion, Version: version, ConfigSHA256: cfgSHA, Written: time.Now().UTC(),
-		SyncSID: syncSID, AuditSID: auditSID, DomainAdminsSID: domSID + "-512", EventSource: EventSourceName,
+		SyncSID: syncSID, AuditSID: auditSID, PSOSID: psoSID, DomainAdminsSID: domSID + "-512", EventSource: EventSourceName,
 		EventChannels: []string{outputs.LogOperational, outputs.LogAdmin}}
 
 	guids := map[string]ad.GUID{} // dnKey → objectGUID
@@ -226,7 +227,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		out.Targets = append(out.Targets, drift.TargetWant{GUID: g, Name: t.Name})
 	}
 
-	for _, id := range m.Identities {
+	for _, id := range m.identities() {
 		info, err := d.FindGMSA(ctx, id.SAM)
 		if tolerant && errors.Is(err, ad.ErrNotFound) {
 			if o := regRow(KindGMSA, id.SAM); o != nil {
@@ -261,7 +262,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 	}
 
 	resolve := func(t string) (string, error) {
-		s, ok := substituteSIDs(t, syncSID, auditSID)
+		s, ok := substituteSIDs(t, syncSID, auditSID, psoSID)
 		if !ok {
 			return "", fmt.Errorf("plan: desired state: cannot resolve %s", t)
 		}
@@ -289,8 +290,8 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		}
 		out.Paths = append(out.Paths, drift.PathWant{Path: p.Path, SDDL: s, Hourly: drift.HourlyReadable(p.SDDL)})
 	}
-	// logonRights grants "log on as a service" to both gMSAs.
-	for _, sid := range []string{syncSID, auditSID} {
+	// logonRights grants "log on as a service" to every gMSA.
+	for _, sid := range []string{syncSID, auditSID, psoSID} {
 		if sid != "" {
 			out.LogonRights = append(out.LogonRights, sid)
 		}
@@ -305,7 +306,7 @@ func WriteDesired(host Host, reg Registry, path string, d drift.Desired) error {
 	if d.SyncSID == "" {
 		return errors.New("no sync gMSA SID")
 	}
-	sddl, ok := substituteSIDs(desiredSDDL, d.SyncSID, d.AuditSID)
+	sddl, ok := substituteSIDs(desiredSDDL, d.SyncSID, d.AuditSID, d.PSOSID)
 	if !ok {
 		return errors.New("no sync gMSA SID")
 	}

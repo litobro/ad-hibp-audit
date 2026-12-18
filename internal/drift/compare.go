@@ -399,19 +399,20 @@ func unparsed(e ad.ACE) string {
 }
 
 func (c *comparer) guardHole(e ad.ACE) string {
-	_, found := GuardHole(e, c.want.SyncSID, c.want.AuditSID, c.want.DomainAdminsSID)
+	_, found := GuardHole(e, c.want.SyncSID, c.want.AuditSID, c.want.PSOSID, c.want.DomainAdminsSID)
 	return found
 }
 
 // GuardHole reports whether e is an explicit ACE that lets a non-tier-0
-// trustee other than the adhibp identities (syncSID, auditSID) change a
-// managed group's membership, DACL or owner, and returns its display.
+// trustee other than the adhibp identities (syncSID, auditSID, psoSID; an
+// empty SID matches nothing) change a managed group's membership, DACL or
+// owner, and returns its display.
 // Inherited ACEs (domain-wide delegations) and inherit-only ACEs (they
 // grant nothing on the group itself) are ignored. An ACE this package
 // cannot decode (callback types, application data) fails closed: its
 // trustee cannot be ruled out. plan uses it for its guard warnings and
 // changes.
-func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, string) {
+func GuardHole(e ad.ACE, syncSID, auditSID, psoSID, domainAdminsSID string) (bool, string) {
 	if e.Flags&(ad.AceInherited|ad.AceInheritOnly) != 0 {
 		return false, ""
 	}
@@ -421,7 +422,7 @@ func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, strin
 	if e.Type != ad.AceAccessAllowed && e.Type != ad.AceAccessAllowedObject {
 		return false, ""
 	}
-	if IsPrivileged(e.SID, domainAdminsSID) || isSID(e.SID, syncSID) || isSID(e.SID, auditSID) {
+	if IsPrivileged(e.SID, domainAdminsSID) || isSID(e.SID, syncSID) || isSID(e.SID, auditSID) || isSID(e.SID, psoSID) {
 		return false, ""
 	}
 	if e.Mask&(ad.RightWriteDAC|ad.RightWriteOwner|ad.RightGenericAll|ad.RightGenericWrite) != 0 {
@@ -439,7 +440,7 @@ func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, strin
 func isSID(sid, want string) bool { return want != "" && strings.EqualFold(sid, want) }
 
 func (c *comparer) isAdhibp(sid string) bool {
-	return isSID(sid, c.want.SyncSID) || isSID(sid, c.want.AuditSID)
+	return isSID(sid, c.want.SyncSID) || isSID(sid, c.want.AuditSID) || isSID(sid, c.want.PSOSID)
 }
 
 // wantedElsewhere reports whether the inheritable ACE key is wanted on a

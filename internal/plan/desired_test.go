@@ -147,7 +147,7 @@ func TestDesiredStateFromConfig(t *testing.T) {
 		}
 		wantSDDL := ""
 		if spec.SDDL != "" {
-			wantSDDL, _ = substituteSIDs(spec.SDDL, syncSID, auditSID)
+			wantSDDL, _ = substituteSIDs(spec.SDDL, syncSID, auditSID, "")
 		}
 		if s.SDDL != wantSDDL {
 			t.Errorf("service %s sddl %q, want %q", s.Name, s.SDDL, wantSDDL)
@@ -170,7 +170,7 @@ func TestDesiredStateFromConfig(t *testing.T) {
 			t.Fatalf("no path %s", p.Path)
 		}
 		w := d.Paths[i]
-		res, _ := substituteSIDs(p.SDDL, syncSID, auditSID)
+		res, _ := substituteSIDs(p.SDDL, syncSID, auditSID, "")
 		if w.SDDL != res || w.Hourly != drift.HourlyReadable(p.SDDL) || strings.Contains(w.SDDL, "{") {
 			t.Errorf("path %+v, want sddl %q", w, res)
 		}

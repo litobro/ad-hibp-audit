@@ -176,6 +176,12 @@ func createRandomFile(path string, sd *windows.SECURITY_DESCRIPTOR) error {
 	if _, err := rand.Read(b); err != nil {
 		return err
 	}
+	return createFileWith(path, sd, b)
+}
+
+// createFileWith creates path (it must not exist) with sd applied at
+// creation and b as contents.
+func createFileWith(path string, sd *windows.SECURITY_DESCRIPTOR, b []byte) error {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
@@ -216,6 +222,8 @@ func (h *winHost) EnsurePath(op PathOp, sddl string) error {
 			return windows.CreateDirectory(p, securityAttributes(sd))
 		case InitRandom32:
 			return createRandomFile(path, sd)
+		case InitText:
+			return createFileWith(path, sd, []byte(op.Spec.Content))
 		}
 		return fmt.Errorf("unknown init %q", op.Spec.Init)
 	}

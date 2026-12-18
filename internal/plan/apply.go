@@ -78,7 +78,7 @@ func ApplyWith(ctx context.Context, p *Plan, cfg *config.Config, cfgHash string,
 			return fmt.Errorf("%w (new warning: %s)", ErrStalePlan, w)
 		}
 	}
-	x := &executor{ctx: ctx, d: d, reg: reg, host: host, syncSAM: m.Identities[0].SAM, auditSAM: m.Identities[1].SAM, now: time.Now}
+	x := &executor{ctx: ctx, d: d, reg: reg, host: host, syncSAM: m.Identities[0].SAM, auditSAM: m.Identities[1].SAM, psoSAM: m.psoSAM(), now: time.Now}
 	// A distrusted apply.db is moved aside unread: until then nothing may
 	// open it, so every registration is held in memory.
 	if h, ok := reg.(Holder); ok {
@@ -126,6 +126,7 @@ type executor struct {
 	reg               Registry
 	host              Host
 	syncSAM, auditSAM string
+	psoSAM            string // "" unless policies.staging
 	now               func() time.Time
 	holder            Holder // released after apply.db is moved aside
 }
@@ -142,10 +143,10 @@ func (x *executor) sids(sams []string) ([]string, error) {
 	return out, nil
 }
 
-// sddl resolves {sync} and {audit}; both gMSAs exist by the time a path or
-// service change runs, because gMSA changes come first.
+// sddl resolves {sync}, {audit} and {pso}; the gMSAs exist by the time a
+// path or service change runs, because gMSA changes come first.
 func (x *executor) sddl(t string) (string, error) {
-	var syncSID, auditSID string
+	var syncSID, auditSID, psoSID string
 	var err error
 	if strings.Contains(t, "{sync}") {
 		if syncSID, err = x.d.SIDOf(x.ctx, x.syncSAM); err != nil {
@@ -157,7 +158,15 @@ func (x *executor) sddl(t string) (string, error) {
 			return "", fmt.Errorf("SID of %s: %w", x.auditSAM, err)
 		}
 	}
-	s, _ := substituteSIDs(t, syncSID, auditSID)
+	if strings.Contains(t, "{pso}") {
+		if x.psoSAM == "" {
+			return "", errors.New("{pso} in an ACL template without policies.staging")
+		}
+		if psoSID, err = x.d.SIDOf(x.ctx, x.psoSAM); err != nil {
+			return "", fmt.Errorf("SID of %s: %w", x.psoSAM, err)
+		}
+	}
+	s, _ := substituteSIDs(t, syncSID, auditSID, psoSID)
 	return s, nil
 }
 
