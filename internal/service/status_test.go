@@ -362,3 +362,24 @@ func TestPipeDriftRedactedForNonAdmin(t *testing.T) {
 		t.Fatalf("Status.Drift = %+v", st.Drift)
 	}
 }
+
+// A newer service may add fields to its replies (v2.3.0 added status.drift):
+// an older client must still read them, or `upgrade` run by the installed
+// build cannot see the new build answer and rolls back (2026-12-18).
+func TestReadResponseToleratesNewerFields(t *testing.T) {
+	line := `{"ok":true,"status":{"version":"v9.9.9","future":{"x":1}},"later":[1,2]}` + "\n"
+	var resp Response
+	if err := ReadResponse(strings.NewReader(line), &resp); err != nil {
+		t.Fatalf("newer reply refused: %v", err)
+	}
+	if !resp.OK || resp.Status == nil || resp.Status.Version != "v9.9.9" {
+		t.Fatalf("reply not decoded: %+v", resp)
+	}
+	long := `{"error":"` + strings.Repeat("a", MaxMessage) + `"}` + "\n"
+	if err := ReadResponse(strings.NewReader(long), &resp); err == nil {
+		t.Fatal("oversized reply accepted")
+	}
+	if err := ReadResponse(strings.NewReader(`{"ok":true}`), &resp); err == nil {
+		t.Fatal("unterminated reply accepted")
+	}
+}

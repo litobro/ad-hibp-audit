@@ -28,7 +28,7 @@ func (e *env) ask(req service.Request) (service.Response, error) {
 		return service.Response{}, err
 	}
 	var resp service.Response
-	if err := service.ReadMessage(conn, &resp); err != nil {
+	if err := service.ReadResponse(conn, &resp); err != nil {
 		return service.Response{}, err
 	}
 	if !resp.OK {
