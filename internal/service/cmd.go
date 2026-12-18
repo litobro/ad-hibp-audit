@@ -38,10 +38,11 @@ func (o options) logger() func(string, ...any) {
 	return stderrLogf
 }
 
-// Main runs `adhibp service sync|audit` and returns the process exit code.
+// Main runs `adhibp service sync|audit|pso` and returns the process exit
+// code.
 func Main(args []string, out, errOut io.Writer) int {
-	if len(args) == 0 || (args[0] != "sync" && args[0] != "audit") {
-		fmt.Fprintln(errOut, "usage: adhibp service sync|audit [--root dir] [--status-group SID]")
+	if len(args) == 0 || (args[0] != "sync" && args[0] != "audit" && args[0] != "pso") {
+		fmt.Fprintln(errOut, "usage: adhibp service sync|audit|pso [--root dir] [--status-group SID]")
 		return 2
 	}
 	fs := flag.NewFlagSet("service "+args[0], flag.ContinueOnError)
@@ -55,10 +56,13 @@ func Main(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	var err error
-	if args[0] == "sync" {
+	switch args[0] {
+	case "sync":
 		err = runSyncService(o)
-	} else {
+	case "audit":
 		err = runAuditService(o)
+	default:
+		err = runPSOService(o)
 	}
 	if err != nil {
 		fmt.Fprintf(errOut, "service %s: %v\n", args[0], err)
@@ -96,8 +100,12 @@ func setup(root, svc string, secrets outputs.SecretSource, edit func(*config.Out
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(p.Spool(svc), 0o750); err != nil {
-		return nil, err
+	// The PSO service has no syslog output (runPSO drops it), so it needs
+	// no spool, which its gMSA could not create.
+	if svc != "pso" {
+		if err := os.MkdirAll(p.Spool(svc), 0o750); err != nil {
+			return nil, err
+		}
 	}
 	oc := cfg.Outputs
 	// Under the SCM stderr goes nowhere: an output's notices (an Event Log
@@ -142,6 +150,25 @@ func runAudit(ctx context.Context, o options) error {
 		return nil // reported as 1302; not a service failure
 	}
 	return err
+}
+
+// runPSO is the body of the PSO service: apply the due staged PSO changes
+// once, then stop. Like the audit it sends no email; it writes its events
+// to a JSON lines file that the sync service relays from. It has no syslog
+// output (no spool).
+func runPSO(ctx context.Context, o options) error {
+	logf := o.logger()
+	rt, err := setup(o.root, "pso", nil, func(oc *config.Outputs) []outputs.Option {
+		oc.Email = nil
+		oc.Syslog = nil
+		return []outputs.Option{outputs.WithJSONLDir(Paths{Root: o.root}.PSOEvents())}
+	}, logf)
+	if err != nil {
+		return err
+	}
+	defer rt.bus.Close()
+	o.guard.setEmitter(rt.bus)
+	return NewPSOService(rt.cfg, rt.paths, rt.bus, logf).RunOnce(ctx)
 }
 
 // runSync is the body of the sync service: the scheduler plus the status

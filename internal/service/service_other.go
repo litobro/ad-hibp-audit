@@ -11,6 +11,7 @@ var errWindowsOnly = errors.New("the adhibp services run on Windows only")
 
 func runSyncService(options) error  { return errWindowsOnly }
 func runAuditService(options) error { return errWindowsOnly }
+func runPSOService(options) error   { return errWindowsOnly }
 
 func servePipe(context.Context, string, *Handler, func(string, ...any)) error { return errWindowsOnly }
 

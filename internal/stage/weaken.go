@@ -89,3 +89,23 @@ func ChangedAttrs(old, new ad.PSOSettings) []string {
 	}
 	return out
 }
+
+// fields are the config names of the stageable attributes, as
+// drift.PSOFields spells them.
+var fields = map[string]string{
+	"msDS-MinimumPasswordLength": "min_length", "msDS-PasswordHistoryLength": "history",
+	"msDS-PasswordComplexityEnabled": "complexity", "msDS-MaximumPasswordAge": "max_age",
+	"msDS-MinimumPasswordAge": "min_age", "msDS-LockoutThreshold": "lockout.threshold",
+	"msDS-LockoutDuration": "lockout.duration", "msDS-LockoutObservationWindow": "lockout.window",
+}
+
+// Field returns the config name of attr (a drift.PSOFields name), or "" for
+// an attribute outside ad.StageableAttributes.
+func Field(attr string) string { return fields[attr] }
+
+// SameValue reports whether a and b hold the same value of attr. An
+// attribute outside ad.StageableAttributes is never the same.
+func SameValue(attr string, a, b ad.PSOSettings) bool {
+	acc, ok := accessors[attr]
+	return ok && acc.get(a) == acc.get(b)
+}

@@ -311,3 +311,31 @@ func TestReadValidates(t *testing.T) {
 		t.Error("ReadDue accepted version 2")
 	}
 }
+
+func TestFieldAndSameValue(t *testing.T) {
+	want := map[string]string{
+		"msDS-MinimumPasswordLength": "min_length", "msDS-PasswordHistoryLength": "history",
+		"msDS-PasswordComplexityEnabled": "complexity", "msDS-MaximumPasswordAge": "max_age",
+		"msDS-MinimumPasswordAge": "min_age", "msDS-LockoutThreshold": "lockout.threshold",
+		"msDS-LockoutDuration": "lockout.duration", "msDS-LockoutObservationWindow": "lockout.window",
+	}
+	for _, attr := range ad.StageableAttributes {
+		if got := Field(attr); got != want[attr] {
+			t.Errorf("Field(%s) = %q, want %q", attr, got, want[attr])
+		}
+	}
+	if got := Field("msDS-PasswordSettingsPrecedence"); got != "" {
+		t.Errorf("Field(precedence) = %q, want empty", got)
+	}
+	a := ad.PSOSettings{MinLength: 12, LockoutDuration: 30 * minute, Precedence: 1}
+	b := ad.PSOSettings{MinLength: 12, LockoutDuration: 15 * minute, Precedence: 2}
+	if !SameValue("msDS-MinimumPasswordLength", a, b) {
+		t.Error("min length 12 vs 12: not the same")
+	}
+	if SameValue("msDS-LockoutDuration", a, b) {
+		t.Error("lockout duration 30m vs 15m: the same")
+	}
+	if SameValue("msDS-PasswordSettingsPrecedence", a, a) {
+		t.Error("an attribute outside StageableAttributes compares equal")
+	}
+}
