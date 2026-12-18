@@ -370,6 +370,14 @@ func TestStagingTurnedOffRevokes(t *testing.T) {
 					t.Errorf("staging off, yet %s %s %s", c.Action, c.Kind, c.Target)
 				}
 			}
+			// The {pso} entries leave the ACLs of adhibp.yaml's folders.
+			root := e.host.Root()
+			for _, f := range []string{root, root + `\state`, root + `\events`, root + `\logs`} {
+				c := find(p, "path", "set-acl", f)
+				if c == nil || strings.Contains(c.Op.Path.SDDL, "{pso}") {
+					t.Errorf("%s: change %+v, want its ACL set without {pso}", f, c)
+				}
+			}
 			if revokes["PSO PSO-Baseline"] != 9 || revokes["PSO PSO-Rotate"] != 9 || revokes[ad.PSOContainer(domainDN)] != 1 || len(revokes) != 3 {
 				t.Fatalf("revokes %v, want 9 on each PSO and 1 on the container", revokes)
 			}
@@ -559,7 +567,8 @@ func TestStagingOffWarnsInstalledPSOService(t *testing.T) {
 		return ""
 	}
 	w := warned(e.build(t))
-	for _, want := range []string{"service adhibp-pso is installed but policies.staging is off", "sc.exe stop adhibp-pso", "sc.exe delete adhibp-pso", `CORP\` + psoSAM} {
+	for _, want := range []string{"service adhibp-pso is installed but policies.staging is off (or identities.pso is removed)", "sc.exe stop adhibp-pso",
+		"sc.exe delete adhibp-pso", `"log on as a service" right of CORP\` + psoSAM, e.host.Root() + `\state\pso`, e.host.Root() + `\events\pso`, e.host.Root() + `\logs\pso`} {
 		if !strings.Contains(w, want) {
 			t.Errorf("warning %q lacks %q", w, want)
 		}
@@ -570,5 +579,48 @@ func TestStagingOffWarnsInstalledPSOService(t *testing.T) {
 	}
 	if w := warned(newEnv(t).build(t)); w != "" {
 		t.Errorf("fresh install, staging off: warning %q", w)
+	}
+}
+
+// Only a gMSA apply created, still the same object, has its ACEs revoked
+// once the config stops naming it: never an account that took its name,
+// and never an adopted gMSA (it may hold delegations of its own).
+func TestRegisteredGMSARevokeNeedsSameCreatedObject(t *testing.T) {
+	for name, tc := range map[string]struct {
+		guid    func(g ad.GUID) ad.GUID
+		adopted bool
+		warn    string
+	}{
+		"name reused": {guid: func(ad.GUID) ad.GUID { return ad.GUID{0xEE, 0xEE} }, warn: "its name now belongs to objectGUID"},
+		"adopted":     {guid: func(g ad.GUID) ad.GUID { return g }, adopted: true, warn: "adopted gMSA " + psoSAM + " is no longer named by the config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newStagingEnv(t)
+			st := withApplyDB(t, e)
+			if err := e.apply(t, e.build(t)); err != nil {
+				t.Fatal(err)
+			}
+			info, err := e.ad.FindGMSA(context.Background(), psoSAM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Register(KindGMSA, psoSAM, tc.guid(info.GUID), tc.adopted); err != nil {
+				t.Fatal(err)
+			}
+			src, err := os.ReadFile("testdata/config.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.setConfig(t, src)
+			p := e.build(t)
+			for _, c := range p.Changes {
+				if c.Action == "revoke" {
+					t.Errorf("revoke %+v", c)
+				}
+			}
+			if !slices.ContainsFunc(p.Warnings, func(w string) bool { return strings.Contains(w, tc.warn) }) {
+				t.Errorf("no warning %q in %q", tc.warn, p.Warnings)
+			}
+		})
 	}
 }

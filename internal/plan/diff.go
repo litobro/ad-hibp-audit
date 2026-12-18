@@ -1462,8 +1462,10 @@ func (df *differ) services() error {
 			if acct == "" {
 				acct = "its gMSA"
 			}
-			df.warn("service %s is installed but policies.staging is off: stop and delete it by hand (sc.exe stop %s, sc.exe delete %s), "+
-				"then delete %s by hand if nothing else uses it (adhibp uninstall --plan lists it)", PSOService, PSOService, PSOService, acct)
+			root := df.host.Root()
+			df.warn("service %s is installed but policies.staging is off (or identities.pso is removed): stop and delete it by hand (sc.exe stop %s, sc.exe delete %s), "+
+				"then remove by hand, if nothing else uses them, the \"log on as a service\" right of %s, %s itself and the folders %s, %s and %s (adhibp uninstall --plan lists them)",
+				PSOService, PSOService, PSOService, acct, acct, root+`\state\pso`, root+`\events\pso`, root+`\logs\pso`)
 		}
 	}
 	return nil
@@ -1624,21 +1626,32 @@ func (df *differ) revokes() error {
 			sams[strings.ToUpper(sid)] = id.SAM
 		}
 	}
-	// A gMSA apply created or adopted that the config no longer names (the
-	// PSO gMSA once policies.staging is turned off) is still adhibp's: its
-	// ACEs are revoked like any other the config does not call for.
+	// A gMSA apply created that the config no longer names (the PSO gMSA
+	// once policies.staging is turned off) is still adhibp's: its ACEs are
+	// revoked like any other the config does not call for. It must still be
+	// the object apply created (same objectGUID), never a later account
+	// with its name. An adopted gMSA existed before apply and may hold
+	// delegations of its own, so its ACEs are left alone, with a warning.
 	for _, o := range df.objs {
 		if o.Kind != KindGMSA || slices.ContainsFunc(df.m.identities(), func(id identity) bool { return strings.EqualFold(id.SAM, o.Name) }) {
 			continue
 		}
-		sid, err := df.sid(o.Name)
+		if o.Adopted {
+			df.warn("adopted gMSA %s is no longer named by the config: adhibp does not revoke its ACEs (it existed before apply); remove what adhibp granted it by hand", o.Name)
+			continue
+		}
+		info, err := df.d.FindGMSA(df.ctx, o.Name)
 		if errors.Is(err, ad.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("plan: SID of registered gMSA %s: %w", o.Name, err)
+			return fmt.Errorf("plan: find registered gMSA %s: %w", o.Name, err)
 		}
-		sams[strings.ToUpper(sid)] = o.Name
+		if info.GUID != o.GUID {
+			df.warn("registered gMSA %s (objectGUID %s) is gone and its name now belongs to objectGUID %s: its ACEs are not revoked", o.Name, o.GUID, info.GUID)
+			continue
+		}
+		sams[strings.ToUpper(info.SID)] = o.Name
 	}
 	if len(sams) == 0 {
 		return nil
