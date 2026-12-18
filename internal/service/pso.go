@@ -197,6 +197,7 @@ func (r *psoRun) entry(ctx context.Context, e stage.Entry) error {
 	// Every PSO must read with exactly the expected values before any is
 	// written.
 	live := make([]ad.PSOInfo, len(e.PSOs))
+	read := make([]bool, len(e.PSOs))
 	before := map[string]string{}
 	var diffs []string
 	var names, settings []string
@@ -213,7 +214,7 @@ func (r *psoRun) entry(ctx context.Context, e stage.Entry) error {
 			}
 			continue
 		}
-		live[i] = info
+		live[i], read[i] = info, true
 		putValues(before, c, info.Settings)
 		for _, a := range c.Attrs {
 			if !stage.SameValue(a, c.Expected, info.Settings) {
@@ -225,12 +226,24 @@ func (r *psoRun) entry(ctx context.Context, e stage.Entry) error {
 			}
 		}
 	}
+	if len(diffs) > 0 && alreadyApplied(e, live, read) {
+		// An earlier run wrote the new values but could not record the
+		// result: record it now rather than report drift.
+		p.logf("pso: %s already applied (the PSOs hold the new values); recorded as applied", e.ID)
+		return r.applied(e, live, live, "already applied")
+	}
 	if len(diffs) > 0 {
 		p.logf("pso: %s drifted since staging, not applied: %s", e.ID, strings.Join(diffs, "; "))
 		emit(p.Bus, p.logf, events.EvStagedNotApplied, map[string]string{
 			"id": e.ID, "detail": "drifted", "pso": strings.Join(names, ", "), "settings": strings.Join(settings, ", "),
 		})
 		return p.record(stage.Result{ID: e.ID, At: r.now, Outcome: "drifted", Detail: strings.Join(diffs, "; "), Before: before})
+	}
+
+	// Nothing is written that could not then be recorded: a write whose
+	// result is lost would look like drift at every later start.
+	if err := stage.CheckAppend(p.Paths.PSOResults()); err != nil {
+		return fmt.Errorf("results.jsonl cannot be written, %s not applied: %w", e.ID, err)
 	}
 
 	// Write each PSO, to the object read by objectGUID, then read it back.
@@ -306,20 +319,53 @@ func (r *psoRun) entry(ctx context.Context, e stage.Entry) error {
 		return p.record(stage.Result{ID: e.ID, At: r.now, Outcome: "write_failed", Detail: why, Before: before, After: afterMap})
 	}
 
-	afterMap := map[string]string{}
+	back := make([]ad.PSOInfo, len(e.PSOs))
+	for i := range e.PSOs {
+		back[i] = ad.PSOInfo{Settings: *after[i]}
+	}
+	p.logf("pso: %s applied", e.ID)
+	return r.applied(e, live, back, "")
+}
+
+// alreadyApplied reports whether every PSO of e was read and holds e's
+// new value for every staged setting.
+func alreadyApplied(e stage.Entry, live []ad.PSOInfo, read []bool) bool {
+	for i, c := range e.PSOs {
+		if !read[i] {
+			return false
+		}
+		for _, a := range c.Attrs {
+			if !stage.SameValue(a, c.New, live[i].Settings) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// applied emits 1800 per PSO of e (severity 7 when it weakens) and records
+// the applied result; detail, when set, notes an entry found already
+// applied (the 1800 then carries detail=already_applied).
+func (r *psoRun) applied(e stage.Entry, before, after []ad.PSOInfo, detail string) error {
+	p := r.p
+	beforeMap, afterMap := map[string]string{}, map[string]string{}
 	sev := 0
 	if e.Weaken {
 		sev = alertSeverity
 	}
 	for i, c := range e.PSOs {
-		putValues(afterMap, c, *after[i])
-		emitSev(p.Bus, p.logf, events.EvStagedApplied, sev, map[string]string{
+		putValues(beforeMap, c, before[i].Settings)
+		putValues(afterMap, c, after[i].Settings)
+		f := map[string]string{
 			"id": e.ID, "pso": c.Name, "weaken": strconv.FormatBool(e.Weaken),
-			"before": formatValues(c.Attrs, live[i].Settings), "after": formatValues(c.Attrs, *after[i]),
-		})
+			"before": formatValues(c.Attrs, before[i].Settings), "after": formatValues(c.Attrs, after[i].Settings),
+		}
+		if detail != "" {
+			f["detail"] = strings.ReplaceAll(detail, " ", "_")
+		}
+		emitSev(p.Bus, p.logf, events.EvStagedApplied, sev, f)
 	}
-	p.logf("pso: %s applied", e.ID)
-	return p.record(stage.Result{ID: e.ID, At: r.now, Outcome: "applied", Before: before, After: afterMap})
+	return p.record(stage.Result{ID: e.ID, At: r.now, Outcome: "applied", Detail: detail, Before: beforeMap, After: afterMap})
 }
 
 // putValues adds c's attrs as "<role>.<field>" = value in s to m.

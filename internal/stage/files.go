@@ -272,6 +272,16 @@ func CleanText(s string, max int) string {
 	return s[:n] + "…"
 }
 
+// CheckAppend opens path for append (creating it if needed) and closes it:
+// adhibp-pso writes AD only when it can then record the result.
+func CheckAppend(path string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 // AppendResult appends r as one line, creating the file if needed.
 func AppendResult(path string, r Result) error {
 	r.At = r.At.UTC()
