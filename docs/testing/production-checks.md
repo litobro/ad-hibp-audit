@@ -654,7 +654,8 @@ time of each step: the event lists below are read from the logs by time.
    `adhibp-Admin` holds only events of severity 7 or more (for example a
    1300 or 1302 if the host raised one): no 1000, 1001 or 1600 is in it.
 4. `adhibp pause 2h -m "check 9"`. It prints `paused until ...` and that a
-   sync job or audit run already in progress finishes as it started; 1920 is in
+   sync job already in progress finishes as it started and an audit run in
+   progress writes nothing unless it has already started writing; 1920 is in
    `adhibp-Operational` (severity 5, with `until`, `reason`, `caller` and
    `via=cli`) and a 1900 with `action=pause`. `adhibp status` leads with a
    `PAUSED until ... (since ...) by ...: check 9` line. `adhibp pause 8d -m x`, `adhibp

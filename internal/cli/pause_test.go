@@ -47,7 +47,7 @@ func TestPauseWritesRowEventAndSnapshot(t *testing.T) {
 	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
-	if !strings.Contains(h.out.String(), "a sync job or audit run already in progress finishes as it started") {
+	if !strings.Contains(h.out.String(), "a sync job already in progress finishes as it started; an audit run in progress writes nothing unless it has already started writing") {
 		t.Fatalf("stdout %q", h.out.String())
 	}
 	db := h.ledgerRO()

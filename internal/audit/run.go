@@ -277,6 +277,9 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	if err := r.reconnect(); err != nil {
 		return r.finish(err)
 	}
+	if err := r.recheckPause(); err != nil {
+		return r.finish(err)
+	}
 	if err := r.apply(); err != nil {
 		return r.finish(err)
 	}
@@ -295,7 +298,8 @@ func Run(ctx context.Context, d Deps, kind RunKind) (Summary, error) {
 	return r.finish(nil)
 }
 
-// readPause reads the pause once, at the run's start. A pause whose Until
+// readPause reads the pause at the run's start (recheckPause reads it once
+// more before the write phase). A pause whose Until
 // has passed is cleared here and readPause reports expired (the caller
 // emits 1921 detail=expired) and the run goes ahead unpaused; any other
 // pause row pauses the whole run, even if it lapses while the run is going.
@@ -308,6 +312,22 @@ func (r *runner) readPause() (expired bool, err error) {
 	}
 	r.paused = active != nil
 	return expired, nil
+}
+
+// recheckPause reads the pause again just before the write phase, so a
+// pause taken while the run scanned (an operator pausing for an incident
+// during the nightly) stops its writes. It only ever adds a pause: a run
+// that started paused stays paused even if the pause is resumed meanwhile.
+func (r *runner) recheckPause() error {
+	if r.paused {
+		return nil
+	}
+	p, err := r.d.Ledger.Pause(r.now())
+	if err != nil {
+		return fmt.Errorf("audit: reading pause: %w", err)
+	}
+	r.paused = p != nil
+	return nil
 }
 
 // reconnect swaps in a fresh directory connection before apply (I-7). The

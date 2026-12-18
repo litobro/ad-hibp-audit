@@ -586,8 +586,11 @@ What stops while the pause is active:
   promotion, and it does not use up the backlog run. Its start and end
   events (1000, 1001) carry `paused=true`.
 
-A sync job or audit run already in progress finishes as it started; `pause`
-says so.
+A sync job already in progress finishes as it started. An audit run in
+progress reads the pause again just before its write phase, so a pause taken
+while it scans stops its writes (its 1001 carries `paused=true`); one that has
+already started writing finishes. Resuming never unpauses a run that started
+paused. `pause` says so.
 
 What continues: the hash refresh, the reports, the status pipe, drift checks,
 the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.

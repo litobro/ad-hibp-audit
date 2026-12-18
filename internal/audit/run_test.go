@@ -2665,3 +2665,53 @@ func TestAuditPausedMarksStartAndEnd(t *testing.T) {
 		t.Fatalf("order %v, want 1000 then 1921", order)
 	}
 }
+
+// A pause taken while the run scans (an operator pausing for an incident
+// during the nightly) stops the run's writes: the pause is read again just
+// before the write phase (Fable R3 review I1).
+func TestAuditPauseTakenMidRunStopsWrites(t *testing.T) {
+	e, _ := pausedEnv(t)
+	before := e.flagRows()
+	e.deps.Reconnect = func(context.Context) (ad.Directory, error) {
+		e.pause(runNow.Add(6 * time.Hour))
+		return e.dir, nil
+	}
+	s := e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("run paused mid-way wrote to the directory: %v", e.dir.Calls)
+	}
+	if after := e.flagRows(); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Fatalf("run paused mid-way changed the ledger:\nbefore %+v\nafter  %+v", before, after)
+	}
+	if s.Flagged != 0 || s.Cleared != 0 {
+		t.Fatalf("summary = %+v", s)
+	}
+	end := e.bus.byID(events.EvJobEnd)
+	if len(end) != 1 || end[0].Fields["paused"] != "true" {
+		t.Fatalf("1001 = %+v, want paused=true", end)
+	}
+	for _, ev := range e.decisionEvents() {
+		if ev.ID == events.EvReportNoExpire {
+			continue
+		}
+		if ev.Fields["outcome"] != "paused" {
+			t.Errorf("event %d for %s: outcome %q, want paused", ev.ID, ev.Account, ev.Fields["outcome"])
+		}
+	}
+}
+
+// Resuming mid-run does not unpause a run that started paused.
+func TestAuditResumeMidRunStaysPaused(t *testing.T) {
+	e, _ := pausedEnv(t)
+	e.pause(runNow.Add(6 * time.Hour))
+	e.deps.Reconnect = func(context.Context) (ad.Directory, error) {
+		if err := e.ledger.ClearPause("resume", "alice", "done", runNow); err != nil {
+			t.Fatal(err)
+		}
+		return e.dir, nil
+	}
+	e.mustRun(Nightly)
+	if len(e.dir.Calls) != 0 {
+		t.Fatalf("run that started paused wrote after a mid-run resume: %v", e.dir.Calls)
+	}
+}
