@@ -110,6 +110,23 @@ func (e *env) cancelStaged(ctx context.Context, adm ad.Admin, cfg *config.Config
 	return err
 }
 
+// desiredForStaged rewrites desired.json for the latest config version with
+// entries as the pending staged changes: the hourly drift check then
+// accepts a staged value once it is due (drift.PSOWant.Staged). stage and
+// stage cancel change the entries without an apply, which otherwise
+// rewrites desired.json.
+func (e *env) desiredForStaged(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, entries []stage.Entry) error {
+	latest, err := reg.LatestVersion()
+	if err != nil {
+		return fmt.Errorf("no recorded config version: %w", err)
+	}
+	cfg, err := config.Parse(latest.Config)
+	if err != nil {
+		return fmt.Errorf("config version %d: %w", latest.ID, err)
+	}
+	return e.writeDesired(ctx, adm, reg, host, cfg, latest.SHA256, latest.ID, plan.Options{Staged: entries, Now: e.now()})
+}
+
 // importResults imports the final outcomes adhibp-pso recorded in
 // results.jsonl (it can write neither apply.db nor staged.json). An
 // applied entry whose PSOs read back with its new values becomes a config
@@ -631,6 +648,10 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 	if due.Minute() != 0 || due.Second() != 0 {
 		fmt.Fprintf(e.out, "note: the sync starts adhibp-pso on the hour, so this change applies at the first hourly tick at or after %s\n", dueStr)
 	}
+	// The hourly drift check must accept the new values once due.
+	if err := e.desiredForStaged(ctx, adm, reg, host, s.Entries); err != nil {
+		return fmt.Errorf("staged %s, but desired.json was not rewritten (%w): the hourly drift check reports the new values once adhibp-pso writes them, until the next adhibp apply rewrites it", ent.ID, err)
+	}
 	return nil
 }
 
@@ -807,11 +828,28 @@ func (e *env) stageCancel(ctx context.Context, c *common, id string) error {
 		return err
 	}
 	if err := e.cancelStaged(ctx, adm, cfg, host, c.paths(), []string{id}, reason); err != nil {
-		if errors.As(err, new(*dueNotWrittenError)) {
-			fmt.Fprintf(e.out, "staged change %s cancelled\n", id)
+		if !errors.As(err, new(*dueNotWrittenError)) {
+			return err
 		}
-		return err
+		fmt.Fprintf(e.out, "staged change %s cancelled\n", id)
+		return errors.Join(err, e.desiredAfterCancel(ctx, adm, host, c, id))
 	}
 	fmt.Fprintf(e.out, "staged change %s cancelled\n", id)
+	return e.desiredAfterCancel(ctx, adm, host, c, id)
+}
+
+// desiredAfterCancel rewrites desired.json without the cancelled entry
+// id, so the hourly drift check no longer accepts its value after due.
+func (e *env) desiredAfterCancel(ctx context.Context, adm ad.Admin, host plan.Host, c *common, id string) error {
+	reg, err := registry(host)
+	if err == nil {
+		var s stage.Staged
+		if s, err = stage.ReadStaged(c.paths().PSOStaged()); err == nil {
+			err = e.desiredForStaged(ctx, adm, reg, host, s.Entries)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("staged change %s cancelled, but desired.json was not rewritten (%w): the hourly drift check still accepts its value after its due time until the next apply", id, err)
+	}
 	return nil
 }

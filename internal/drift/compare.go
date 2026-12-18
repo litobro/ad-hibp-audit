@@ -49,7 +49,13 @@ const (
 // finding. Host rows are skipped when h is nil. adminRows selects the rows
 // only an administrator can read (host rows; every AD row is hourly).
 func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
-	c := &comparer{ctx: ctx, now: time.Now(), want: want, r: r, found: map[string]Finding{},
+	return CompareAt(ctx, time.Now(), want, r, h, adminRows)
+}
+
+// CompareAt is Compare with now as the time staged values are judged
+// against (PSOWant.Staged: accepted once due).
+func CompareAt(ctx context.Context, now time.Time, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
+	c := &comparer{ctx: ctx, now: now, want: want, r: r, found: map[string]Finding{},
 		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{}, invisible: map[ad.GUID]bool{},
 		wantedAny: map[string]map[ad.GUID]bool{}}
 	for _, t := range want.Targets {
