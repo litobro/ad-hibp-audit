@@ -327,3 +327,28 @@ func TestExpirePauseRacesPause(t *testing.T) {
 	}
 	<-done
 }
+
+// resume (ClearPause) races the audit's own writes to audit.db the same way
+// ExpirePause did: it takes the write lock first (Fable v2.3.1 review M6).
+func TestClearPauseRacesWriter(t *testing.T) {
+	a, p := newAudit(t)
+	b, err := OpenAudit(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 400; i++ {
+			at := t0.Add(time.Duration(i) * time.Minute)
+			_ = b.SetPause(PauseState{Since: at, Until: at.Add(time.Hour), By: "alice", Reason: "x"})
+		}
+	}()
+	for i := 0; i < 400; i++ {
+		if err := a.ClearPause("resume", "bob", "done", t0.Add(time.Duration(i)*time.Minute)); err != nil && !errors.Is(err, ErrNotPaused) {
+			t.Fatalf("ClearPause %d: %v", i, err)
+		}
+	}
+	<-done
+}

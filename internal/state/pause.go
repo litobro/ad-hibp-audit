@@ -91,15 +91,14 @@ func (a *AuditDB) ClearPause(action, by, reason string, at time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Delete first, like ExpirePause: the transaction takes the write lock
+	// before it reads, so a concurrent write cannot make it fail at once.
 	var until int64
-	err = tx.QueryRow(`SELECT until FROM pause WHERE id = 1`).Scan(&until)
+	err = tx.QueryRow(`DELETE FROM pause WHERE id = 1 RETURNING until`).Scan(&until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotPaused
 	}
 	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM pause WHERE id = 1`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO pause_history (at, action, until, by, reason) VALUES (?,?,?,?,?)`,

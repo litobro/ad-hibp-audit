@@ -168,7 +168,8 @@ type runner struct {
 	mode        state.Mode
 	cleanRuns   int
 	backlogDone bool
-	// paused is read once at the run's start (spec 7.1): the run decides
+	// paused is read at the run's start and again before the write phase
+	// (recheckPause; it only ever turns on) (spec 7.1): the run decides
 	// and reports as usual but writes nothing to the directory and changes
 	// no flag, queue, backlog or clean-run state.
 	paused     bool
