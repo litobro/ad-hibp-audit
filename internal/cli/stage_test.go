@@ -1,0 +1,398 @@
+package cli
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
+)
+
+func TestStageAtParsing(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	mst := time.FixedZone("MST", -7*60*60)
+	la, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := []struct {
+		in   string
+		loc  *time.Location
+		want time.Time
+	}{
+		{"2027-01-12T06:00:00-07:00", la, time.Date(2027, 1, 12, 13, 0, 0, 0, time.UTC)},
+		{"2027-01-12T13:00:00Z", mst, time.Date(2027, 1, 12, 13, 0, 0, 0, time.UTC)},
+		{"2027-01-12 06:00", mst, time.Date(2027, 1, 12, 13, 0, 0, 0, time.UTC)},
+		{"2027-01-12 06:00", la, time.Date(2027, 1, 12, 14, 0, 0, 0, time.UTC)},
+		// Exactly 180 days ahead is still allowed.
+		{now.Add(180 * 24 * time.Hour).Format(time.RFC3339), mst, now.Add(180 * 24 * time.Hour)},
+	}
+	for _, c := range ok {
+		got, err := parseAt(c.in, now, c.loc)
+		if err != nil {
+			t.Errorf("parseAt(%q): %v", c.in, err)
+			continue
+		}
+		if !got.Equal(c.want) || got.Location() != time.UTC {
+			t.Errorf("parseAt(%q) = %v, want %v in UTC", c.in, got, c.want)
+		}
+	}
+	bad := []struct {
+		in, want string
+		loc      *time.Location
+	}{
+		{"2026-12-01T06:00:00Z", "not in the future", mst},
+		{"2026-12-18 05:00", "not in the future", mst}, // 12:00 UTC: now itself
+		{now.Add(181 * 24 * time.Hour).Format(time.RFC3339), "180 days", mst},
+		{"2027-03-14 02:30", "does not exist", la}, // skipped by the DST change
+		{"2027-02-30 06:00", "", mst},
+		{"tomorrow", "", mst},
+		{"2027-01-12 6:00", "", mst},
+	}
+	for _, c := range bad {
+		got, err := parseAt(c.in, now, c.loc)
+		if err == nil {
+			t.Errorf("parseAt(%q) = %v, want an error", c.in, got)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("parseAt(%q): %v, want it to say %q", c.in, err, c.want)
+		}
+	}
+}
+
+// stageReady is a staging install whose live baseline and rotate PSOs have
+// min_length 12 and complexity on, behind apply's back; the config says 15
+// and off. Staging both is min_length 12→15 (stronger) and complexity
+// true→false (weaker) on both PSOs.
+func stageReady(t *testing.T) (*harness, ad.PSOInfo, ad.PSOInfo) {
+	t.Helper()
+	h := newHarness(t)
+	h.writeStagingConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	if code := h.apply("first install"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	d, _ := h.desired()
+	var ps []ad.PSOInfo
+	for _, w := range d.PSOs {
+		p := h.psoByGUID(w.GUID)
+		p.Settings.MinLength, p.Settings.Complexity = 12, true
+		h.adm.SetPSO(p.GUID, p)
+		ps = append(ps, p)
+	}
+	return h, ps[0], ps[1]
+}
+
+const stageAt = "2026-12-10T06:00:00-07:00"
+
+var stageDue = time.Date(2026, 12, 10, 13, 0, 0, 0, time.UTC)
+
+func (h *harness) stagedFile() (stage.Staged, bool) {
+	h.t.Helper()
+	fp, ok := h.host.Paths[h.paths().PSOStaged()]
+	if !ok {
+		return stage.Staged{}, false
+	}
+	var s stage.Staged
+	if err := json.Unmarshal(fp.Data, &s); err != nil {
+		h.t.Fatalf("staged.json %s: %v", fp.Data, err)
+	}
+	return s, true
+}
+
+func (h *harness) adminEvent(action string) *events.Event {
+	for i, ev := range h.events {
+		if ev.ID == events.EvAdminAction && ev.Fields["action"] == action {
+			return &h.events[i]
+		}
+	}
+	return nil
+}
+
+func (h *harness) nothingStaged() {
+	h.t.Helper()
+	for _, p := range []string{h.paths().PSOStaged(), h.paths().PSODue()} {
+		if _, ok := h.host.Paths[p]; ok {
+			h.t.Fatalf("%s written", p)
+		}
+	}
+	if ev := h.adminEvent("stage"); ev != nil || h.event(events.EvWeakenStaged) != nil {
+		h.t.Fatalf("events %v", h.ids())
+	}
+}
+
+func TestStageRefusesWeakenWithoutFlag(t *testing.T) {
+	h, base, _ := stageReady(t)
+	code, out := h.cmdOut(runStage, "--at", stageAt, "-m", "drop complexity")
+	if code != 2 {
+		t.Fatalf("exit %d, want 2\n%s%s", code, out, h.err.String())
+	}
+	var minLine, cxLine string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, base.Name) && strings.Contains(l, "min_length") {
+			minLine = l
+		}
+		if strings.Contains(l, base.Name) && strings.Contains(l, "complexity") {
+			cxLine = l
+		}
+	}
+	if !strings.Contains(minLine, "12 → 15") || strings.Contains(minLine, "weakens") ||
+		!strings.Contains(cxLine, "true → false") || !strings.Contains(cxLine, "weakens") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if !strings.Contains(h.err.String(), "--allow-weaken") {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+	h.nothingStaged()
+}
+
+func TestStageWeakenWithFlag(t *testing.T) {
+	h, base, rot := stageReady(t)
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new password standard")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	s, ok := h.stagedFile()
+	if !ok || len(s.Entries) != 1 {
+		t.Fatalf("staged.json %+v", s)
+	}
+	fp := h.host.Paths[h.paths().PSOStaged()]
+	if !strings.Contains(fp.SDDL, "(A;;FR;;;"+h.sidOf("gmsa-hibp-pso$")+")") {
+		t.Fatalf("staged.json SDDL %s", fp.SDDL)
+	}
+	en := s.Entries[0]
+	_, _, sha, err := config.Read(h.paths().Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(en.ID, "s20261204T120000-") || !en.Due.Equal(stageDue) || en.Due.Location() != time.UTC ||
+		!en.Created.Equal(h.now) || en.Caller != `CORP\tester` || en.Reason != "new password standard" ||
+		en.ConfigSHA256 != sha || !en.Weaken {
+		t.Fatalf("entry %+v", en)
+	}
+	// Both PSOs: the rotate PSO inherits the baseline's settings, so without
+	// its own change it would get them at the next apply.
+	wantAttrs := []string{"msDS-MinimumPasswordLength", "msDS-PasswordComplexityEnabled"}
+	if len(en.PSOs) != 2 {
+		t.Fatalf("PSO changes %+v", en.PSOs)
+	}
+	for i, p := range []ad.PSOInfo{base, rot} {
+		c := en.PSOs[i]
+		if c.Role != []string{"baseline", "rotate"}[i] || c.GUID != hex.EncodeToString(p.GUID[:]) || c.Name != p.Name || c.DN != p.DN ||
+			!slices.Equal(c.Attrs, wantAttrs) || c.Expected.MinLength != 12 || !c.Expected.Complexity || c.New.MinLength != 15 || c.New.Complexity {
+			t.Fatalf("change %d = %+v", i, c)
+		}
+	}
+	due, ok := h.host.Paths[h.paths().PSODue()]
+	if !ok || !strings.Contains(due.SDDL, "(A;;FR;;;"+h.sidOf("gmsa-hibp-sync$")+")") {
+		t.Fatalf("due.json %+v", due)
+	}
+	var dj stage.Due
+	if err := json.Unmarshal(due.Data, &dj); err != nil || len(dj.Due) != 1 || !dj.Due[0].Equal(stageDue) {
+		t.Fatalf("due.json %s: %v", due.Data, err)
+	}
+	ev := h.adminEvent("stage")
+	if ev == nil || ev.Fields["id"] != en.ID || ev.Fields["due"] != "2026-12-10T13:00:00Z" || ev.Fields["reason"] != "new password standard" {
+		t.Fatalf("1900 stage = %+v", ev)
+	}
+	w := h.event(events.EvWeakenStaged)
+	if w == nil || w.Fields["id"] != en.ID || w.Fields["due"] != "2026-12-10T13:00:00Z" || w.Fields["caller"] != `CORP\tester` ||
+		w.Fields["settings"] != "complexity: true → false" {
+		t.Fatalf("1802 = %+v", w)
+	}
+	if !strings.Contains(out, "2026-12-10T13:00:00Z") || strings.Contains(out, "first hourly tick") {
+		t.Fatalf("output:\n%s", out)
+	}
+	// Nothing is written to the directory now.
+	if p := h.psoByGUID(base.GUID); p.Settings.MinLength != 12 || !p.Settings.Complexity {
+		t.Fatalf("baseline PSO changed: %+v", p.Settings)
+	}
+}
+
+func TestStageStrengthen(t *testing.T) {
+	h, base, rot := stageReady(t)
+	for _, p := range []ad.PSOInfo{base, rot} {
+		p.Settings.Complexity = false
+		h.adm.SetPSO(p.GUID, p)
+	}
+	code, out := h.cmdOut(runStage, "--at", "2026-12-10T13:30:00Z", "-m", "longer passwords")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	if strings.Contains(out, "weakens") || h.event(events.EvWeakenStaged) != nil || h.adminEvent("stage") == nil {
+		t.Fatalf("events %v\n%s", h.ids(), out)
+	}
+	s, _ := h.stagedFile()
+	if len(s.Entries) != 1 || s.Entries[0].Weaken || !slices.Equal(s.Entries[0].PSOs[0].Attrs, []string{"msDS-MinimumPasswordLength"}) {
+		t.Fatalf("staged %+v", s)
+	}
+	if !strings.Contains(out, "applies at the first hourly tick at or after 2026-12-10T13:30:00Z") {
+		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestStageRefusesNonPSOChange(t *testing.T) {
+	h, _, _ := stageReady(t)
+	contractors := "OU=Contractors," + testDomainDN
+	h.adm.AddOU(contractors)
+	h.writeStagingConfig(func(o *initOptions) { o.IncludeOUs = []string{staffOU, contractors} })
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "x")
+	if code != 2 || !strings.Contains(h.err.String(), "apply it normally first (adhibp apply), then stage") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+
+	// A precedence change is a PSO update, but not a stageable one.
+	h, _, _ = stageReady(t)
+	h.editConfig("precedence: 20", "precedence: 25")
+	code, out = h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "x")
+	if code != 2 || !strings.Contains(h.err.String(), "apply it normally first (adhibp apply), then stage") {
+		t.Fatalf("precedence: exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+}
+
+func TestStageNothingToStage(t *testing.T) {
+	h := newHarness(t)
+	h.writeStagingConfig(nil)
+	h.adm.AddOU("CN=Users," + testDomainDN)
+	if code := h.apply("first install"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	code, out := h.cmdOut(runStage, "--at", stageAt, "-m", "x")
+	if code != 2 || !strings.Contains(h.err.String(), "no PSO settings change") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+}
+
+func TestStageRefusesAttrAlreadyStaged(t *testing.T) {
+	h, base, _ := stageReady(t)
+	// A pending entry for the baseline's min_length whose expected value no
+	// longer reads: plan wants 13, so min_length is in the new change too.
+	ent := stage.Entry{ID: "s20261204T110000-ab12", Due: h.now.Add(72 * time.Hour), Created: h.now.Add(-time.Hour),
+		Caller: `CORP\alice`, Reason: "earlier", PSOs: []stage.PSOChange{{
+			Role: "baseline", GUID: hex.EncodeToString(base.GUID[:]), Name: base.Name, DN: base.DN,
+			Attrs:    []string{"msDS-MinimumPasswordLength"},
+			Expected: ad.PSOSettings{MinLength: 13}, New: ad.PSOSettings{MinLength: 15}}}}
+	h.writeStaged(ent)
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "x")
+	want := "staged change " + ent.ID + " already sets min_length: cancel it first (adhibp stage cancel " + ent.ID + ")"
+	if code != 2 || !strings.Contains(h.err.String(), want) {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	h.nothingStaged()
+}
+
+func TestStageRequiresStaging(t *testing.T) {
+	h := installed(t)
+	for _, args := range [][]string{
+		h.args("--at", stageAt, "-m", "x"),
+		h.sargs("list"),
+		h.sargs("cancel", "s20261204T120000-ab12", "-m", "x"),
+	} {
+		h.reset()
+		if code := runStage(args, h.e); code != 2 || !strings.Contains(h.err.String(), "policies.staging") {
+			t.Fatalf("%v: exit %d: %s", args, code, h.err.String())
+		}
+	}
+	h.nothingStaged()
+}
+
+func TestStageRequiresReasonAndAt(t *testing.T) {
+	h, _, _ := stageReady(t)
+	for _, args := range [][]string{
+		h.args("--at", stageAt),
+		h.args("-m", "x"),
+		h.sargs("cancel", "s20261204T120000-ab12"),
+	} {
+		h.reset()
+		if code := runStage(args, h.e); code != 2 {
+			t.Fatalf("%v: exit %d: %s", args, code, h.err.String())
+		}
+	}
+	h.nothingStaged()
+}
+
+func TestStageCancel(t *testing.T) {
+	h, _, ent := stagingInstalled(t)
+	h.reset()
+	if code := runStage(h.sargs("cancel", "s20991231T000000-ffff", "-m", "oops"), h.e); code != 1 || !strings.Contains(h.err.String(), "no staged change s20991231T000000-ffff") {
+		t.Fatalf("unknown id: exit %d: %s", code, h.err.String())
+	}
+	if _, ok := h.stagedFile(); ok || h.adminEvent("stage_cancel") != nil {
+		t.Fatal("unknown id wrote or emitted")
+	}
+	h.reset()
+	if code := runStage(h.sargs("cancel", ent.ID, "-m", "not this week"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	s, ok := h.stagedFile()
+	if !ok || len(s.Entries) != 0 {
+		t.Fatalf("staged.json %+v", s)
+	}
+	if _, ok := h.host.Paths[h.paths().PSODue()]; !ok {
+		t.Fatal("due.json not rewritten")
+	}
+	ev := h.adminEvent("stage_cancel")
+	if ev == nil || ev.Fields["id"] != ent.ID || ev.Fields["reason"] != "not this week" {
+		t.Fatalf("1900 = %+v", ev)
+	}
+	if !strings.Contains(h.out.String(), ent.ID) {
+		t.Fatalf("output %q", h.out.String())
+	}
+}
+
+func TestStageList(t *testing.T) {
+	h, p, ent := stagingInstalled(t)
+	weak := stage.Entry{ID: "s20261204T120500-cd34", Due: time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC), Created: h.now,
+		Caller: `CORP\bob`, Reason: "drop complexity", Weaken: true, PSOs: []stage.PSOChange{{
+			Role: "baseline", GUID: hex.EncodeToString(p.GUID[:]), Name: p.Name, DN: p.DN,
+			Attrs:    []string{"msDS-PasswordComplexityEnabled"},
+			Expected: ad.PSOSettings{Complexity: true}, New: ad.PSOSettings{}}}}
+	h.writeStaged(ent, weak)
+	code, out := h.cmdOut(func(a []string, e *env) int { return runStage(append([]string{"list"}, a...), e) })
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	for _, want := range []string{
+		ent.ID, ent.Due.UTC().Format(time.RFC3339), ent.Due.In(time.Local).Format("2006-01-02 15:04 MST"),
+		p.Name, "min_length 12 → 15", `CORP\alice`, "longer passwords",
+		weak.ID, "2026-12-20T13:00:00Z", "complexity true → false", `CORP\bob`, "drop complexity",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	// Only the weakening entry and its setting are marked.
+	before, after, _ := strings.Cut(out, weak.ID)
+	if strings.Contains(before, "weaken") || !strings.Contains(after, "weakens") {
+		t.Fatalf("output:\n%s", out)
+	}
+
+	h.writeStaged()
+	code, out = h.cmdOut(func(a []string, e *env) int { return runStage(append([]string{"list"}, a...), e) })
+	if code != 0 || strings.TrimSpace(out) != "no staged changes" {
+		t.Fatalf("exit %d: %q", code, out)
+	}
+}
+
+// staged.json on disk is what stage reads: an unreadable one stops it.
+func TestStageUnreadableStaged(t *testing.T) {
+	h, _, _ := stageReady(t)
+	h.writeStaged()
+	if err := os.WriteFile(h.paths().PSOStaged(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := h.cmdOut(runStage, "--at", stageAt, "-m", "x"); code != 1 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+}
