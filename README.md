@@ -838,7 +838,9 @@ reboot; it is not deleted.
   channels and rewrites `desired.json`.
 - `audit.db` gains schema 7 (the `pause` and `pause_history` tables). v2.2.x
   refuses a newer schema, so `upgrade --rollback` to a v2.2.x build needs
-  `--restore-snapshot`; it lists the config versions and ledger changes that are lost.
+  `--restore-snapshot`; it lists the config versions and ledger changes that are lost,
+  and it refuses while a pause is active (the snapshot's `audit.db` is from before
+  the pause, so the older build would enforce at its next nightly): resume first.
 - A `snapshot.json` written during an active pause has a `pause` key that v2.2.x
   does not know, so v2.2.x cannot read it and runs the sync dry until a new
   snapshot is written. Resume before a rollback if that matters.

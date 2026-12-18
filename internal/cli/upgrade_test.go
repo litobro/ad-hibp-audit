@@ -1548,3 +1548,28 @@ func TestReplaceFileKeepsTargetSecurity(t *testing.T) {
 		t.Fatalf("temporary copy left behind: %v", err)
 	}
 }
+
+// --restore-snapshot puts back an audit.db from before the pause, so the
+// rolled-back build would enforce at its next nightly: an active pause is a
+// reason to refuse until it is resumed (Fable R3 review M7).
+func TestUpgradeRollbackRestoreSnapshotRefusesWhilePaused(t *testing.T) {
+	u := newRollback(t)
+	u.oldV = "v1.2.0"
+	u.now = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	u.snapshotWithLoss()
+	ledger, err := state.OpenAudit(u.paths().AuditDB(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.SetPause(state.PauseState{Since: u.now.Add(-time.Hour), Until: u.now.Add(2 * time.Hour), By: "alice", Reason: "freeze"}); err != nil {
+		t.Fatal(err)
+	}
+	ledger.Close()
+	code := u.rollback("--restore-snapshot", "--yes")
+	if code == 0 || !strings.Contains(u.err.String(), "adhibp resume") {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.read(u.paths().ApplyDB()) != "apply-new" || u.read(u.installed) != "exe:v1.3.0" || u.svc.index("stop adhibp-sync") >= 0 {
+		t.Fatalf("refused rollback changed something\n%s", u.dump())
+	}
+}
