@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -25,7 +26,7 @@ func (a *AuditDB) PauseRow() (*PauseState, error) {
 	var since, until int64
 	p := &PauseState{}
 	err := a.db.QueryRow(`SELECT since, until, by, reason FROM pause WHERE id = 1`).Scan(&since, &until, &p.By, &p.Reason)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || noTable(err, "pause") {
 		return nil, nil
 	}
 	if err != nil {
@@ -154,6 +155,9 @@ type PauseChange struct {
 // PauseHistory returns every recorded pause change, oldest first.
 func (a *AuditDB) PauseHistory() ([]PauseChange, error) {
 	rows, err := a.db.Query(`SELECT at, action, until, by, reason FROM pause_history ORDER BY at, id`)
+	if noTable(err, "pause_history") {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -169,4 +173,11 @@ func (a *AuditDB) PauseHistory() ([]PauseChange, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// noTable reports whether err says table does not exist: a read-only open of
+// an audit.db still at schema 6 (before anything opened it read-write after
+// an upgrade to schema 7) has no pause tables, and that means no pause.
+func noTable(err error, table string) bool {
+	return err != nil && strings.Contains(err.Error(), "no such table: "+table)
 }

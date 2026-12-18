@@ -277,3 +277,26 @@ func TestSetPauseRefusesControlCharacters(t *testing.T) {
 		}
 	}
 }
+
+// Right after an upgrade audit.db is still at schema 6 until something opens
+// it read-write; a read-only open (history --all, the dashboard) must see no
+// pause rather than fail and drop every other ledger row (Fable R3 review M4).
+func TestPauseReadsOnSchema6(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	db, err := open(path, false, auditMigrations[:6])
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	a, err := OpenAudit(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if h, err := a.PauseHistory(); err != nil || len(h) != 0 {
+		t.Fatalf("PauseHistory on schema 6: %+v %v", h, err)
+	}
+	if p, err := a.PauseRow(); err != nil || p != nil {
+		t.Fatalf("PauseRow on schema 6: %+v %v", p, err)
+	}
+}
