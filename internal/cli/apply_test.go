@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -185,7 +186,74 @@ func TestPlanIgnoresStagedWithStagingOff(t *testing.T) {
 		PSOs: []stage.PSOChange{{Role: "baseline", GUID: hex.EncodeToString(p.GUID[:]),
 			Attrs: []string{"msDS-MinimumPasswordLength"}, Expected: ad.PSOSettings{MinLength: 12}, New: ad.PSOSettings{MinLength: 15}}}})
 	code, out := h.cmdOut(runPlan)
-	if code != 0 || !strings.Contains(out, "update pso "+p.Name) || strings.Contains(out, "staged") {
+	// The plan ignores the entry; one warning says it will not be applied.
+	const warn = "warning: staged.json holds 1 staged change(s) but policies.staging is off: they will not be applied; cancel them (re-enable staging, then adhibp stage cancel) or delete the file"
+	plan, rest, found := strings.Cut(out, warn)
+	if code != 0 || !found || !strings.Contains(plan, "update pso "+p.Name) || strings.Contains(plan, "staged") || strings.Contains(rest, "staged") {
 		t.Fatalf("plan: exit %d\n%s%s", code, out, h.err.String())
+	}
+	// No warning once staged.json is empty.
+	h.writeStaged()
+	if code, out := h.cmdOut(runPlan); code != 0 || strings.Contains(out, "staged") {
+		t.Fatalf("plan: exit %d\n%s", code, out)
+	}
+}
+
+func TestApplyRefusesEmitPS1WithIncludeStaged(t *testing.T) {
+	h, _, _ := stagingInstalled(t)
+	out := filepath.Join(t.TempDir(), "plan.ps1")
+	code, _ := h.cmdOut(runApply, "--emit-ps1", out, "--include-staged", "-m", "x")
+	if code != 2 || !strings.Contains(h.err.String(), "--emit-ps1 cannot be used with --include-staged") {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("script written: %v", err)
+	}
+}
+
+// failDueHost fails every write of due.json.
+type failDueHost struct {
+	plan.Host
+	due string
+}
+
+func (h failDueHost) WriteFileAtomic(path, sddl string, b []byte) error {
+	if path == h.due {
+		return errors.New("disk full")
+	}
+	return h.Host.WriteFileAtomic(path, sddl, b)
+}
+
+// staged.json rewritten but due.json not: the messages say exactly that.
+func TestCancelDueNotWrittenMessage(t *testing.T) {
+	h, _, ent := stagingInstalled(t)
+	inner := h.e.newHost
+	h.e.newHost = func(root string) (plan.Host, error) {
+		host, err := inner(root)
+		return failDueHost{host, h.paths().PSODue()}, err
+	}
+	h.reset()
+	code := runStage(h.sargs("cancel", ent.ID, "-m", "not this week"), h.e)
+	out := h.out.String()
+	if code != 1 || !strings.Contains(out, "staged change "+ent.ID+" cancelled") ||
+		!strings.Contains(h.err.String(), "staged.json was rewritten, but due.json could not be (disk full)") ||
+		strings.Contains(h.err.String(), "could not be cancelled") || h.adminEvent("stage_cancel") == nil {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	if s, _ := h.stagedFile(); len(s.Entries) != 0 {
+		t.Fatalf("staged.json %+v", s)
+	}
+
+	// apply --include-staged says the changes are applied and cancelled.
+	h, _, ent = stagingInstalled(t)
+	inner2 := h.e.newHost
+	h.e.newHost = func(root string) (plan.Host, error) {
+		host, err := inner2(root)
+		return failDueHost{host, h.paths().PSODue()}, err
+	}
+	code, _ = h.cmdOut(runApply, "--include-staged", "-m", "now")
+	if code != 1 || !strings.Contains(h.err.String(), "apply: the staged changes "+ent.ID+" are applied and cancelled; staged.json was rewritten, but due.json could not be") ||
+		strings.Contains(h.err.String(), "could not be cancelled") {
+		t.Fatalf("exit %d\n%s", code, h.err.String())
 	}
 }

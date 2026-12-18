@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -18,6 +22,8 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/stage"
+	"github.com/litobro/ad-hibp-audit/internal/state"
+	"github.com/litobro/ad-hibp-audit/internal/version"
 )
 
 // stagedEntries returns the entries of staged.json when cfg has
@@ -45,43 +51,244 @@ func withoutEntries(es []stage.Entry, ids []string) []stage.Entry {
 	return out
 }
 
-// cancelStaged removes the entries ids from staged.json, rewrites
-// staged.json and then due.json with their ACLs, and emits one 1900
-// stage_cancel per entry removed. An id no longer in staged.json is
-// skipped.
-func (e *env) cancelStaged(ctx context.Context, adm ad.Admin, cfg *config.Config, host plan.Host, paths service.Paths, ids []string, reason string) error {
+// dueNotWrittenError is removeStaged's error when staged.json was rewritten
+// but due.json was not: the entries are gone, and the sync may still start
+// adhibp-pso at a due time that no entry has any more, which then finds
+// nothing to do.
+type dueNotWrittenError struct{ err error }
+
+func (d *dueNotWrittenError) Error() string {
+	return fmt.Sprintf("staged.json was rewritten, but due.json could not be (%v): the sync may start adhibp-pso at a due time no entry has any more, which then does nothing; the next adhibp stage or stage cancel rewrites due.json", d.err)
+}
+
+func (d *dueNotWrittenError) Unwrap() error { return d.err }
+
+// removeStaged removes the entries ids from staged.json and rewrites
+// staged.json and then due.json with their ACLs. It returns the ids it
+// removed: an id no longer in staged.json is skipped, and with none left to
+// remove nothing is written. When staged.json was rewritten but due.json
+// was not, gone is still returned, with a *dueNotWrittenError.
+func removeStaged(ctx context.Context, adm ad.Admin, cfg *config.Config, host plan.Host, paths service.Paths, ids []string) (gone []string, err error) {
 	s, err := stage.ReadStaged(paths.PSOStaged())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var gone []string
 	for _, en := range s.Entries {
 		if slices.Contains(ids, en.ID) {
 			gone = append(gone, en.ID)
 		}
 	}
 	if len(gone) == 0 {
-		return nil
+		return nil, nil
 	}
 	s.Entries = withoutEntries(s.Entries, gone)
 	stagedSDDL, dueSDDL, err := plan.StagedFileSDDLs(ctx, cfg, adm)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	write := func(sddl string) func(string, []byte) error {
-		return func(path string, b []byte) error { return host.WriteFileAtomic(path, sddl, b) }
+	if err := stage.WriteStaged(func(path string, b []byte) error { return host.WriteFileAtomic(path, stagedSDDL, b) }, paths.PSOStaged(), s); err != nil {
+		return nil, err
 	}
-	if err := stage.WriteStaged(write(stagedSDDL), paths.PSOStaged(), s); err != nil {
-		return err
+	b, err := json.MarshalIndent(stage.DueOf(s), "", "  ")
+	if err == nil {
+		err = host.WriteFileAtomic(paths.PSODue(), dueSDDL, append(b, '\n'))
 	}
+	if err != nil {
+		return gone, &dueNotWrittenError{err}
+	}
+	return gone, nil
+}
+
+// cancelStaged removes the entries ids from staged.json (removeStaged) and
+// emits one 1900 stage_cancel per entry removed, also when only due.json
+// could not be rewritten (the error then is a *dueNotWrittenError).
+func (e *env) cancelStaged(ctx context.Context, adm ad.Admin, cfg *config.Config, host plan.Host, paths service.Paths, ids []string, reason string) error {
+	gone, err := removeStaged(ctx, adm, cfg, host, paths, ids)
 	for _, id := range gone {
 		e.adminAction("stage_cancel", reason, "id", id)
 	}
-	b, err := json.MarshalIndent(stage.DueOf(s), "", "  ")
-	if err != nil {
-		return err
+	return err
+}
+
+// importResults imports the final outcomes adhibp-pso recorded in
+// results.jsonl (it can write neither apply.db nor staged.json). An
+// applied entry becomes a config version of kind staged_pso holding the
+// latest version's YAML; a drifted, write_failed or late one an
+// admin_actions row staged_<outcome>, with no 1900 (adhibp-pso raised
+// 1801). Every entry with a final outcome then leaves staged.json and
+// due.json, and desired.json is rewritten without it. A paused result is
+// not final and is ignored; of several final results for one id the last
+// wins; an id no longer in staged.json was imported already, and a row a
+// failed earlier import recorded is not recorded twice. With no config,
+// policies.staging off or no state\pso it does nothing; it connects to AD
+// only when there is something to import.
+func (e *env) importResults(ctx context.Context, c *common) (imported int, err error) {
+	cfg, _, _, err := c.loadConfig()
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
 	}
-	return write(dueSDDL)(paths.PSODue(), append(b, '\n'))
+	if err != nil {
+		return 0, err
+	}
+	if !cfg.Domain().Policies.Staging {
+		return 0, nil
+	}
+	paths := c.paths()
+	if _, err := os.Stat(paths.PSODir()); errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	s, err := stage.ReadStaged(paths.PSOStaged())
+	if err != nil {
+		return 0, fmt.Errorf("staged changes: %w", err)
+	}
+	results, err := stage.ReadResults(paths.PSOResults())
+	if err != nil {
+		return 0, fmt.Errorf("staged change results: %w", err)
+	}
+	final := map[string]stage.Result{}
+	for _, r := range results {
+		if stage.Final(r.Outcome) {
+			final[r.ID] = r
+		}
+	}
+	var done []stage.Entry
+	for _, en := range s.Entries {
+		if _, ok := final[en.ID]; ok {
+			done = append(done, en)
+		}
+	}
+	if len(done) == 0 {
+		return 0, nil
+	}
+
+	adm, err := e.connect(ctx, cfg)
+	if err != nil {
+		return 0, err
+	}
+	defer adm.Close()
+	host, err := e.newHost(c.root)
+	if err != nil {
+		return 0, err
+	}
+	reg, err := registry(host)
+	if err != nil {
+		return 0, hintRegistry(err)
+	}
+	latest, err := reg.LatestVersion()
+	if err != nil {
+		return 0, fmt.Errorf("no config version to record the staged changes in: %w", err)
+	}
+	latestCfg, err := config.Parse(latest.Config)
+	if err != nil {
+		return 0, fmt.Errorf("config version %d: %w", latest.ID, err)
+	}
+	vs, err := reg.Versions(0)
+	if err != nil {
+		return 0, hintRegistry(err)
+	}
+	xs, err := reg.AdminActions()
+	if err != nil {
+		return 0, hintRegistry(err)
+	}
+	var ids []string
+	for _, en := range done {
+		r := final[en.ID]
+		reason := "staged " + en.ID + ": " + en.Reason
+		if r.Outcome == "applied" {
+			if !slices.ContainsFunc(vs, func(v state.ConfigVersion) bool {
+				return v.Kind == "staged_pso" && strings.HasPrefix(v.Reason, "staged "+en.ID+":")
+			}) {
+				id, err := reg.AddVersion(state.ConfigVersion{AppliedAt: r.At.UTC(), Caller: en.Caller, Reason: reason, Kind: "staged_pso",
+					ExeVersion: version.Version, Config: latest.Config, SHA256: latest.SHA256, PlanSummary: stagedSummary(en)})
+				if err != nil {
+					return 0, err
+				}
+				fmt.Fprintf(e.out, "staged change %s applied at %s: recorded config version %d\n", en.ID, r.At.UTC().Format(time.RFC3339), id)
+			}
+			e.warnStagedNotInConfig(en, latestCfg, latest.ID)
+		} else {
+			detail := "id=" + en.ID
+			if d := oneLine(r.Detail); d != "" {
+				detail += " detail=" + truncate(d, 200)
+			}
+			if !slices.ContainsFunc(xs, func(x state.AdminAction) bool {
+				f := strings.Fields(x.Detail)
+				return x.Action == "staged_"+r.Outcome && len(f) > 0 && f[0] == "id="+en.ID
+			}) {
+				if err := reg.AddAdminAction(state.AdminAction{At: r.At.UTC(), Caller: en.Caller, Action: "staged_" + r.Outcome,
+					Reason: reason, Detail: detail, Via: e.viaOrCLI(), ExeVersion: version.Version}); err != nil {
+					return 0, err
+				}
+			}
+			fmt.Fprintf(e.out, "staged change %s not applied (%s): %s\n", en.ID, r.Outcome, oneLine(r.Detail))
+		}
+		ids = append(ids, en.ID)
+	}
+	_, rmErr := removeStaged(ctx, adm, cfg, host, paths, ids)
+	if rmErr != nil && !errors.As(rmErr, new(*dueNotWrittenError)) {
+		return 0, fmt.Errorf("recorded, but staged.json not rewritten: %w", rmErr)
+	}
+	// desired.json no longer holds the imported entries back.
+	opts := plan.Options{Staged: withoutEntries(s.Entries, ids), Now: e.now()}
+	if err := e.writeDesired(ctx, adm, reg, host, latestCfg, latest.SHA256, 0, opts); err != nil {
+		return len(ids), fmt.Errorf("desired.json not written: %w", errors.Join(err, rmErr))
+	}
+	return len(ids), rmErr
+}
+
+// warnStagedNotInConfig warns when config version id, the one an applied
+// staged change was recorded with, does not hold the value it wrote (the
+// config was edited and staged but not applied since): desired.json follows
+// that version, so the drift check then reports the staged value.
+func (e *env) warnStagedNotInConfig(en stage.Entry, cfg *config.Config, id int64) {
+	baseline, rotate := cfg.Domain().ResolvedPolicies()
+	yaml := map[string]ad.PSOSettings{"baseline": configPSOSettings(baseline), "rotate": configPSOSettings(rotate)}
+	for _, pc := range en.PSOs {
+		y, ok := yaml[pc.Role]
+		if !ok {
+			continue
+		}
+		for _, a := range pc.Attrs {
+			if !stage.SameValue(a, pc.New, y) {
+				f := stage.Field(a)
+				fmt.Fprintf(e.errOut, "warning: staged change %s set %s of pso %s to %s, but config version %d says %s: the drift check reports it until a config that says %s is applied (adhibp apply)\n",
+					en.ID, f, pc.Name, drift.FormatPSOValue(f, pc.New), id, drift.FormatPSOValue(f, y), drift.FormatPSOValue(f, pc.New))
+			}
+		}
+	}
+}
+
+// stagedSummary is the plan summary of a staged_pso version: one line per
+// setting the entry changed.
+func stagedSummary(en stage.Entry) string {
+	var lines []string
+	for _, pc := range en.PSOs {
+		for _, a := range pc.Attrs {
+			f := stage.Field(a)
+			lines = append(lines, fmt.Sprintf("update pso %s  %s %s → %s", pc.Name, f, drift.FormatPSOValue(f, pc.Expected), drift.FormatPSOValue(f, pc.New)))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// truncate shortens s to at most n bytes, at a rune boundary.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
+}
+
+// importOrWarn runs importResults for cmd; a failure is a warning only.
+func (e *env) importOrWarn(ctx context.Context, c *common, cmd string) error {
+	_, err := e.importResults(ctx, c)
+	if err != nil {
+		fmt.Fprintf(e.errOut, "%s: warning: staged change results not imported: %v\n", cmd, err)
+	}
+	return err
 }
 
 // maxStageAhead is how far ahead --at may be.
@@ -158,7 +365,7 @@ func runStage(args []string, e *env) int {
 		if len(pos) != 0 {
 			return e.finish("stage", usagef("usage: adhibp stage list"))
 		}
-		return e.finish("stage", e.stageList(&c))
+		return e.finish("stage", e.stageList(ctx, &c))
 	default:
 		if len(pos) != 1 {
 			return e.finish("stage", usagef("usage: adhibp stage cancel <id> -m <reason>"))
@@ -197,6 +404,7 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 	if err != nil {
 		return err
 	}
+	e.importOrWarn(ctx, c, "stage")
 	paths := c.paths()
 	staged, err := stagedEntries(cfg, paths)
 	if err != nil {
@@ -382,21 +590,24 @@ func configPSOSettings(p config.PSO) ad.PSOSettings {
 }
 
 // stageList prints the pending staged changes.
-func (e *env) stageList(c *common) error {
+func (e *env) stageList(ctx context.Context, c *common) error {
 	cfg, _, _, err := stagingConfig(c)
 	if err != nil {
 		return err
 	}
-	// The one place results.jsonl is to be imported (importResults, Task
-	// 8), before the list is read, so applied and failed entries are gone
-	// from it.
+	// Imported first, so applied and failed entries are gone from the
+	// list. A failure is reported (exit 1) after the list is printed.
+	impErr := e.importOrWarn(ctx, c, "stage list")
 	staged, err := stagedEntries(cfg, c.paths())
 	if err != nil {
 		return err
 	}
+	if impErr != nil {
+		impErr = errors.New("staged change results not imported (see the warning above)")
+	}
 	if len(staged) == 0 {
 		fmt.Fprintln(e.out, "no staged changes")
-		return nil
+		return impErr
 	}
 	slices.SortStableFunc(staged, func(a, b stage.Entry) int { return a.Due.Compare(b.Due) })
 	for i, en := range staged {
@@ -421,7 +632,7 @@ func (e *env) stageList(c *common) error {
 			}
 		}
 	}
-	return nil
+	return impErr
 }
 
 // stageCancel cancels the pending staged change id.
@@ -434,6 +645,7 @@ func (e *env) stageCancel(ctx context.Context, c *common, id string) error {
 	if err != nil {
 		return err
 	}
+	e.importOrWarn(ctx, c, "stage cancel")
 	staged, err := stagedEntries(cfg, c.paths())
 	if err != nil {
 		return err
@@ -451,6 +663,9 @@ func (e *env) stageCancel(ctx context.Context, c *common, id string) error {
 		return err
 	}
 	if err := e.cancelStaged(ctx, adm, cfg, host, c.paths(), []string{id}, reason); err != nil {
+		if errors.As(err, new(*dueNotWrittenError)) {
+			fmt.Fprintf(e.out, "staged change %s cancelled\n", id)
+		}
 		return err
 	}
 	fmt.Fprintf(e.out, "staged change %s cancelled\n", id)

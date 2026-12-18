@@ -115,6 +115,9 @@ func validate(s Staged) error {
 		if e.Due.Location() != time.UTC || e.Created.Location() != time.UTC {
 			return fmt.Errorf("stage: %s: times must be UTC", e.ID)
 		}
+		if len(e.PSOs) == 0 {
+			return fmt.Errorf("stage: %s: no PSO changes", e.ID)
+		}
 		for _, c := range e.PSOs {
 			if c.Role != "baseline" && c.Role != "rotate" {
 				return fmt.Errorf("stage: %s: unknown role %q", e.ID, c.Role)

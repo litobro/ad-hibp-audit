@@ -36,10 +36,19 @@ type psoDir struct {
 	writes int
 	ignore bool
 	failOn int
+	// stopOn cancels the run (a service stop) at the nth write, which then
+	// fails as the LDAP directory fails it: with the context's error,
+	// before anything is sent.
+	stopOn int
+	stop   context.CancelFunc
 }
 
 func (d *psoDir) UpdatePSOSettings(ctx context.Context, dn string, s ad.PSOSettings, attrs []string) error {
 	d.writes++
+	if d.stopOn == d.writes {
+		d.stop()
+		return ctx.Err()
+	}
 	if d.failOn == d.writes {
 		return errors.New("ldap: unwilling to perform")
 	}
@@ -446,6 +455,50 @@ func TestPSOServiceStopMidRunRecordsNothing(t *testing.T) {
 		t.Fatalf("writes %d results %d", e.dir.writes, len(e.results()))
 	}
 	e.only()
+}
+
+// TestPSOServiceStopBeforeFirstWrite: a stop that fails the entry's first
+// write wrote nothing, so the entry gets no result and no 1801: the next
+// start handles it again.
+func TestPSOServiceStopBeforeFirstWrite(t *testing.T) {
+	e := newPSOEnv(t)
+	e.stage(e.entry("s1", e.now.Add(-time.Minute), false, minLenChange("baseline", 15), minLenChange("rotate", 15)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.dir.stopOn, e.dir.stop = 1, cancel
+	if err := e.svc.RunOnce(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce = %v, want context.Canceled", err)
+	}
+	if len(e.results()) != 0 {
+		t.Fatalf("results %+v, want none", e.results())
+	}
+	e.only()
+	// The next start applies it.
+	e.dir.stopOn = 0
+	e.run()
+	if e.minLen(psoBaselineGUID) != 15 || e.minLen(psoRotateGUID) != 15 {
+		t.Fatal("not applied at the next start")
+	}
+	if res := e.results(); len(res) != 1 || res[0].Outcome != "applied" {
+		t.Fatalf("results %+v", res)
+	}
+}
+
+// TestPSOServiceStopAfterFirstWrite: once a PSO was written, a stop that
+// fails the next write is a final write_failed (nothing is retried).
+func TestPSOServiceStopAfterFirstWrite(t *testing.T) {
+	e := newPSOEnv(t)
+	e.stage(e.entry("s1", e.now.Add(-time.Minute), false, minLenChange("baseline", 15), minLenChange("rotate", 15)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.dir.stopOn, e.dir.stop = 2, cancel
+	if err := e.svc.RunOnce(ctx); err != nil {
+		t.Fatalf("RunOnce = %v", err)
+	}
+	if res := e.results(); len(res) != 1 || res[0].Outcome != "write_failed" {
+		t.Fatalf("results %+v", res)
+	}
+	e.only(events.EvStagedNotApplied)
 }
 
 func TestPSOServiceDueOrder(t *testing.T) {

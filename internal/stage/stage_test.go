@@ -290,6 +290,7 @@ func TestReadValidates(t *testing.T) {
 		"emptyid":   func(s *Staged) { s.Entries[0].ID = "" },
 		"badattr":   func(s *Staged) { s.Entries[0].PSOs[0].Attrs = []string{"msDS-PSOAppliesTo"} },
 		"noattrs":   func(s *Staged) { s.Entries[0].PSOs[0].Attrs = nil },
+		"nopsos":    func(s *Staged) { s.Entries[0].PSOs = []PSOChange{} },
 		"badrole":   func(s *Staged) { s.Entries[0].PSOs[0].Role = "admin" },
 		"duplicate": func(s *Staged) { s.Entries = append(s.Entries, s.Entries[0]) },
 	}

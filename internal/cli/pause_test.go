@@ -1,14 +1,19 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -249,5 +254,85 @@ func TestAdminActionVia(t *testing.T) {
 	xs, _ = h.historyReg().AdminActions()
 	if xs[len(xs)-1].Via != "cli" {
 		t.Fatalf("empty via recorded as %q", xs[len(xs)-1].Via)
+	}
+}
+
+// pauseFileSDDL is the ACL pause.json must have: staged.json's
+// (Administrators write, the PSO gMSA reads).
+func (h *harness) pauseFileSDDL() string {
+	h.t.Helper()
+	cfg, err := config.Load(h.paths().Config())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	sddl, _, err := plan.StagedFileSDDLs(context.Background(), cfg, h.adm)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return sddl
+}
+
+func TestPauseWritesPauseJSON(t *testing.T) {
+	h, _, _ := stagingInstalled(t)
+	h.newLedger().Close()
+	h.reset()
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	fp, ok := h.host.Paths[h.paths().PSOPause()]
+	if !ok {
+		t.Fatalf("pause.json not written: %s", h.err.String())
+	}
+	until := h.now.Add(4 * time.Hour).UTC()
+	if want := `{"until":"` + until.Format(time.RFC3339) + `"}` + "\n"; string(fp.Data) != want {
+		t.Fatalf("pause.json %q, want %q", fp.Data, want)
+	}
+	if fp.SDDL != h.pauseFileSDDL() {
+		t.Fatalf("pause.json SDDL %s", fp.SDDL)
+	}
+	// adhibp-pso reads it as paused.
+	if got, paused, err := stage.ReadPauseAt(h.paths().PSOPause(), h.now); err != nil || !paused || !got.Equal(until) {
+		t.Fatalf("ReadPauseAt = %v %v %v", got, paused, err)
+	}
+}
+
+func TestResumeClearsPauseJSON(t *testing.T) {
+	h, _, _ := stagingInstalled(t)
+	h.newLedger().Close()
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatalf("pause: exit %d: %s", code, h.err.String())
+	}
+	h.reset()
+	if code := runResume(h.args("-m", "done"), h.e); code != 0 {
+		t.Fatalf("resume: exit %d: %s", code, h.err.String())
+	}
+	fp := h.host.Paths[h.paths().PSOPause()]
+	if want := `{"until":"0001-01-01T00:00:00Z"}` + "\n"; string(fp.Data) != want || fp.SDDL != h.pauseFileSDDL() {
+		t.Fatalf("pause.json %q %s", fp.Data, fp.SDDL)
+	}
+	if _, paused, err := stage.ReadPauseAt(h.paths().PSOPause(), h.now); err != nil || paused {
+		t.Fatalf("ReadPauseAt: paused %v %v", paused, err)
+	}
+}
+
+// Without state\pso no pause.json is written; a failed write only warns.
+func TestPauseJSONOnlyWithPSOFolder(t *testing.T) {
+	h := pausedHarness(t)
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if _, ok := h.host.Paths[h.paths().PSOPause()]; ok || h.err.Len() != 0 {
+		t.Fatalf("pause.json written without state\\pso: %s", h.err.String())
+	}
+
+	h, _, _ = stagingInstalled(t)
+	h.newLedger().Close()
+	h.host.FailOn["WriteFileAtomic"] = errors.New("disk full")
+	h.reset()
+	if code := runPause(h.args("4h", "-m", "patching"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if !strings.Contains(h.err.String(), "pause: warning: "+h.paths().PSOPause()+" not written: disk full") || h.event(events.EvPaused) == nil {
+		t.Fatalf("stderr %q events %v", h.err.String(), h.ids())
 	}
 }

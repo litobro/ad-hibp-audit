@@ -6,7 +6,10 @@ import (
 	"io"
 	"os"
 
+	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
+	"github.com/litobro/ad-hibp-audit/internal/service"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -31,10 +34,6 @@ func runPlan(args []string, e *env) int {
 	if err != nil {
 		return e.finish("plan", err)
 	}
-	staged, err := stagedEntries(cfg, c.paths())
-	if err != nil {
-		return e.finish("plan", err)
-	}
 	// A database a newer build migrated is refused here, not read past: an
 	// older build's plan failing is how upgrade --rollback learns this
 	// build cannot run on the current state. (apply.db is checked when the
@@ -43,6 +42,11 @@ func runPlan(args []string, e *env) int {
 		return e.finish("plan", err)
 	}
 	if err := state.CheckAuditSchema(c.paths().AuditDB()); err != nil {
+		return e.finish("plan", err)
+	}
+	e.importOrWarn(ctx, &c, "plan")
+	staged, err := stagedEntries(cfg, c.paths())
+	if err != nil {
 		return e.finish("plan", err)
 	}
 	adm, err := e.connect(ctx, cfg)
@@ -69,6 +73,7 @@ func runPlan(args []string, e *env) int {
 	}
 	sayConfigDiffers(e.out, reg, p, raw)
 	warnModeMismatch(e.out, &c, cfg.Domain().Enforcement.Mode)
+	warnStagedWhileOff(e.out, cfg, c.paths())
 	if outFile != "" {
 		if err := p.WriteFile(outFile); err != nil {
 			return e.finish("plan", err)
@@ -106,6 +111,19 @@ func warnModeMismatch(out io.Writer, c *common, cfgMode string) {
 	fmt.Fprintf(out, "\nwarning: the config's enforcement.mode is %s but the audit ledger's mode is %s.\n"+
 		"  The ledger wins: the config only seeds a new audit.db. Change the mode with\n"+
 		"  adhibp enforce on|off|auto -m <reason>, or edit the config to match.\n", cfgMode, m)
+}
+
+// warnStagedWhileOff tells the administrator when staged.json still holds
+// entries but policies.staging is off: adhibp-pso then applies nothing.
+func warnStagedWhileOff(out io.Writer, cfg *config.Config, paths service.Paths) {
+	if cfg.Domain().Policies.Staging {
+		return
+	}
+	s, err := stage.ReadStaged(paths.PSOStaged())
+	if err != nil || len(s.Entries) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "\nwarning: staged.json holds %d staged change(s) but policies.staging is off: they will not be applied; cancel them (re-enable staging, then adhibp stage cancel) or delete the file\n", len(s.Entries))
 }
 
 // Uninstall runs `adhibp uninstall --plan`.

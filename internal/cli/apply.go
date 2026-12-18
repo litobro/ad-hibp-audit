@@ -42,6 +42,9 @@ func runApply(args []string, e *env) int {
 	if len(pos) > 1 {
 		return e.finish("apply", usagef("usage: adhibp apply [planfile] [--emit-ps1 out.ps1] [--force-adopt] [--reset-ledger] [--include-staged] -m <reason>"))
 	}
+	if ps1 != "" && include {
+		return e.finish("apply", usagef("--emit-ps1 cannot be used with --include-staged: the script would apply the staged changes without cancelling them; apply them here, or leave them staged"))
+	}
 	var reason string
 	if ps1 == "" { // emitting a script changes nothing
 		if reason, err = needReason(c.reason); err != nil {
@@ -53,6 +56,7 @@ func runApply(args []string, e *env) int {
 	if err != nil {
 		return e.finish("apply", err)
 	}
+	e.importOrWarn(ctx, &c, "apply")
 	adm, err := e.connect(ctx, cfg)
 	if err != nil {
 		return e.finish("apply", err)
@@ -111,8 +115,13 @@ func runApply(args []string, e *env) int {
 	var cancelErr error
 	if len(p.IncludedStaged) > 0 {
 		if cancelErr = e.cancelStaged(ctx, adm, cfg, host, c.paths(), p.IncludedStaged, "included in apply"); cancelErr != nil {
-			fmt.Fprintf(e.errOut, "apply: the staged changes %s are applied but could not be cancelled: %v; cancel them with adhibp stage cancel\n",
-				strings.Join(p.IncludedStaged, ", "), cancelErr)
+			if errors.As(cancelErr, new(*dueNotWrittenError)) {
+				fmt.Fprintf(e.errOut, "apply: the staged changes %s are applied and cancelled; %v\n",
+					strings.Join(p.IncludedStaged, ", "), cancelErr)
+			} else {
+				fmt.Fprintf(e.errOut, "apply: the staged changes %s are applied but could not be cancelled: %v; cancel them with adhibp stage cancel\n",
+					strings.Join(p.IncludedStaged, ", "), cancelErr)
+			}
 		}
 		opts.Staged = withoutEntries(opts.Staged, p.IncludedStaged)
 	}

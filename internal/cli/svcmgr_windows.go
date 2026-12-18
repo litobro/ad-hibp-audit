@@ -29,6 +29,9 @@ func openSvc(name string) (s *mgr.Service, done func(), err error) {
 	s, err = m.OpenService(name)
 	if err != nil {
 		m.Disconnect()
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return nil, nil, fmt.Errorf("open %s: %w (%w)", name, errNoService, err)
+		}
 		return nil, nil, fmt.Errorf("open %s: %w", name, err)
 	}
 	return s, func() { s.Close(); m.Disconnect() }, nil

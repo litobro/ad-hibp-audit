@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -594,6 +595,29 @@ func adoptValue(attr string, s ad.PSOSettings) any {
 	return nil
 }
 
+// adoptStagedConflict refuses to adopt a PSO setting that a pending staged
+// change sets (on that PSO, or on the rotate PSO when the baseline setting
+// is inherited): the staged change would then overwrite the adopted value
+// at its due time, or the adopted value make it drift.
+func adoptStagedConflict(items []adoptItem, staged []stage.Entry) error {
+	for _, it := range items {
+		g := hex.EncodeToString(it.guid[:])
+		for _, en := range staged {
+			for _, pc := range en.PSOs {
+				if !strings.EqualFold(pc.GUID, g) && !(it.inherited && pc.Role == "rotate") {
+					continue
+				}
+				for _, a := range pc.Attrs {
+					if stage.Field(a) == it.attr {
+						return usagef("drift adopt: staged change %s sets %s of pso %s: cancel it first (adhibp stage cancel %s -m <reason>), then adopt", en.ID, it.attr, pc.Name, en.ID)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // adoptItem is one finding chosen for adoption.
 type adoptItem struct {
 	label     string // "<object> <attribute>"
@@ -744,6 +768,9 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	}
 	items, left, err := pickAdopt(args, findings, want)
 	if err != nil {
+		return e.finish(cmd, err)
+	}
+	if err := adoptStagedConflict(items, src.staged); err != nil {
 		return e.finish(cmd, err)
 	}
 	for _, l := range left {

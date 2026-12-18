@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 	"github.com/litobro/ad-hibp-audit/internal/stage"
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 func TestStageAtParsing(t *testing.T) {
@@ -445,5 +448,288 @@ func TestStageUnreadableStaged(t *testing.T) {
 	}
 	if code, _ := h.cmdOut(runStage, "--at", stageAt, "-m", "x"); code != 1 {
 		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+}
+
+// addResult appends r to results.jsonl, as adhibp-pso does.
+func (h *harness) addResult(r stage.Result) {
+	h.t.Helper()
+	if err := stage.AppendResult(h.paths().PSOResults(), r); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// importReady is stagingInstalled after an apply that recorded desired.json
+// with the entry held back, with the clock past its due time.
+func importReady(t *testing.T) (*harness, ad.PSOInfo, stage.Entry) {
+	t.Helper()
+	h, p, ent := stagingInstalled(t)
+	if code := h.apply("hold the staged value"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	if d, _ := h.desired(); len(d.PSOs) == 0 || len(d.PSOs[0].Staged) == 0 {
+		t.Fatalf("desired.json holds no staged row before the import: %+v", d.PSOs)
+	}
+	h.now = ent.Due.Add(5 * time.Minute)
+	return h, p, ent
+}
+
+func (h *harness) importNow() int {
+	h.t.Helper()
+	h.reset()
+	n, err := h.e.importResults(context.Background(), &common{root: h.root})
+	if err != nil {
+		h.t.Fatalf("importResults: %v\n%s", err, h.err.String())
+	}
+	return n
+}
+
+// dueFile is due.json as the CLI last wrote it.
+func (h *harness) dueFile() stage.Due {
+	h.t.Helper()
+	fp, ok := h.host.Paths[h.paths().PSODue()]
+	if !ok {
+		h.t.Fatal("due.json not written")
+	}
+	var d stage.Due
+	if err := json.Unmarshal(fp.Data, &d); err != nil {
+		h.t.Fatalf("due.json %s: %v", fp.Data, err)
+	}
+	return d
+}
+
+func TestImportAppliedRecordsVersion(t *testing.T) {
+	h, p, ent := importReady(t)
+	at := ent.Due.Add(2 * time.Minute)
+	p.Settings.MinLength = 15 // as adhibp-pso wrote it
+	h.adm.SetPSO(p.GUID, p)
+	h.addResult(stage.Result{ID: ent.ID, At: at, Outcome: "applied",
+		Before: map[string]string{"baseline.min_length": "12"}, After: map[string]string{"baseline.min_length": "15"}})
+	if n := h.importNow(); n != 1 {
+		t.Fatalf("imported %d, want 1", n)
+	}
+	vs := h.versions()
+	if len(vs) != 2 {
+		t.Fatalf("versions %+v", vs)
+	}
+	v := vs[0]
+	if v.Kind != "staged_pso" || v.Caller != `CORP\alice` || v.Reason != "staged "+ent.ID+": longer passwords" ||
+		!v.AppliedAt.Equal(at) || v.SHA256 != vs[1].SHA256 || !strings.Contains(v.PlanSummary, "min_length 12 → 15") {
+		t.Fatalf("version %+v", v)
+	}
+	if got, _ := h.historyReg().VersionByID(v.ID); string(got.Config) != string(h.configBytes()) {
+		t.Fatalf("version config:\n%s", got.Config)
+	}
+	if s, ok := h.stagedFile(); !ok || len(s.Entries) != 0 {
+		t.Fatalf("staged.json %+v", s)
+	}
+	if d := h.dueFile(); len(d.Due) != 0 {
+		t.Fatalf("due.json %+v", d)
+	}
+	d, _ := h.desired()
+	if d.Version != v.ID {
+		t.Fatalf("desired.json version %d, want %d", d.Version, v.ID)
+	}
+	for _, w := range d.PSOs {
+		if len(w.Staged) != 0 || w.Settings.MinLength != 15 {
+			t.Fatalf("desired.json PSO %+v", w)
+		}
+	}
+	// adhibp-pso raised 1800; the import raises nothing.
+	if len(h.events) != 0 {
+		t.Fatalf("events %v", h.ids())
+	}
+	if !strings.Contains(h.out.String(), "staged change "+ent.ID+" applied at "+at.Format(time.RFC3339)+": recorded config version 2") {
+		t.Fatalf("output %q", h.out.String())
+	}
+	if h.err.Len() != 0 {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+	// Idempotent: the entry is gone from staged.json.
+	if n := h.importNow(); n != 0 || len(h.versions()) != 2 {
+		t.Fatalf("second import: %d, versions %d", n, len(h.versions()))
+	}
+}
+
+func TestImportDriftedRemovesEntryNoVersion(t *testing.T) {
+	h, _, ent := importReady(t)
+	// Several results for one id: the last final one wins, paused is not final.
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "paused"})
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due.Add(time.Minute), Outcome: "late", Detail: "an older line"})
+	at := ent.Due.Add(2 * time.Minute)
+	h.addResult(stage.Result{ID: ent.ID, At: at, Outcome: "drifted", Detail: "baseline min_length expected 12, found 13"})
+	if n := h.importNow(); n != 1 {
+		t.Fatalf("imported %d, want 1", n)
+	}
+	if vs := h.versions(); len(vs) != 1 {
+		t.Fatalf("versions %+v", vs)
+	}
+	if s, ok := h.stagedFile(); !ok || len(s.Entries) != 0 {
+		t.Fatalf("staged.json %+v", s)
+	}
+	if d := h.dueFile(); len(d.Due) != 0 {
+		t.Fatalf("due.json %+v", d)
+	}
+	xs, err := h.historyReg().AdminActions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, x := range xs {
+		if strings.HasPrefix(x.Action, "staged_") {
+			got = append(got, x.Action)
+			if x.Caller != `CORP\alice` || x.Reason != "staged "+ent.ID+": longer passwords" || !x.At.Equal(at) ||
+				x.Detail != "id="+ent.ID+" detail=baseline min_length expected 12, found 13" {
+				t.Fatalf("admin action %+v", x)
+			}
+		}
+	}
+	if !slices.Equal(got, []string{"staged_drifted"}) {
+		t.Fatalf("admin actions %v", got)
+	}
+	// No 1900: adhibp-pso raised 1801.
+	if len(h.events) != 0 {
+		t.Fatalf("events %v", h.ids())
+	}
+	if d, _ := h.desired(); len(d.PSOs[0].Staged) != 0 {
+		t.Fatalf("desired.json still holds the entry: %+v", d.PSOs[0])
+	}
+	if n := h.importNow(); n != 0 {
+		t.Fatalf("second import: %d", n)
+	}
+	if xs, _ := h.historyReg().AdminActions(); len(xs) != len(got)+countNonStaged(xs) {
+		t.Fatalf("recorded twice: %+v", xs)
+	}
+}
+
+func countNonStaged(xs []state.AdminAction) int {
+	n := 0
+	for _, x := range xs {
+		if !strings.HasPrefix(x.Action, "staged_") {
+			n++
+		}
+	}
+	return n
+}
+
+func TestImportIgnoresPaused(t *testing.T) {
+	h, _, ent := importReady(t)
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "paused"})
+	writes := len(h.host.Calls)
+	if n := h.importNow(); n != 0 {
+		t.Fatalf("imported %d", n)
+	}
+	if len(h.host.Calls) != writes || len(h.versions()) != 1 {
+		t.Fatalf("wrote: %v", h.host.Calls[writes:])
+	}
+	s, err := stage.ReadStaged(h.paths().PSOStaged())
+	if err != nil || len(s.Entries) != 1 {
+		t.Fatalf("staged.json %+v %v", s, err)
+	}
+}
+
+// A result for an id staged.json no longer holds was imported already, and
+// with policies.staging off nothing is imported.
+func TestImportNoop(t *testing.T) {
+	h, _, ent := importReady(t)
+	h.addResult(stage.Result{ID: "s20261201T000000-0000", At: ent.Due, Outcome: "applied"})
+	if n := h.importNow(); n != 0 || len(h.versions()) != 1 {
+		t.Fatalf("imported %d", n)
+	}
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "applied"})
+	h.editConfig("staging: true", "staging: false")
+	if n := h.importNow(); n != 0 || len(h.versions()) != 1 {
+		t.Fatalf("staging off: imported %d", n)
+	}
+}
+
+func TestStageListImportsResults(t *testing.T) {
+	h, _, ent := importReady(t)
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "applied"})
+	code, out := h.cmdOut(func(a []string, e *env) int { return runStage(append([]string{"list"}, a...), e) })
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if !strings.Contains(out, "staged change "+ent.ID+" applied") || !strings.Contains(out, "no staged changes") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if vs := h.versions(); len(vs) != 2 || vs[0].Kind != "staged_pso" {
+		t.Fatalf("versions %+v", vs)
+	}
+}
+
+// An import that fails is reported; stage list still prints the list, and
+// exits 1. The next import finishes it without recording twice.
+func TestImportFailureWarns(t *testing.T) {
+	h, _, ent := importReady(t)
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "applied"})
+	h.host.FailOn["WriteFileAtomic"] = errors.New("disk full")
+	code, out := h.cmdOut(func(a []string, e *env) int { return runStage(append([]string{"list"}, a...), e) })
+	if code != 1 || !strings.Contains(out, ent.ID+"  due") || !strings.Contains(h.err.String(), "stage list: warning: staged change results not imported") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	delete(h.host.FailOn, "WriteFileAtomic")
+	if n := h.importNow(); n != 1 {
+		t.Fatalf("retry imported %d", n)
+	}
+	if vs := h.versions(); len(vs) != 2 || vs[0].Kind != "staged_pso" {
+		t.Fatalf("versions %+v", vs)
+	}
+}
+
+// plan, apply and stage cancel import first.
+func TestPlanApplyImportResults(t *testing.T) {
+	for name, run := range map[string]func(h *harness, ent stage.Entry) int{
+		"plan":  func(h *harness, _ stage.Entry) int { code, _ := h.cmdOut(runPlan); return code },
+		"apply": func(h *harness, _ stage.Entry) int { return h.apply("next") },
+		"stage cancel": func(h *harness, ent stage.Entry) int {
+			h.reset()
+			return runStage(h.sargs("cancel", ent.ID, "-m", "x"), h.e)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, p, ent := importReady(t)
+			p.Settings.MinLength = 15
+			h.adm.SetPSO(p.GUID, p)
+			h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "applied"})
+			code := run(h, ent)
+			if name == "stage cancel" {
+				// Imported first, so there is nothing left to cancel.
+				if code != 1 || !strings.Contains(h.err.String(), "no staged change "+ent.ID) || h.adminEvent("stage_cancel") != nil {
+					t.Fatalf("exit %d: %s", code, h.err.String())
+				}
+			} else if code != 0 {
+				t.Fatalf("exit %d: %s", code, h.err.String())
+			}
+			vs := h.versions()
+			// Newest first: version 2 is the import, before anything the
+			// command itself records.
+			if len(vs) < 2 || vs[len(vs)-2].ID != 2 || vs[len(vs)-2].Kind != "staged_pso" {
+				t.Fatalf("versions %+v", vs)
+			}
+			if s, _ := stage.ReadStaged(h.paths().PSOStaged()); len(s.Entries) != 0 {
+				t.Fatalf("staged.json %+v", s)
+			}
+		})
+	}
+}
+
+// The version a staged change is recorded with is the latest one; when it
+// does not hold the staged value (edited and staged, never applied), the
+// import says so.
+func TestImportWarnsWhenVersionLacksStagedValue(t *testing.T) {
+	h, _, ent := importReady(t)
+	ent.PSOs[0].New.MinLength = 16 // version 1 says 15
+	h.writeStaged(ent)
+	h.addResult(stage.Result{ID: ent.ID, At: ent.Due, Outcome: "applied"})
+	if n := h.importNow(); n != 1 {
+		t.Fatalf("imported %d", n)
+	}
+	want := "warning: staged change " + ent.ID + " set min_length of pso " + ent.PSOs[0].Name + " to 16, but config version 1 says 15: the drift check reports it until a config that says 16 is applied (adhibp apply)"
+	if !strings.Contains(h.err.String(), want) {
+		t.Fatalf("stderr %q", h.err.String())
+	}
+	if vs := h.versions(); len(vs) != 2 || vs[0].Kind != "staged_pso" {
+		t.Fatalf("versions %+v", vs)
 	}
 }
