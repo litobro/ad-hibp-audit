@@ -340,3 +340,33 @@ func TestFieldAndSameValue(t *testing.T) {
 		t.Error("an attribute outside StageableAttributes compares equal")
 	}
 }
+
+// results.jsonl is untrusted: unknown outcomes are skipped and counted, and
+// text is cleaned and bounded.
+func TestReadResultsUntrusted(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "results.jsonl")
+	long := strings.Repeat("x", 600)
+	lines := []string{
+		`{"id":"s1","at":"2027-01-05T12:00:00Z","outcome":"pwned","detail":"x"}`,
+		`{"id":"s1","at":"2027-01-05T12:00:00Z","outcome":"",""detail":"x"}`,
+		`{"id":"s1","at":"2027-01-05T12:00:00Z","outcome":"","detail":"x"}`,
+		`{"id":"s2","at":"2027-01-05T12:00:00Z","outcome":"drifted","detail":"a\u001b[31mred\nnext\tline\u202e","before":{"k\u001b":"v\u0007al"}}`,
+		`{"id":"s3","at":"2027-01-05T12:00:00Z","outcome":"write_failed","detail":"` + long + `"}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rs, unknown, err := ReadResultsCounted(p)
+	if err != nil || unknown != 2 || len(rs) != 2 {
+		t.Fatalf("results %+v unknown %d err %v", rs, unknown, err)
+	}
+	if rs[0].Detail != "a[31mred next line" || rs[0].Before["k"] != "val" {
+		t.Fatalf("not cleaned: %q %v", rs[0].Detail, rs[0].Before)
+	}
+	if len(rs[1].Detail) > 512 || !strings.HasSuffix(rs[1].Detail, "…") {
+		t.Fatalf("detail %d bytes", len(rs[1].Detail))
+	}
+	if got, _ := ReadResults(p); len(got) != 2 {
+		t.Fatalf("ReadResults %+v", got)
+	}
+}

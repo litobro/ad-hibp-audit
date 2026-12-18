@@ -112,8 +112,11 @@ func (e *env) cancelStaged(ctx context.Context, adm ad.Admin, cfg *config.Config
 
 // importResults imports the final outcomes adhibp-pso recorded in
 // results.jsonl (it can write neither apply.db nor staged.json). An
-// applied entry becomes a config version of kind staged_pso holding the
-// latest version's YAML; a drifted, write_failed or late one an
+// applied entry whose PSOs read back with its new values becomes a config
+// version of kind staged_pso holding adhibp.yaml when that is still the
+// file it was staged from (else the latest version's YAML); one whose PSOs
+// do not is an admin_actions row staged_unverified, and one whose PSOs
+// cannot be read stays for a later import. A drifted, write_failed or late one an
 // admin_actions row staged_<outcome>, with no 1900 (adhibp-pso raised
 // 1801). Every entry with a final outcome then leaves staged.json and
 // due.json, and desired.json is rewritten without it. A paused result is
@@ -123,7 +126,7 @@ func (e *env) cancelStaged(ctx context.Context, adm ad.Admin, cfg *config.Config
 // policies.staging off or no state\pso it does nothing; it connects to AD
 // only when there is something to import.
 func (e *env) importResults(ctx context.Context, c *common) (imported int, err error) {
-	cfg, _, _, err := c.loadConfig()
+	cfg, raw, diskSHA, err := c.loadConfig()
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}
@@ -141,15 +144,32 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 	if err != nil {
 		return 0, fmt.Errorf("staged changes: %w", err)
 	}
-	results, err := stage.ReadResults(paths.PSOResults())
+	// results.jsonl is written by the PSO gMSA: untrusted (ReadResults
+	// skips unknown outcomes and cleans the text).
+	results, unknown, err := stage.ReadResultsCounted(paths.PSOResults())
 	if err != nil {
 		return 0, fmt.Errorf("staged change results: %w", err)
 	}
+	if unknown > 0 {
+		fmt.Fprintf(e.errOut, "warning: %s: %d line(s) with an unknown outcome ignored\n", paths.PSOResults(), unknown)
+	}
+	now := e.now()
+	byID := map[string]stage.Entry{}
+	for _, en := range s.Entries {
+		byID[en.ID] = en
+	}
 	final := map[string]stage.Result{}
 	for _, r := range results {
-		if stage.Final(r.Outcome) {
-			final[r.ID] = r
+		en, ok := byID[r.ID]
+		if !ok || !stage.Final(r.Outcome) {
+			continue
 		}
+		if r.At.Before(en.Created) || r.At.After(now.Add(maxResultAhead)) {
+			fmt.Fprintf(e.errOut, "warning: %s: a %s result for %s at %s ignored: before the change was staged or in the future\n",
+				paths.PSOResults(), r.Outcome, r.ID, r.At.UTC().Format(time.RFC3339))
+			continue
+		}
+		final[r.ID] = r
 	}
 	var done []stage.Entry
 	for _, en := range s.Entries {
@@ -178,9 +198,11 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 	if err != nil {
 		return 0, fmt.Errorf("no config version to record the staged changes in: %w", err)
 	}
-	latestCfg, err := config.Parse(latest.Config)
+	// cur is the config of the latest version as the import goes on.
+	curRaw, curSHA, curID := latest.Config, latest.SHA256, latest.ID
+	curCfg, err := config.Parse(curRaw)
 	if err != nil {
-		return 0, fmt.Errorf("config version %d: %w", latest.ID, err)
+		return 0, fmt.Errorf("config version %d: %w", curID, err)
 	}
 	vs, err := reg.Versions(0)
 	if err != nil {
@@ -190,50 +212,136 @@ func (e *env) importResults(ctx context.Context, c *common) (imported int, err e
 	if err != nil {
 		return 0, hintRegistry(err)
 	}
+	// note records an admin_actions row for entry en once (a failed
+	// earlier import may have recorded it).
+	note := func(en stage.Entry, at time.Time, action, d string) error {
+		if slices.ContainsFunc(xs, func(x state.AdminAction) bool {
+			f := strings.Fields(x.Detail)
+			return x.Action == action && len(f) > 0 && f[0] == "id="+en.ID
+		}) {
+			return nil
+		}
+		detail := "id=" + en.ID
+		if d != "" {
+			detail += " detail=" + truncate(d, 200)
+		}
+		return reg.AddAdminAction(state.AdminAction{At: at.UTC(), Caller: en.Caller, Action: action,
+			Reason: "staged " + en.ID + ": " + en.Reason, Detail: detail, Via: e.viaOrCLI(), ExeVersion: version.Version})
+	}
 	var ids []string
 	for _, en := range done {
 		r := final[en.ID]
 		reason := "staged " + en.ID + ": " + en.Reason
-		if r.Outcome == "applied" {
-			if !slices.ContainsFunc(vs, func(v state.ConfigVersion) bool {
-				return v.Kind == "staged_pso" && strings.HasPrefix(v.Reason, "staged "+en.ID+":")
-			}) {
-				id, err := reg.AddVersion(state.ConfigVersion{AppliedAt: r.At.UTC(), Caller: en.Caller, Reason: reason, Kind: "staged_pso",
-					ExeVersion: version.Version, Config: latest.Config, SHA256: latest.SHA256, PlanSummary: stagedSummary(en)})
-				if err != nil {
-					return 0, err
-				}
-				fmt.Fprintf(e.out, "staged change %s applied at %s: recorded config version %d\n", en.ID, r.At.UTC().Format(time.RFC3339), id)
+		if r.Outcome != "applied" {
+			if err := note(en, r.At, "staged_"+r.Outcome, r.Detail); err != nil {
+				return 0, err
 			}
-			e.warnStagedNotInConfig(en, latestCfg, latest.ID)
-		} else {
-			detail := "id=" + en.ID
-			if d := oneLine(r.Detail); d != "" {
-				detail += " detail=" + truncate(d, 200)
-			}
-			if !slices.ContainsFunc(xs, func(x state.AdminAction) bool {
-				f := strings.Fields(x.Detail)
-				return x.Action == "staged_"+r.Outcome && len(f) > 0 && f[0] == "id="+en.ID
-			}) {
-				if err := reg.AddAdminAction(state.AdminAction{At: r.At.UTC(), Caller: en.Caller, Action: "staged_" + r.Outcome,
-					Reason: reason, Detail: detail, Via: e.viaOrCLI(), ExeVersion: version.Version}); err != nil {
-					return 0, err
-				}
-			}
-			fmt.Fprintf(e.out, "staged change %s not applied (%s): %s\n", en.ID, r.Outcome, oneLine(r.Detail))
+			fmt.Fprintf(e.out, "staged change %s not applied (%s): %s\n", en.ID, r.Outcome, r.Detail)
+			ids = append(ids, en.ID)
+			continue
 		}
+		// adhibp-pso's word is not enough: the PSOs must hold the values.
+		bad, err := verifyApplied(ctx, adm, en, done, final)
+		if err != nil {
+			fmt.Fprintf(e.errOut, "warning: staged change %s: adhibp-pso reports it applied, but its PSOs cannot be read (%v); it is imported later\n", en.ID, err)
+			continue
+		}
+		if len(bad) > 0 {
+			d := strings.Join(bad, "; ")
+			if err := note(en, r.At, "staged_unverified", d); err != nil {
+				return 0, err
+			}
+			fmt.Fprintf(e.errOut, "warning: staged change %s: adhibp-pso reports it applied, but %s: no config version recorded; check the PSO and run adhibp plan\n", en.ID, d)
+			ids = append(ids, en.ID)
+			continue
+		}
+		// The version records the config the change was staged from when
+		// adhibp.yaml still is that file (edit, stage, wait); else the
+		// latest version's.
+		recRaw, recSHA, recCfg := curRaw, curSHA, curCfg
+		if diskSHA == en.ConfigSHA256 {
+			recRaw, recSHA, recCfg = raw, diskSHA, cfg
+		}
+		if !slices.ContainsFunc(vs, func(v state.ConfigVersion) bool {
+			return v.Kind == "staged_pso" && strings.HasPrefix(v.Reason, "staged "+en.ID+":")
+		}) {
+			id, err := reg.AddVersion(state.ConfigVersion{AppliedAt: r.At.UTC(), Caller: en.Caller, Reason: reason, Kind: "staged_pso",
+				ExeVersion: version.Version, Config: recRaw, SHA256: recSHA, PlanSummary: stagedSummary(en)})
+			if err != nil {
+				return 0, err
+			}
+			fmt.Fprintf(e.out, "staged change %s applied at %s: recorded config version %d\n", en.ID, r.At.UTC().Format(time.RFC3339), id)
+			curRaw, curSHA, curCfg, curID = recRaw, recSHA, recCfg, id
+		}
+		e.warnStagedNotInConfig(en, curCfg, curID)
 		ids = append(ids, en.ID)
+	}
+	if len(ids) == 0 {
+		return 0, nil
 	}
 	_, rmErr := removeStaged(ctx, adm, cfg, host, paths, ids)
 	if rmErr != nil && !errors.As(rmErr, new(*dueNotWrittenError)) {
 		return 0, fmt.Errorf("recorded, but staged.json not rewritten: %w", rmErr)
 	}
 	// desired.json no longer holds the imported entries back.
-	opts := plan.Options{Staged: withoutEntries(s.Entries, ids), Now: e.now()}
-	if err := e.writeDesired(ctx, adm, reg, host, latestCfg, latest.SHA256, 0, opts); err != nil {
+	opts := plan.Options{Staged: withoutEntries(s.Entries, ids), Now: now}
+	if err := e.writeDesired(ctx, adm, reg, host, curCfg, curSHA, 0, opts); err != nil {
 		return len(ids), fmt.Errorf("desired.json not written: %w", errors.Join(err, rmErr))
 	}
 	return len(ids), rmErr
+}
+
+// maxResultAhead is how far past the CLI's clock a result's time may be
+// (same host; a little skew is allowed).
+const maxResultAhead = 5 * time.Minute
+
+// verifyApplied reads the PSOs of applied entry en by objectGUID and lists
+// each staged setting that does not hold the entry's new value. A setting
+// that a later entry applied in the same import also sets is that entry's
+// to check. A PSO that no longer exists is listed; any other read error is
+// returned.
+func verifyApplied(ctx context.Context, adm ad.Admin, en stage.Entry, done []stage.Entry, final map[string]stage.Result) ([]string, error) {
+	later := func(pc stage.PSOChange, attr string) bool {
+		for _, o := range done {
+			if o.ID == en.ID || final[o.ID].Outcome != "applied" {
+				continue
+			}
+			if c := o.Due.Compare(en.Due); c < 0 || c == 0 && o.ID < en.ID {
+				continue
+			}
+			for _, opc := range o.PSOs {
+				if strings.EqualFold(opc.GUID, pc.GUID) && slices.Contains(opc.Attrs, attr) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var bad []string
+	for _, pc := range en.PSOs {
+		b, err := hex.DecodeString(pc.GUID)
+		if err != nil || len(b) != len(ad.GUID{}) {
+			bad = append(bad, fmt.Sprintf("%s %s: invalid objectGUID", pc.Role, pc.Name))
+			continue
+		}
+		info, err := adm.ReadPSOByGUID(ctx, ad.GUID(b))
+		if errors.Is(err, ad.ErrNotFound) {
+			bad = append(bad, fmt.Sprintf("%s %s: not found", pc.Role, pc.Name))
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s %s: %w", pc.Role, pc.Name, err)
+		}
+		for _, a := range pc.Attrs {
+			if later(pc, a) || stage.SameValue(a, pc.New, info.Settings) {
+				continue
+			}
+			f := stage.Field(a)
+			bad = append(bad, fmt.Sprintf("%s %s %s is %s, not %s", pc.Role, pc.Name, f,
+				drift.FormatPSOValue(f, info.Settings), drift.FormatPSOValue(f, pc.New)))
+		}
+	}
+	return bad, nil
 }
 
 // warnStagedNotInConfig warns when config version id, the one an applied

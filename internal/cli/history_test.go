@@ -252,7 +252,7 @@ func TestHistoryAllShowsStagedOutcomes(t *testing.T) {
 		Reason: "longer history", PSOs: []stage.PSOChange{{Role: "baseline", GUID: hex.EncodeToString(p.GUID[:]), Name: p.Name, DN: p.DN,
 			Attrs: []string{"msDS-PasswordHistoryLength"}, Expected: ad.PSOSettings{History: 24}, New: ad.PSOSettings{History: 30}}}}
 	h.writeStaged(ent, late)
-	h.addResult(stage.Result{ID: ent.ID, At: ent.Due.Add(time.Minute), Outcome: "applied"})
+	h.applied(ent, ent.Due.Add(time.Minute))
 	h.addResult(stage.Result{ID: late.ID, At: ent.Due.Add(2 * time.Minute), Outcome: "write_failed", Detail: "baseline PSO-Baseline: write failed: unwilling to perform"})
 
 	code, out := h.cmdOut(runHistory)

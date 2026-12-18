@@ -12,7 +12,10 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 )
@@ -178,17 +181,35 @@ func ReadDue(path string) (Due, error) {
 	return d, nil
 }
 
+// Outcomes are the outcomes adhibp-pso records in results.jsonl.
+var Outcomes = []string{"applied", "drifted", "paused", "write_failed", "late"}
+
+// Bounds of the text of a result read back (see ReadResults).
+const (
+	maxResultDetail = 512
+	maxResultValue  = 128
+)
+
 // ReadResults reads results.jsonl. A missing file is empty; every unparsable
-// line (a torn append, corruption) is skipped.
+// line (a torn append, corruption) is skipped. The file is written by the
+// PSO gMSA and read by elevated administrators, so it is untrusted: a line
+// whose outcome is not one of Outcomes is skipped, and the detail and the
+// before and after values are cleaned (CleanText) and bounded.
 func ReadResults(path string) ([]Result, error) {
+	rs, _, err := ReadResultsCounted(path)
+	return rs, err
+}
+
+// ReadResultsCounted is ReadResults that also counts the lines skipped for
+// an unknown outcome, for a reader to warn about.
+func ReadResultsCounted(path string) (rs []Result, unknown int, err error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	var out []Result
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
@@ -197,14 +218,58 @@ func ReadResults(path string) ([]Result, error) {
 			continue
 		}
 		var r Result
-		if json.Unmarshal(l, &r) == nil {
-			out = append(out, r)
+		if json.Unmarshal(l, &r) != nil {
+			continue
 		}
+		if !slices.Contains(Outcomes, r.Outcome) {
+			unknown++
+			continue
+		}
+		r.Detail = CleanText(r.Detail, maxResultDetail)
+		r.Before, r.After = cleanValues(r.Before), cleanValues(r.After)
+		rs = append(rs, r)
 	}
 	if err := sc.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return out, nil
+	return rs, unknown, nil
+}
+
+func cleanValues(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[CleanText(k, maxResultValue)] = CleanText(v, maxResultValue)
+	}
+	return out
+}
+
+// CleanText makes untrusted text safe to print and store on one line: it
+// drops control characters (C0, C1, DEL, ESC included) and Unicode format
+// characters (bidirectional overrides, zero-width characters), folds all
+// whitespace, line breaks included, to single spaces, and cuts the result
+// to at most max bytes at a rune boundary, ending a cut string with "…".
+func CleanText(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r) || r == 0x2028 || r == 0x2029:
+			return ' '
+		case r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0 || unicode.Is(unicode.Cf, r):
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= max {
+		return s
+	}
+	n := max - len("…")
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 // AppendResult appends r as one line, creating the file if needed.

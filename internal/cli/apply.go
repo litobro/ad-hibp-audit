@@ -110,6 +110,7 @@ func runApply(args []string, e *env) int {
 		return e.finish("apply", hintRegistry(err))
 	}
 	fmt.Fprintf(e.out, "applied %d changes\n", len(p.Changes))
+	e.pauseFileFromLedger(ctx, adm, cfg, host, &c)
 	// The staged changes included are now applied: cancel them, so
 	// adhibp-pso does not try them at their due time.
 	var cancelErr error

@@ -336,3 +336,47 @@ func TestPauseJSONOnlyWithPSOFolder(t *testing.T) {
 		t.Fatalf("stderr %q events %v", h.err.String(), h.ids())
 	}
 }
+
+// apply with staging makes pause.json show a pause the ledger holds (a
+// pause.json apply just created says not paused).
+func TestApplyWritesPauseInEffect(t *testing.T) {
+	h, _, _ := stagingInstalled(t)
+	db := h.newLedger()
+	until := h.now.Add(6 * time.Hour).UTC()
+	if err := db.SetPause(state.PauseState{Since: h.now, Until: until, By: `CORP\bob`, Reason: "incident"}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if code := h.apply("next"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	fp, ok := h.host.Paths[h.paths().PSOPause()]
+	if !ok || fp.SDDL != h.pauseFileSDDL() {
+		t.Fatalf("pause.json not written: %s", h.err.String())
+	}
+	if got, paused, err := stage.ReadPauseAt(h.paths().PSOPause(), h.now); err != nil || !paused || !got.Equal(until) {
+		t.Fatalf("ReadPauseAt = %v %v %v", got, paused, err)
+	}
+	// Already right: not written again.
+	writes := len(h.host.Calls)
+	if code := h.apply("again"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	for _, c := range h.host.Calls[writes:] {
+		if c == "write:"+h.paths().PSOPause() {
+			t.Fatal("pause.json rewritten")
+		}
+	}
+}
+
+// Without a pause in effect apply leaves pause.json alone.
+func TestApplyNoPauseLeavesPauseJSON(t *testing.T) {
+	h, _, _ := stagingInstalled(t)
+	h.newLedger().Close()
+	if code := h.apply("next"); code != 0 {
+		t.Fatalf("apply: exit %d: %s", code, h.err.String())
+	}
+	if _, ok := h.host.Paths[h.paths().PSOPause()]; ok {
+		t.Fatal("pause.json written")
+	}
+}

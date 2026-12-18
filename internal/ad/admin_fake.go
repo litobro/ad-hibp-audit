@@ -566,6 +566,10 @@ func (f *FakeAdmin) hiddenAttr(g GUID, attrs ...string) string {
 
 func (f *FakeAdmin) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) {
 	f.mu.Lock()
+	if err := f.fail("ReadPSOByGUID"); err != nil {
+		f.mu.Unlock()
+		return PSOInfo{}, err
+	}
 	var found *PSOInfo
 	for _, p := range f.psos {
 		if p.GUID == g {
