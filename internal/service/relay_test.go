@@ -380,13 +380,13 @@ func TestRelayPSOAlerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := filepath.Join(r.p.PSOEvents(), "events-2026-12-04.jsonl")
-	line := eventLine(t, events.EvPrivilegedFlag, r.now.Add(-time.Hour), map[string]string{"user": "admin1", "run_id": "p1"})
+	line := eventLine(t, events.EvStagedNotApplied, r.now.Add(-time.Hour), map[string]string{"id": "s1", "detail": "late"})
 	if err := os.WriteFile(f, line, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out := &fakeSink{limit: -1}
 	for i := 0; i < 2; i++ {
-		n, err := relayAuditAlerts(context.Background(), r.p.PSOEvents(), r.p.PSORelayCursor(), r.now, out)
+		n, err := relayAlerts(context.Background(), r.p.PSOEvents(), r.p.PSORelayCursor(), r.now, out, psoRelay)
 		if err != nil || (i == 0 && n != 1) || (i == 1 && n != 0) {
 			t.Fatalf("pass %d: n=%d err=%v", i, n, err)
 		}
@@ -394,10 +394,11 @@ func TestRelayPSOAlerts(t *testing.T) {
 	if _, err := os.Stat(r.p.RelayCursor()); err == nil {
 		t.Fatal("audit cursor written by the PSO relay")
 	}
-	// relayJob relays both directories, each with its own cursor.
-	s := &SyncService{Cfg: testConfig(), Paths: r.p, Now: func() time.Time { return r.now }, Relay: out}
+	// relayJob relays both directories, each with its own cursor (the PSO
+	// events to PSORelay).
+	s := &SyncService{Cfg: testConfig(), Paths: r.p, Now: func() time.Time { return r.now }, Relay: &fakeSink{limit: -1}, PSORelay: out}
 	s.Cfg.Domains[0].Policies.Staging = true
-	if err := os.WriteFile(f, append(line, eventLine(t, events.EvPrivilegedFlag, r.now.Add(-time.Minute), map[string]string{"user": "admin2", "run_id": "p2"})...), 0o644); err != nil {
+	if err := os.WriteFile(f, append(line, eventLine(t, events.EvStagedNotApplied, r.now.Add(-time.Minute), map[string]string{"id": "s2", "detail": "late"})...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.relayJob(context.Background()); err != nil {

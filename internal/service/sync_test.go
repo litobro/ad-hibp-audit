@@ -81,6 +81,7 @@ func newSyncEnv(t *testing.T) *syncEnv {
 	e := &syncEnv{bus: &fakeBus{}, starter: &fakeStarter{}, now: at(2, 0)}
 	s := NewSyncService(testConfig(), Paths{Root: root}, e.bus, e.starter, time.UTC, t.Logf)
 	s.Now = func() time.Time { return e.now }
+	s.psoPoll, s.psoWait = time.Millisecond, 20*time.Millisecond
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	s.SetRunContext(runCtx)

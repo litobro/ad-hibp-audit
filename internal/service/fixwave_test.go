@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/events"
 )
 
@@ -140,5 +143,117 @@ func TestPSOServiceRefusesWriteWhenResultsUnwritable(t *testing.T) {
 	}
 	if e.dir.writes != 0 || e.minLen(psoBaselineGUID) != 12 {
 		t.Fatalf("%d writes, min length %d", e.dir.writes, e.minLen(psoBaselineGUID))
+	}
+}
+
+// Minor: the PSO relay passes only the events adhibp-pso emits (1800,
+// 1801, 1310), whatever their severity: the PSO gMSA writes events\pso,
+// so it must not be able to forge an audit or drift alert.
+func TestPSORelayOnlyPSOEvents(t *testing.T) {
+	r := newRelayEnv(t)
+	if err := os.MkdirAll(r.p.PSOEvents(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	at := r.now.Add(-time.Hour)
+	var data []byte
+	data = append(data, eventLine(t, events.EvPrivilegedFlag, at, map[string]string{"user": "admin1", "run_id": "p1"})...)
+	data = append(data, eventLine(t, events.EvDriftDetected, at, map[string]string{"object": "x"})...)
+	data = append(data, eventLine(t, events.EvStagedApplied, at, map[string]string{"id": "s1", "pso": "adhibp-baseline"})...)
+	data = append(data, eventLine(t, events.EvStagedNotApplied, at, map[string]string{"id": "s2", "detail": "late"})...)
+	data = append(data, eventLine(t, events.EvStopTimeout, at, map[string]string{"job": "adhibp-pso"})...)
+	if err := os.WriteFile(filepath.Join(r.p.PSOEvents(), "events-2026-12-04.jsonl"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := &fakeSink{limit: -1}
+	s := &SyncService{Cfg: testConfig(), Paths: r.p, Now: func() time.Time { return r.now }, PSORelay: out}
+	s.Cfg.Domains[0].Policies.Staging = true
+	if !hasJob(s, "relay-alerts") {
+		t.Fatal("no relay job with only the PSO relay")
+	}
+	if err := s.relayJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, e := range out.evs {
+		got = append(got, e.ID)
+	}
+	if !reflect.DeepEqual(got, []int{events.EvStagedApplied, events.EvStagedNotApplied, events.EvStopTimeout}) {
+		t.Fatalf("relayed %v", got)
+	}
+}
+
+// I5: the PSO relay forwards to email and syslog, never the Event Log or
+// JSON lines (adhibp-pso writes those itself).
+func TestPSORelayOutputs(t *testing.T) {
+	cfg := testConfig()
+	if _, ok := psoRelayOutputs(cfg); ok {
+		t.Fatal("PSO relay with staging off")
+	}
+	cfg.Domains[0].Policies.Staging = true
+	if _, ok := psoRelayOutputs(cfg); ok {
+		t.Fatal("PSO relay with neither email nor syslog")
+	}
+	cfg.Outputs.Syslog = []config.Syslog{{Target: "udp://siem.corp.contoso.com:514", Format: "rfc5424"}}
+	cfg.Outputs.EventLog.Enabled = true
+	cfg.Outputs.JSONL = &config.JSONL{Dir: `C:\logs`}
+	oc, ok := psoRelayOutputs(cfg)
+	if !ok || len(oc.Syslog) != 1 || oc.EventLog.Enabled || oc.JSONL != nil || oc.Email != nil || oc.AccountNames != "plain" {
+		t.Fatalf("outputs %+v %t", oc, ok)
+	}
+}
+
+// stopsAfter is a Starter whose service reports running for n queries
+// after a start, then stopped.
+type stopsAfter struct {
+	fakeStarter
+	n, left int
+}
+
+func (s *stopsAfter) Running(name string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running {
+		return false, nil
+	}
+	if s.left == 0 {
+		s.running = false
+		return false, nil
+	}
+	s.left--
+	return true, nil
+}
+
+func (s *stopsAfter) Start(name string) error {
+	err := s.fakeStarter.Start(name)
+	s.mu.Lock()
+	s.left = s.n
+	s.mu.Unlock()
+	return err
+}
+
+// I5: once it has started adhibp-pso, start-pso waits for it to stop and
+// relays its events then, not at the next hourly relay.
+func TestStartPSOJobRelaysAfterStop(t *testing.T) {
+	e := newSyncEnv(t)
+	e.svc.Cfg.Domains[0].Policies.Staging = true
+	st := &stopsAfter{n: 2}
+	e.svc.Starter = st
+	e.svc.psoPoll = time.Millisecond
+	out := &fakeSink{limit: -1}
+	e.svc.PSORelay = out
+	writeDue(t, e, e.now)
+	if err := os.MkdirAll(e.svc.Paths.PSOEvents(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// adhibp-pso's events, as it writes them while running.
+	line := eventLine(t, events.EvStagedNotApplied, e.now, map[string]string{"id": "s1", "detail": "drifted"})
+	if err := os.WriteFile(filepath.Join(e.svc.Paths.PSOEvents(), "events-x.jsonl"), line, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.startPSOJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st.starts != 1 || st.running || len(out.byID(events.EvStagedNotApplied)) != 1 {
+		t.Fatalf("starts %d running %t relayed %+v", st.starts, st.running, out.evs)
 	}
 }

@@ -63,6 +63,9 @@ type SyncService struct {
 	// Relay, when set, receives the audit service's alert-severity events
 	// (an email-only bus): the audit process sends no email itself.
 	Relay AlertSink
+	// PSORelay, when set, receives adhibp-pso's events (an email and
+	// syslog bus, psoRelayOutputs): adhibp-pso has neither.
+	PSORelay AlertSink
 
 	PickDC      func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
@@ -94,6 +97,11 @@ type SyncService struct {
 	// older than psoDueWindow only (once a day). Guarded by psoMu.
 	psoAlerted    map[string]time.Time
 	psoOldStarted time.Time
+	// psoPoll is how often, and psoWait how long at most, start-pso asks
+	// whether adhibp-pso has stopped (defaultPSOPoll and psoWaitMax when
+	// zero); psoRelayMu serialises the PSO relay.
+	psoPoll, psoWait time.Duration
+	psoRelayMu       sync.Mutex
 
 	mu         sync.Mutex
 	gaps       *int
@@ -164,7 +172,7 @@ func (s *SyncService) Jobs() []Job {
 	if dom.Policies.Staging {
 		jobs = append(jobs, Job{Name: "start-pso", Spec: schedule.Hourly(), Run: s.startPSOJob})
 	}
-	if s.Relay != nil {
+	if s.Relay != nil || dom.Policies.Staging && s.PSORelay != nil {
 		jobs = append(jobs, Job{Name: "relay-alerts", Spec: schedule.Hourly(), Run: s.relayJob})
 	}
 	if e := s.Cfg.Outputs.Email; e != nil && e.Digest == "daily" {
@@ -186,21 +194,33 @@ func (s *SyncService) versions() string {
 	return v
 }
 
-// relayJob sends new alert-severity events of the audit service, and of the
-// PSO service when staging is on, by email.
+// relayJob sends new alert-severity events of the audit service by email,
+// and the events of the PSO service when staging is on (relayPSO).
 func (s *SyncService) relayJob(ctx context.Context) error {
-	n, err := relayAuditAlerts(ctx, s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
+	var err error
+	if s.Relay != nil {
+		var n int
+		n, err = relayAuditAlerts(ctx, s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
+		if n > 0 {
+			s.logf("relay: %d audit alert(s) sent", n)
+		}
+	}
+	return errors.Join(err, s.relayPSO(ctx))
+}
+
+// relayPSO sends adhibp-pso's new events (psoRelay) to PSORelay when
+// staging is on.
+func (s *SyncService) relayPSO(ctx context.Context) error {
+	if !s.Cfg.Domain().Policies.Staging || s.PSORelay == nil {
+		return nil
+	}
+	s.psoRelayMu.Lock()
+	defer s.psoRelayMu.Unlock()
+	n, err := relayAlerts(ctx, s.Paths.PSOEvents(), s.Paths.PSORelayCursor(), s.Now(), s.PSORelay, psoRelay)
 	if n > 0 {
-		s.logf("relay: %d audit alert(s) sent", n)
+		s.logf("relay: %d pso event(s) sent", n)
 	}
-	if !s.Cfg.Domain().Policies.Staging {
-		return err
-	}
-	pn, perr := relayAuditAlerts(ctx, s.Paths.PSOEvents(), s.Paths.PSORelayCursor(), s.Now(), s.Relay)
-	if pn > 0 {
-		s.logf("relay: %d pso alert(s) sent", pn)
-	}
-	return errors.Join(err, perr)
+	return err
 }
 
 // emptyFlags stands in for the snapshot before the audit has written one.
@@ -372,13 +392,62 @@ const (
 	psoStartFailed   = "start_failed"
 )
 
+// defaultPSOPoll and psoWaitMax: start-pso asks every defaultPSOPoll, for
+// at most psoWaitMax, whether adhibp-pso has stopped, then relays its
+// events (the hourly relay sends whatever comes later).
+const (
+	defaultPSOPoll = 5 * time.Second
+	psoWaitMax     = 10 * time.Minute
+)
+
 // startPSOJob starts adhibp-pso when a staged change is due: every hour
 // for a due.json time in [now-25h, now], and at most once a day when every
 // due time is older (adhibp-pso then records it late, and the CLI import
 // removes it). The service itself handles pause, late and drift, so a
 // pause does not stop the start. A due change that cannot be started
-// raises 1803, at most once a day per cause.
-func (s *SyncService) startPSOJob(context.Context) error {
+// raises 1803, at most once a day per cause. Once started, the job waits
+// for adhibp-pso to stop (psoWaitMax at most) and relays its events, so
+// they reach email and syslog within minutes.
+func (s *SyncService) startPSOJob(ctx context.Context) error {
+	started, err := s.startPSO()
+	if !started {
+		return err
+	}
+	s.waitPSO(ctx)
+	if err := s.relayPSO(ctx); err != nil {
+		s.logf("start-pso: relay: %v", err)
+	}
+	return nil
+}
+
+// waitPSO waits until adhibp-pso is no longer running, ctx is done or
+// psoWaitMax has passed.
+func (s *SyncService) waitPSO(ctx context.Context) {
+	poll, wait := s.psoPoll, s.psoWait
+	if poll <= 0 {
+		poll = defaultPSOPoll
+	}
+	if wait <= 0 {
+		wait = psoWaitMax
+	}
+	for start := time.Now(); time.Since(start) < wait; {
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if running, err := s.Starter.Running(PSOServiceName); err != nil || !running {
+			return
+		}
+	}
+	s.logf("start-pso: %s still running after %s; its events are relayed by the hourly relay", PSOServiceName, wait)
+}
+
+// startPSO is startPSOJob's start: it reports whether it started
+// adhibp-pso.
+func (s *SyncService) startPSO() (bool, error) {
 	now := s.Now()
 	s.psoMu.Lock()
 	defer s.psoMu.Unlock()
@@ -389,7 +458,7 @@ func (s *SyncService) startPSOJob(context.Context) error {
 			s.logf("start-pso: due.json unreadable, not started: %v", err)
 		}
 		s.psoAlert(now, psoDueUnreadable)
-		return nil
+		return false, nil
 	}
 	recent, old := false, false
 	for _, t := range d.Due {
@@ -402,28 +471,28 @@ func (s *SyncService) startPSOJob(context.Context) error {
 		}
 	}
 	if !recent && (!old || !s.psoOldStarted.IsZero() && now.Sub(s.psoOldStarted) < 24*time.Hour) {
-		return nil
+		return false, nil
 	}
 	running, err := s.Starter.Running(PSOServiceName)
 	if err != nil {
 		s.psoAlert(now, psoQueryFailed)
-		return fmt.Errorf("query %s: %w", PSOServiceName, err)
+		return false, fmt.Errorf("query %s: %w", PSOServiceName, err)
 	}
 	if running {
-		return fmt.Errorf("%w: pso already running", ErrSkipped)
+		return false, fmt.Errorf("%w: pso already running", ErrSkipped)
 	}
 	if err := s.Starter.Start(PSOServiceName); err != nil {
 		if errors.Is(err, ErrAlreadyRunning) {
-			return fmt.Errorf("%w: pso already running", ErrSkipped)
+			return false, fmt.Errorf("%w: pso already running", ErrSkipped)
 		}
 		s.psoAlert(now, psoStartFailed)
-		return fmt.Errorf("start %s: %w", PSOServiceName, err)
+		return false, fmt.Errorf("start %s: %w", PSOServiceName, err)
 	}
 	if !recent {
 		s.psoOldStarted = now
 	}
 	s.logf("start-pso: started %s", PSOServiceName)
-	return nil
+	return true, nil
 }
 
 // psoAlert raises 1803 with detail unless it was raised in the last 24 h.

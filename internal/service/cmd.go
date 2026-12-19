@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/config"
@@ -171,6 +172,16 @@ func runPSO(ctx context.Context, o options) error {
 	return NewPSOService(rt.cfg, rt.paths, rt.bus, logf).RunOnce(ctx)
 }
 
+// psoRelayOutputs is the outputs the sync relays adhibp-pso's events to:
+// email and syslog (adhibp-pso writes the Event Log and JSON lines
+// itself). ok is false when staging is off or there is neither.
+func psoRelayOutputs(cfg *config.Config) (oc config.Outputs, ok bool) {
+	if !cfg.Domain().Policies.Staging || cfg.Outputs.Email == nil && len(cfg.Outputs.Syslog) == 0 {
+		return config.Outputs{}, false
+	}
+	return config.Outputs{Email: cfg.Outputs.Email, Syslog: cfg.Outputs.Syslog, AccountNames: "plain"}, true
+}
+
 // runSync is the body of the sync service: the scheduler plus the status
 // pipe, until ctx is done.
 func runSync(ctx context.Context, o options, starter Starter) error {
@@ -192,6 +203,17 @@ func runSync(ctx context.Context, o options, starter Starter) error {
 		}
 		defer relay.Close()
 		s.Relay = busSink{relay}
+	}
+	if oc, ok := psoRelayOutputs(rt.cfg); ok {
+		// adhibp-pso has no email or syslog output: the sync relays its
+		// events to both. Its own spool, apart from the sync bus's.
+		relay, err := outputs.NewBus(oc, filepath.Join(rt.paths.Spool("sync"), "pso"), secrets,
+			outputs.WithNotice(func(s string) { logf("outputs (pso relay): %s", s) }))
+		if err != nil {
+			return fmt.Errorf("pso relay output: %w", err)
+		}
+		defer relay.Close()
+		s.PSORelay = busSink{relay}
 	}
 	s.SetRunContext(ctx) // before the pipe is served: pipe jobs stop with the service
 	pipeDone := make(chan struct{})

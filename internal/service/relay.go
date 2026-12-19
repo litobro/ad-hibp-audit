@@ -137,9 +137,25 @@ func (c *relayCursor) prune(now time.Time) {
 	}
 }
 
+// relayFilter selects the events a relay passes: those of ids (every id
+// when nil) at minSev or more.
+type relayFilter struct {
+	ids    map[int]bool
+	minSev int
+}
+
+// auditRelay passes the audit service's alerts (email only).
+var auditRelay = relayFilter{minSev: relaySeverity}
+
+// psoRelay passes exactly the events adhibp-pso emits, at any severity
+// (to syslog; the email output applies outputs.email.alerts itself). The
+// PSO gMSA writes events\pso, so it cannot forge another event this way.
+var psoRelay = relayFilter{ids: map[int]bool{events.EvStagedApplied: true, events.EvStagedNotApplied: true, events.EvStopTimeout: true}}
+
 // relayPass is one relay run over the audit event files.
 type relayPass struct {
 	ctx     context.Context
+	filter  relayFilter
 	now     time.Time
 	out     AlertSink
 	c       *relayCursor
@@ -154,6 +170,11 @@ type relayPass struct {
 // first unsent line, when ctx is done, the cap is reached or the sink
 // refuses an event; nothing is skipped.
 func relayAuditAlerts(ctx context.Context, dir, cursorPath string, now time.Time, out AlertSink) (int, error) {
+	return relayAlerts(ctx, dir, cursorPath, now, out, auditRelay)
+}
+
+// relayAlerts is relayAuditAlerts for the events f selects.
+func relayAlerts(ctx context.Context, dir, cursorPath string, now time.Time, out AlertSink, f relayFilter) (int, error) {
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -169,7 +190,7 @@ func relayAuditAlerts(ctx context.Context, dir, cursorPath string, now time.Time
 		}
 	}
 	sort.Strings(names)
-	p := &relayPass{ctx: ctx, now: now, out: out, c: &c}
+	p := &relayPass{ctx: ctx, filter: f, now: now, out: out, c: &c}
 	present := map[string]bool{}
 	var errs []error
 	for _, name := range names {
@@ -291,7 +312,7 @@ func (p *relayPass) line(raw []byte) bool {
 	if l.Severity > e.Severity {
 		e.Severity = min(l.Severity, relayMaxEventSeverity)
 	}
-	if e.Severity < relaySeverity {
+	if p.filter.ids != nil && !p.filter.ids[e.ID] || e.Severity < p.filter.minSev {
 		return true
 	}
 	e.Time = t
