@@ -748,8 +748,12 @@ without user names.
    `state\pso`, `events\pso` and `logs\pso` with `staged.json`, `due.json`,
    `pause.json` and `results.jsonl`, 9 ACEs per managed PSO (read plus eight
    write-property) and one List Contents plus Read Control ACE on the Password
-   Settings Container, with the Domain Admin marks `[DA]` on the ACEs and the
-   gMSA. `adhibp apply -m "check 10"`. `adhibp plan` again says "No changes".
+   Settings Container; only that container ACE carries the Domain Admin mark
+   `[DA]`. `adhibp apply -m "check 10"`: it restarts `adhibp-sync` ("restarted
+   adhibp-sync (it reads: domains[0].policies.staging ...)"). `adhibp plan`
+   again says "No changes". Confirm `start-pso` appears in `adhibp status`
+   (without it nothing would ever start `adhibp-pso`; restart `adhibp-sync`
+   and stop if it is still missing).
 4. Verify the rights with `dsacls` (or `Get-Acl`) on each managed PSO and on
    `CN=Password Settings Container,CN=System,<domain>`: the PSO gMSA has Read
    and write-property on exactly the eight attributes
@@ -761,19 +765,23 @@ without user names.
    and Read Control. Check the file ACLs of `state\pso\*` (`icacls`) against
    README "Staged PSO changes": `results.jsonl` gives the PSO gMSA read and
    append only.
-5. **Drifted refusal.** Edit the PSO settings in `adhibp.yaml` to the real
-   change. `adhibp stage --at <now plus 1 hour, on the hour> --allow-weaken -m
+5. **Drifted refusal.** Before this step and step 6, tell the SOC and the
+   email recipients that two 1802 "Weakening PSO change staged" alerts (and,
+   here, a 1801 and a 1400) are expected from this check. Edit the PSO
+   settings in `adhibp.yaml` to the real change, and nothing else (`stage`
+   refuses any other unapplied edit). `adhibp stage --at <now plus 1 hour, on the hour> --allow-weaken -m
    "check 10"` (a time such as `"2026-12-18 14:00"`): it prints each setting
    with `weakens`, exits 0 and raises 1802. Then edit one staged attribute on
    the PSO by hand (history 24 to 23, with ADUC or `Set-ADFineGrainedPasswordPolicy`)
    and wait for the tick at the due time: 1801 with `detail=drifted` in
-   `adhibp-Admin`, the PSOs unchanged but for your edit (nothing written), and
+   `adhibp-Admin`, relayed by email and to syslog within minutes of the tick, the PSOs unchanged but for your edit (nothing written), and
    `adhibp-pso` log in `logs\pso\service.log` naming the setting. This is also the
    proof that `adhibp-pso` can read PSOs by objectGUID as the PSO gMSA: if its
    read fails, the result is `drifted` with a read error in the detail instead
    of `expected X, found Y`, and the cause is a missing ACE (check the
-   Password Settings Container ACE and the per-PSO read ACE in step 4). Restore the
-   attribute by hand. `adhibp stage list` imports the result (a warning-free
+   Password Settings Container ACE and the per-PSO read ACE in step 4). The
+   hourly drift job raises a 1400 for your hand edit (history 23): that one is
+   expected. Restore the attribute by hand; the next drift tick raises 1401. `adhibp stage list` imports the result (a warning-free
    run) and shows no staged changes; `adhibp history --all` has a
    `staged_drifted` row.
 6. **The real change.** `adhibp stage --at "2027-01-12 06:00" --allow-weaken -m
@@ -783,14 +791,19 @@ without user names.
    are not desired yet); `adhibp apply` would leave them. The hourly drift job
    raises no 1400 while the entry is pending (read the log at the next tick
    and the day after).
-7. **Morning of 2027-01-12.** At the 06:00 local sync tick (the first tick at or
-   after the due time): two 1800 events, one per PSO (baseline and rotate),
-   severity 7 because the change weakens, in `adhibp-Operational` and
-   `adhibp-Admin`, with `before` and `after`. The PSOs read history 15 and
-   complexity off (`Get-ADFineGrainedPasswordPolicy`). Then `adhibp stage list`
-   imports the result and shows no staged changes; `adhibp history` shows a new
-   version of kind `staged_pso`. The next hourly drift tick (07:00) raises no
-   1400, and `adhibp plan` says "No changes".
+7. **Morning of 2027-01-12.** Run no `adhibp` command between staging (step 6)
+   and 07:15: this proves the unattended path, where nothing but the services
+   runs. At the 06:00 local sync tick (the first tick at or after the due
+   time): two 1800 events, one per PSO (baseline and rotate), severity 7
+   because the change weakens, in `adhibp-Operational` and `adhibp-Admin`, with
+   `before` and `after`, and by email and syslog within minutes. The PSOs read
+   history 15 and complexity off (`Get-ADFineGrainedPasswordPolicy`, which is
+   not an `adhibp` command). The 06:00 and 07:00 drift ticks raise no 1400
+   (read `logs\sync\service.log` and the SIEM; this is the check that
+   `desired.json`, as `stage` wrote it, accepts the new values). Only then run
+   `adhibp stage list`: it imports the result and shows no staged changes;
+   `adhibp history` shows a new version of kind `staged_pso`, `adhibp plan`
+   says "No changes", and the 08:00 drift tick raises no 1400 either.
 
 ### Pass and fail
 
@@ -798,9 +811,11 @@ without user names.
   of step 4; nothing was written by the drifted run; the real change applied
   once, at the due tick, with two 1800 events, and was imported as a
   `staged_pso` version with no drift and no plan change after it.
-- Fail: a right beyond step 4, a write while a PSO had drifted, a change applied
+  The only 1400 of the check is the one for the hand edit of step 5.
+- Fail: `start-pso` missing from `adhibp status` after step 3, a 1803, a
+  right beyond step 4, a write while a PSO had drifted, a change applied
   before its due time or after more than 24 hours (a `late` 1801), a 1400
-  while the change was pending or after it applied, an import that does not
+  (other than step 5's) while the change was pending or after it applied, an import that does not
   record a version, or a warning about `results.jsonl` (unknown or mistimed
   results: something other than `adhibp-pso` wrote it). Stop and report back.
 

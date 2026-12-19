@@ -188,9 +188,9 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `drift` | Compares live state with the last applied version and lists the differences (see "Drift detection"). Exit 0 none, 1 differences, 2 usage error, 3 only check errors (rows it could not read or derive), 4 it could not run (no applied version, no directory). |
 | `drift revert -m <reason> [--yes]` | Plans the last applied version against live state, shows the plan and the current differences, asks to confirm and applies, fixing only what drifted. Records a new version of kind `drift_revert`. |
 | `drift adopt <object> <attribute>... \| all -m <reason> [--yes] [--discard-edits]` | Writes the live values of the named drifted PSO settings into the config and applies that as a new version of kind `drift_adopt`. |
-| `stage --at <time> [--allow-weaken] -m <reason>` | Needs `policies.staging: true`. Stages the PSO setting changes in the config for `adhibp-pso` to apply at `<time>` instead of applying them now: only the eight stageable settings (min length, history, complexity, max and min age, lockout threshold, duration and window). `<time>` is RFC 3339 (`2027-01-12T06:00:00-07:00`) or `YYYY-MM-DD HH:MM` in the host's time zone; it must be in the future and at most 180 days ahead, and a local time a daylight saving change skips is refused. The due time is stored and printed in UTC; the change applies at the first hourly sync tick at or after it, and the command notes this when the time is not on the hour. A rotate PSO that inherits the change is staged too. Refused (exit 2): any other pending change in the plan (a group, OU, `precedence`, `applies_to` ...: apply it normally first, then stage); a weakening change without `--allow-weaken` (the weakening settings are marked `weakens` and event 1802 is raised); and a config value that differs from the value an already pending entry sets ("cancel it first"). Exit 0 staged, 1 an error. See "Staged PSO changes". |
+| `stage --at <time> [--allow-weaken] -m <reason>` | Needs `policies.staging: true`. Stages the PSO setting changes in the config for `adhibp-pso` to apply at `<time>` instead of applying them now: only the eight stageable settings (min length, history, complexity, max and min age, lockout threshold, duration and window). `<time>` is RFC 3339 (`2027-01-12T06:00:00-07:00`) or `YYYY-MM-DD HH:MM` in the host's time zone; it must be in the future and at most 180 days ahead, and a local time a daylight saving change skips is refused. The due time is stored and printed in UTC; the change applies at the first hourly sync tick at or after it, and the command notes this when the time is not on the hour. A rotate PSO that inherits the change is staged too. Refused (exit 2): a config that differs from the latest applied version in any key but those eight settings (a schedule, output or audit edit ...: "apply the other edits first (adhibp apply), then stage"); any other pending change in the plan (a group, OU, `precedence`, `applies_to` ...: apply it normally first, then stage); a weakening change without `--allow-weaken` (the weakening settings are marked `weakens` and event 1802 is raised); and a config value that differs from the value an already pending entry sets ("cancel it first"). Exit 0 staged, 1 an error. See "Staged PSO changes". |
 | `stage list` | Lists the pending staged changes: id, due time (local and UTC), each PSO setting old → new, whether it weakens, caller and reason. |
-| `stage cancel <id> -m <reason>` | Removes a pending staged change (event 1900 `stage_cancel`). The edit to `adhibp.yaml` stays: the settings it holds are then planned as ordinary changes. An unknown id exits 1. |
+| `stage cancel <id> -m <reason>` | Removes a pending staged change (event 1900 `stage_cancel`) and rewrites `desired.json` without it. The edit to `adhibp.yaml` stays: the settings it holds are then planned as ordinary changes. An unknown id exits 1, and so does an entry already due while `adhibp-pso` is running (it may be applying it: retry once it has stopped). |
 | `version` | Prints the version, commit and build date. |
 | `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. Run it with the new build (`.\adhibp-new.exe upgrade .\adhibp-new.exe -m ...`): it finds the install from the service, and a build up to v2.3.0 cannot read the reply of a newer service whose status has new fields, so run by the installed build it waits 60 s and rolls back (1931 `no_answer`). |
 | `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once no database (`apply.db`, `state.db`, `audit.db`) is at a higher schema than its copy in the snapshot taken before the upgrade from that build (`admin\upgrade-<previous version>\`) and the previous build's `plan` accepts the current state. If either fails because of a newer database schema or config keys, the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. A `plan` failure for any other reason (the directory unreachable, say) is shown with its first line: fix it and retry. Rolling back to a build from before config history always needs `--restore-snapshot`: its `apply.db` has no history tables, the new build adds them, and the old build refuses a schema newer than its own. It also recovers an install whose exe is missing while `.prev` exists. |
@@ -680,6 +680,11 @@ rotate PSO, the rotate PSO is staged in the same entry.
 
 `stage` refuses, with exit 2 and nothing written:
 
+- a config that differs from the latest applied version in a key other than
+  the eight stageable settings (`adhibp diff` shows them): apply the other
+  edits first (`adhibp apply`), then stage. The version the import records
+  holds the whole file, so an unapplied edit would otherwise be recorded as
+  applied;
 - a plan that holds anything besides PSO setting changes (a group, an OU, a
   `precedence` or `applies_to` change ...): apply that normally first, then
   stage;
@@ -690,7 +695,9 @@ rotate PSO, the rotate PSO is staged in the same entry.
 - a config value that differs from what an already pending entry sets for that
   PSO: cancel that entry first (`stage cancel <id> -m <reason>`).
 
-**While a change is pending.** It is not desired yet. `plan` shows `staged`
+**While a change is pending.** It is not desired yet. `stage` (and `stage
+cancel`) rewrite `desired.json` for the latest version with the pending
+entries, so no `apply` is needed between staging and the due time. `plan` shows `staged`
 lines (`staged  pso baseline  history 24 → 15 for 2027-01-12 06:00 MST (id)`)
 and plans no change for those settings, so `apply` leaves them alone; the
 config says the new value, the PSO still holds the old one, and drift accepts
@@ -703,25 +710,38 @@ pending change now, `plan --include-staged` and `apply --include-staged -m
 <reason>` apply it as the config says and cancel the entry (1900
 `stage_cancel`); this cannot be combined with `--emit-ps1`.
 
-**What `adhibp-pso` does.** The sync's hourly `start-pso` job starts it when a
-due time in `due.json` is at most 25 hours old. It runs as the PSO gMSA, handles
+**What `adhibp-pso` does.** The sync's hourly `start-pso` job starts it every
+hour while a due time in `due.json` is at most 25 hours old, and once a day
+while only older ones remain (it then records them `late`). The job exists only
+when `policies.staging` was on when `adhibp-sync` started; an `apply` that turns
+staging on or off restarts the sync, and `adhibp status` then lists
+`start-pso`. When `due.json` cannot be read or `adhibp-pso` cannot be queried or
+started, the sync raises 1803 (severity 7, at most once a day per cause:
+`detail` = `due_unreadable`, `query_failed` or `start_failed`). Once it has
+started `adhibp-pso`, the job waits for it to stop (10 minutes at most) and
+relays its events at once. It runs as the PSO gMSA, handles
 each due entry without a final result in due order, and exits. For each entry
 it reads every PSO of the entry by objectGUID and writes only when each holds
 exactly the values the entry expects; it then writes the eight attributes and
-reads each PSO back. Outcomes, recorded in `results.jsonl` and as an event:
+reads each PSO back. It writes nothing unless it can open `results.jsonl` for
+append first, so a write is never left without its result. Outcomes, recorded in `results.jsonl` and as an event:
 
 | Outcome | Event | Meaning |
 |---|---|---|
-| `applied` | 1800, one per PSO (severity 5; 7 for a weakening change) | Written and read back. `before` and `after` carry the values. |
+| `applied` | 1800, one per PSO (severity 5; 7 for a weakening change) | Written and read back. `before` and `after` carry the values. Also when every PSO already holds every new value (an earlier run wrote them but could not record the result): nothing is written, the result's detail is `already applied` and 1800 carries `detail=already_applied`. |
 | `drifted` | 1801 `detail=drifted` | A PSO no longer holds the expected values (hand edit, recreated PSO, or an unreadable PSO: the read error is in the result's detail). Nothing is written. |
 | `paused` | 1801 `detail=paused` | `pause` is active, or `pause.json` is unreadable (fail closed). Nothing is written; once, not every start. After `resume` the entry applies at the next start, provided it is still within 24 hours of its due time. |
 | `write_failed` | 1801 `detail=write_failed` | A write or the read-back failed. The first failure stops the entry: no later PSO is written, and nothing is rolled back. |
-| `late` | 1801 `detail=late` | The entry is more than 24 hours past its due time (service down, or a long pause). Not applied, so a weakening never lands unexpectedly. |
+| `late` | 1801 `detail=late` | The entry is more than 24 hours past its due time (service down, or a long pause). Not applied, so a weakening never lands unexpectedly. Raised at the first start after that: within the next day, since `start-pso` keeps starting `adhibp-pso` once a day for old due times. If `adhibp-pso` cannot be started at all, 1803 is raised instead, and `plan`, `apply` and `stage list` warn "staged change <id> was due <time> and has no result: check adhibp-pso, then cancel or re-stage". |
 
 `drifted`, `write_failed` and `late` are final: there are no retries, and the
 next import (below) removes the entry. Re-stage if the change is still
-wanted. 1801 is severity 7, so the sync emails it; the events of `adhibp-pso`
-are in `events\pso\` and are relayed from there. `adhibp-pso` does not read
+wanted. `adhibp-pso` writes its events to the Event Log and to
+`events\pso\`; it has no email or syslog output of its own. The sync relays
+from `events\pso\` to its email and syslog outputs (only 1800, 1801 and 1310,
+whatever else that folder holds, since the PSO gMSA writes it): right after
+each `start-pso` run and in the hourly relay. Syslog gets every one; email
+applies `outputs.email.alerts` (1801 is severity 7, so it is emailed). `adhibp-pso` does not read
 `snapshot.json` or any file the sync gMSA can write.
 
 **Importing the result.** `adhibp-pso` cannot write `apply.db` or
@@ -732,13 +752,22 @@ something is final):
 - `applied`: the live PSOs are read back first. If they hold the values, a
   config version of kind `staged_pso` is recorded: the `adhibp.yaml` as it was
   staged when the file is unchanged since, else the latest version's config
-  (with a warning when that config does not hold the value the change wrote:
-  drift reports the staged value until you run `apply`). If they do not, an admin action `staged_unverified` is recorded
+  with the change's new values written in, as `drift adopt` writes them (for
+  example after a `rollback` or `drift adopt --discard-edits` while the change
+  was pending). When `adhibp.yaml` is that latest version with no edits of its
+  own it is updated the same way (the previous file in `adhibp.yaml.bak`), so
+  `plan` does not propose reverting the change. Only when the values cannot be
+  written without changing another setting is the latest version's config
+  recorded as is, with a warning: drift reports the staged value until you
+  run `apply`. If they do not, an admin action `staged_unverified` is recorded
   and no config version; check the PSO and run `plan`.
 - `drifted`, `write_failed` or `late`: an admin action `staged_<outcome>`
   (visible in `history --all`; no 1900, since `adhibp-pso` raised 1801).
 - Every imported entry leaves `staged.json` and `due.json`, and
   `desired.json` is rewritten without it.
+- An entry more than 24 hours past due with no final result is not imported;
+  the warning "staged change <id> was due <time> and has no result: check
+  adhibp-pso, then cancel or re-stage" is printed each time.
 
 `results.jsonl` is written by the PSO gMSA and the CLI treats it as untrusted.
 An unknown outcome, a final result dated before the entry was due, or one dated
@@ -772,7 +801,7 @@ PSO gMSA cannot create files; `results.jsonl` is never overwritten.
 | `state\pso\results.jsonl` | One line per outcome. The PSO gMSA reads and appends (never writes in place); SYSTEM and Administrators read. |
 | `events\pso\` | `adhibp-pso`'s events as JSON lines. The PSO gMSA writes; the sync gMSA and Administrators read. |
 | `logs\pso\` | The service's diagnostic log. The PSO gMSA writes; Administrators read. |
-| `state\sync\relay-pso.cursor` | How far the sync has emailed `events\pso`. Written by the sync gMSA. |
+| `state\sync\relay-pso.cursor` | How far the sync has relayed `events\pso` (email and syslog; syslog spool in `spool\sync\pso`). Written by the sync gMSA. |
 
 The PSO gMSA also reads `adhibp.yaml` and traverses the root, `state`,
 `events` and `logs`. It has no access to `snapshot.json`, `state\sync` or
@@ -873,9 +902,10 @@ stays at 6; `store_aging` catches one that keeps failing.
 | 1400 / 1401 / 1402 | Drift detected / drift cleared / drift check failed | 7 / 1 / 6 |
 | 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 |
 | 1700 | Heartbeat (hourly) | 0 |
-| 1800 | Staged PSO change applied by `adhibp-pso`, one per PSO (`id`, `pso`, `weaken`, `before`, `after`) | 5 (7 for a weakening change) |
+| 1800 | Staged PSO change applied by `adhibp-pso`, one per PSO (`id`, `pso`, `weaken`, `before`, `after`; `detail=already_applied` when an earlier run wrote the values) | 5 (7 for a weakening change) |
 | 1801 | Staged PSO change not applied (`id`, `detail` = `drifted`, `paused`, `write_failed` or `late`; `pso` and `settings` where known) | 7 |
 | 1802 | Weakening PSO change staged (`id`, `settings`, `due`, `caller`) | 7 |
+| 1803 | Staged PSO change service not started by the sync (`detail` = `due_unreadable`, `query_failed` or `start_failed`; at most once a day per cause) | 7 |
 | 1900 | Admin action from the CLI or pipe | 3 |
 | 1910 | Enforcement mode changed (from, to, caller) | 5 |
 | 1920 | Paused (`until`, `since`, `reason`, `caller`, `via`) | 5 |
