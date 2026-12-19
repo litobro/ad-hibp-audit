@@ -1,7 +1,6 @@
 package stage
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
@@ -188,6 +187,7 @@ var Outcomes = []string{"applied", "drifted", "paused", "write_failed", "late"}
 const (
 	maxResultDetail = 512
 	maxResultValue  = 128
+	maxResultLine   = 1 << 20
 )
 
 // ReadResults reads results.jsonl. A missing file is empty; every unparsable
@@ -210,11 +210,11 @@ func ReadResultsCounted(path string) (rs []Result, unknown int, err error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
-		l := bytes.TrimSpace(sc.Bytes())
-		if len(l) == 0 {
+	// Split rather than bufio.Scanner: a line over maxResultLine (no
+	// result is that long) is skipped, and the lines after it still read.
+	for _, l := range bytes.Split(b, []byte{'\n'}) {
+		l = bytes.TrimSpace(l)
+		if len(l) == 0 || len(l) > maxResultLine {
 			continue
 		}
 		var r Result
@@ -228,9 +228,6 @@ func ReadResultsCounted(path string) (rs []Result, unknown int, err error) {
 		r.Detail = CleanText(r.Detail, maxResultDetail)
 		r.Before, r.After = cleanValues(r.Before), cleanValues(r.After)
 		rs = append(rs, r)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, 0, err
 	}
 	return rs, unknown, nil
 }

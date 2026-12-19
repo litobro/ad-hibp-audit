@@ -10,6 +10,8 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
+	"github.com/litobro/ad-hibp-audit/internal/events"
+	"github.com/litobro/ad-hibp-audit/internal/plan"
 	"github.com/litobro/ad-hibp-audit/internal/service"
 	"github.com/litobro/ad-hibp-audit/internal/stage"
 )
@@ -257,5 +259,76 @@ func TestImportAfterRollbackWritesStagedValues(t *testing.T) {
 	h.reset()
 	if code, out := h.cmdOut(runPlan); strings.Contains(out, "update pso") {
 		t.Fatalf("plan: exit %d\n%s", code, out)
+	}
+}
+
+// Minor: stage prints the plan's expiry warnings, as plan does.
+func TestStagePrintsExpiryWarnings(t *testing.T) {
+	h := oldPolicyInstalled(t)
+	u := h.addUser("alice", 1)
+	u.PwdLastSet = h.now.Add(-400*24*time.Hour).UnixNano()/100 + 116444736000000000
+	h.adm.AddUser(u)
+	h.editConfig(`max_age: "0"`, `max_age: 4320h0m0s`)
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new standard")
+	if code != 0 || !strings.Contains(out, "warning: 1 passwords will expire at once when the sync first writes the baseline group") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+}
+
+// Minor: when due.json cannot be written, stage restores staged.json, so
+// nothing is half staged, and emits nothing.
+func TestStageDueFailureRestoresStaged(t *testing.T) {
+	h := oldPolicyInstalled(t)
+	h.e.newHost = func(string) (plan.Host, error) {
+		return failDueHost{psoDiskHost{h.host, h.paths().PSODir()}, h.paths().PSODue()}, nil
+	}
+	code, out := h.cmdOut(runStage, "--at", stageAt, "--allow-weaken", "-m", "new standard")
+	if code != 1 || !strings.Contains(h.err.String(), "nothing staged") {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	if s, err := stage.ReadStaged(h.paths().PSOStaged()); err != nil || len(s.Entries) != 0 {
+		t.Fatalf("staged.json %+v %v", s, err)
+	}
+	if h.adminEvent("stage") != nil || h.event(events.EvWeakenStaged) != nil {
+		t.Fatalf("events %v", h.ids())
+	}
+}
+
+// fakeSvcState is a service manager that reports adhibp-pso's state.
+type fakeSvcState struct {
+	svcManager
+	state string
+	err   error
+}
+
+func (f fakeSvcState) State(string) (string, error) { return f.state, f.err }
+
+// Minor: stage cancel refuses an entry already due while adhibp-pso runs
+// (it may be applying it); a pending one, or a stopped adhibp-pso, is fine.
+func TestStageCancelDueWhilePSORunning(t *testing.T) {
+	h, _, ent := stagingInstalled(t)
+	h.e.svc = fakeSvcState{state: "running"}
+	h.now = ent.Due.Add(10 * time.Second)
+	h.reset()
+	if code := runStage(h.sargs("cancel", ent.ID, "-m", "stop"), h.e); code != 1 || !strings.Contains(h.err.String(), "adhibp-pso is running") {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	if s, _ := stage.ReadStaged(h.paths().PSOStaged()); len(s.Entries) != 1 || h.adminEvent("stage_cancel") != nil {
+		t.Fatalf("staged.json %+v", s)
+	}
+	h.e.svc = fakeSvcState{state: "stopped"}
+	h.reset()
+	if code := runStage(h.sargs("cancel", ent.ID, "-m", "stop"), h.e); code != 0 {
+		t.Fatalf("stopped: exit %d: %s", code, h.err.String())
+	}
+}
+
+// A pending (not yet due) entry is cancelled whatever adhibp-pso does.
+func TestStageCancelPendingWhilePSORunning(t *testing.T) {
+	h, _, ent := stagingInstalled(t)
+	h.e.svc = fakeSvcState{state: "running"}
+	h.reset()
+	if code := runStage(h.sargs("cancel", ent.ID, "-m", "stop"), h.e); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
 	}
 }

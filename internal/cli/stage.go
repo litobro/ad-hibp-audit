@@ -713,7 +713,7 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 	if err != nil {
 		return err
 	}
-	for _, w := range p.Warnings {
+	for _, w := range append(slices.Clone(p.Warnings), p.ExpiryWarnings...) {
 		fmt.Fprintf(e.out, "warning: %s\n", w)
 	}
 	changes, err := stageChanges(ctx, cfg, adm, p, staged)
@@ -754,13 +754,17 @@ func (e *env) stageChange(ctx context.Context, c *common, at string, allowWeaken
 		return err
 	}
 	b, err := json.MarshalIndent(stage.DueOf(s), "", "  ")
-	if err != nil {
-		return err
+	if err == nil {
+		err = host.WriteFileAtomic(paths.PSODue(), dueSDDL, append(b, '\n'))
 	}
-	if err := host.WriteFileAtomic(paths.PSODue(), dueSDDL, append(b, '\n')); err != nil {
-		// staged.json holds the entry, but the sync will not start
-		// adhibp-pso for it: say how to finish or undo it.
-		return fmt.Errorf("staged %s, but due.json could not be written (%w): cancel it (adhibp stage cancel %s -m <reason>) and stage again", ent.ID, err, ent.ID)
+	if err != nil {
+		// The sync would not start adhibp-pso for the entry: take it out
+		// of staged.json again, so nothing is half staged.
+		prev := stage.Staged{Version: 1, Entries: staged}
+		if rerr := stage.WriteStaged(func(path string, b []byte) error { return host.WriteFileAtomic(path, stagedSDDL, b) }, paths.PSOStaged(), prev); rerr != nil {
+			return fmt.Errorf("staged %s, but due.json could not be written (%w) and staged.json not restored (%v): cancel it (adhibp stage cancel %s -m <reason>) and stage again", ent.ID, err, rerr, ent.ID)
+		}
+		return fmt.Errorf("due.json could not be written (%w): nothing staged", err)
 	}
 	dueStr := due.Format(time.RFC3339)
 	e.adminAction("stage", reason, "id", ent.ID, "due", dueStr)
@@ -966,8 +970,14 @@ func (e *env) stageCancel(ctx context.Context, c *common, id string) error {
 	if err != nil {
 		return err
 	}
-	if !slices.ContainsFunc(staged, func(en stage.Entry) bool { return en.ID == id }) {
+	i := slices.IndexFunc(staged, func(en stage.Entry) bool { return en.ID == id })
+	if i < 0 {
 		return fmt.Errorf("no staged change %s (adhibp stage list shows them)", id)
+	}
+	if !staged[i].Due.After(e.now()) {
+		if err := e.psoStopped(); err != nil {
+			return fmt.Errorf("staged change %s is due and %v: it may be applying it now; retry once adhibp-pso has stopped (adhibp status shows it)", id, err)
+		}
 	}
 	adm, err := e.connect(ctx, cfg)
 	if err != nil {
@@ -987,6 +997,24 @@ func (e *env) stageCancel(ctx context.Context, c *common, id string) error {
 	}
 	fmt.Fprintf(e.out, "staged change %s cancelled\n", id)
 	return e.desiredAfterCancel(ctx, adm, host, c, id)
+}
+
+// psoStopped returns nil when adhibp-pso is stopped or not installed, and
+// says why not otherwise (the SCM query upgrade uses).
+func (e *env) psoStopped() error {
+	if e.svc == nil {
+		return nil
+	}
+	st, err := e.svc.State(service.PSOServiceName)
+	switch {
+	case errors.Is(err, errNoService):
+		return nil
+	case err != nil:
+		return fmt.Errorf("whether adhibp-pso is running cannot be told (%v)", err)
+	case st != "stopped":
+		return fmt.Errorf("adhibp-pso is %s", st)
+	}
+	return nil
 }
 
 // desiredAfterCancel rewrites desired.json without the cancelled entry

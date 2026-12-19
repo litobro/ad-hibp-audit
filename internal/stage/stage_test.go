@@ -370,3 +370,28 @@ func TestReadResultsUntrusted(t *testing.T) {
 		t.Fatalf("ReadResults %+v", got)
 	}
 }
+
+// A line longer than the read buffer is skipped; the lines after it are
+// still read.
+func TestReadResultsSkipsOverlongLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "results.jsonl")
+	at := time.Date(2027, 1, 12, 13, 0, 0, 0, time.UTC)
+	if err := AppendResult(path, Result{ID: "s1", At: at, Outcome: "paused"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append(bytes.Repeat([]byte("x"), 3<<20), '\n')); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := AppendResult(path, Result{ID: "s1", At: at, Outcome: "applied"}); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := ReadResults(path)
+	if err != nil || len(rs) != 2 || rs[1].Outcome != "applied" {
+		t.Fatalf("results %+v, %v", rs, err)
+	}
+}
