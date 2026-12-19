@@ -19,8 +19,10 @@ import (
 // it runs right after a successful apply, so every managed object exists.
 // Every managed group is expected to be a global security group, whatever
 // its live groupType. version and cfgSHA identify the config version applied.
-func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string) (drift.Desired, error) {
-	out, _, err := desiredState(ctx, cfg, d, reg, host, version, cfgSHA, false)
+// Of opts only Staged and Now are used: a staged PSO setting is wanted at
+// its expected value, with a staged row (drift.PSOWant.Staged).
+func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string, opts Options) (drift.Desired, error) {
+	out, _, err := desiredState(ctx, cfg, d, reg, host, version, cfgSHA, false, opts)
 	return out, err
 }
 
@@ -32,14 +34,14 @@ func DesiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 // config) or a row that cannot be derived is returned as a check error
 // rather than failing the command. err is only for what stops the whole
 // derivation before the directory is read.
-func DesiredStateAdmin(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string) (drift.Desired, []drift.CheckError, error) {
-	return desiredState(ctx, cfg, d, reg, host, version, cfgSHA, true)
+func DesiredStateAdmin(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string, opts Options) (drift.Desired, []drift.CheckError, error) {
+	return desiredState(ctx, cfg, d, reg, host, version, cfgSHA, true, opts)
 }
 
 // planRow is the CheckError row of a plan-level problem.
 const planRow = "plan"
 
-func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string, tolerant bool) (drift.Desired, []drift.CheckError, error) {
+func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry, host Host, version int64, cfgSHA string, tolerant bool, opts Options) (drift.Desired, []drift.CheckError, error) {
 	var cerrs []drift.CheckError
 	// fail records a row that cannot be derived: a check error when
 	// tolerant (the caller skips the row and goes on), else the error.
@@ -50,7 +52,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		cerrs = append(cerrs, drift.CheckError{Row: row, Detail: err.Error()})
 		return nil
 	}
-	df, err := runDiffer(ctx, cfg, d, reg, host, Options{desired: tolerant})
+	df, err := runDiffer(ctx, cfg, d, reg, host, Options{desired: tolerant, Staged: opts.Staged, Now: opts.Now})
 	switch {
 	case err == nil:
 	case tolerant && df != nil && errors.Is(err, ErrLedgerReset):
@@ -73,7 +75,8 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 
 	syncSID := df.sids[strings.ToLower(m.Identities[0].SAM)]
 	auditSID := df.sids[strings.ToLower(m.Identities[1].SAM)]
-	if (syncSID == "" || auditSID == "") && !tolerant {
+	psoSID := df.psoSID()
+	if (syncSID == "" || auditSID == "" || (m.PSO != nil && psoSID == "")) && !tolerant {
 		return drift.Desired{}, nil, errors.New("plan: desired state: the gMSAs do not exist yet (apply has not created them)")
 	}
 	domSID, err := d.DomainSID(ctx)
@@ -81,7 +84,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		return drift.Desired{}, nil, fmt.Errorf("plan: domain SID: %w", err)
 	}
 	out := drift.Desired{Format: drift.FormatVersion, Version: version, ConfigSHA256: cfgSHA, Written: time.Now().UTC(),
-		SyncSID: syncSID, AuditSID: auditSID, DomainAdminsSID: domSID + "-512", EventSource: EventSourceName,
+		SyncSID: syncSID, AuditSID: auditSID, PSOSID: psoSID, DomainAdminsSID: domSID + "-512", EventSource: EventSourceName,
 		EventChannels: []string{outputs.LogOperational, outputs.LogAdmin}}
 
 	guids := map[string]ad.GUID{} // dnKey → objectGUID
@@ -115,7 +118,8 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		return ad.GUID{}, false
 	}
 
-	// PSOs: psos() decides baseline, then rotate. Plan writes every setting
+	// PSOs: psos() decides baseline, then rotate, and what each wants (staged
+	// settings not yet desired, PSOWant.Staged). Plan writes every setting
 	// of both (the rotate PSO resolved with what it inherits), so every
 	// setting is compared.
 	roles := []config.PSO{m.Baseline, m.Rotate}
@@ -162,7 +166,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 				name = n
 			}
 		}
-		w := drift.PSOWant{Role: []string{"baseline", "rotate"}[i], GUID: g, Name: name, Settings: psoSettings(p), Fields: append([]string(nil), drift.PSOFields...)}
+		w := drift.PSOWant{Role: []string{"baseline", "rotate"}[i], GUID: g, Name: name, Settings: t.Want, Fields: append([]string(nil), drift.PSOFields...), Staged: t.Staged}
 		if gg, ok := groupGUID(p.Group); ok {
 			w.AppliesTo = []drift.GroupRef{{GUID: gg, Name: p.Group}}
 		} else if err := fail("pso "+name+" applies_to", fmt.Errorf("plan: desired state: group %s does not exist yet", p.Group)); err != nil {
@@ -226,7 +230,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		out.Targets = append(out.Targets, drift.TargetWant{GUID: g, Name: t.Name})
 	}
 
-	for _, id := range m.Identities {
+	for _, id := range m.identities() {
 		info, err := d.FindGMSA(ctx, id.SAM)
 		if tolerant && errors.Is(err, ad.ErrNotFound) {
 			if o := regRow(KindGMSA, id.SAM); o != nil {
@@ -261,7 +265,7 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 	}
 
 	resolve := func(t string) (string, error) {
-		s, ok := substituteSIDs(t, syncSID, auditSID)
+		s, ok := substituteSIDs(t, syncSID, auditSID, psoSID)
 		if !ok {
 			return "", fmt.Errorf("plan: desired state: cannot resolve %s", t)
 		}
@@ -289,8 +293,8 @@ func desiredState(ctx context.Context, cfg *config.Config, d ad.Admin, reg Regis
 		}
 		out.Paths = append(out.Paths, drift.PathWant{Path: p.Path, SDDL: s, Hourly: drift.HourlyReadable(p.SDDL)})
 	}
-	// logonRights grants "log on as a service" to both gMSAs.
-	for _, sid := range []string{syncSID, auditSID} {
+	// logonRights grants "log on as a service" to every gMSA.
+	for _, sid := range []string{syncSID, auditSID, psoSID} {
 		if sid != "" {
 			out.LogonRights = append(out.LogonRights, sid)
 		}
@@ -305,7 +309,7 @@ func WriteDesired(host Host, reg Registry, path string, d drift.Desired) error {
 	if d.SyncSID == "" {
 		return errors.New("no sync gMSA SID")
 	}
-	sddl, ok := substituteSIDs(desiredSDDL, d.SyncSID, d.AuditSID)
+	sddl, ok := substituteSIDs(desiredSDDL, d.SyncSID, d.AuditSID, d.PSOSID)
 	if !ok {
 		return errors.New("no sync gMSA SID")
 	}
@@ -320,4 +324,33 @@ func WriteDesired(host Host, reg Registry, path string, d drift.Desired) error {
 		return nil
 	}
 	return reg.Register(KindPath, path, ad.GUID{}, false)
+}
+
+// StagedFileSDDLs resolves the ACLs of staged.json and due.json
+// (PSOStagedSDDL, PSODueSDDL) for cfg's sync and PSO gMSAs, for the CLI,
+// which rewrites both with WriteFileAtomic.
+func StagedFileSDDLs(ctx context.Context, cfg *config.Config, d ad.Admin) (staged, due string, err error) {
+	ids := cfg.Domain().Identities
+	sid := func(role, gmsa string) (string, error) {
+		name := strings.TrimSuffix(gmsa, "$")
+		if name == "" {
+			return "", fmt.Errorf("plan: identities.%s is not set", role)
+		}
+		s, err := d.SIDOf(ctx, name+"$")
+		if err != nil {
+			return "", fmt.Errorf("plan: %s gMSA %s: %w", role, name, err)
+		}
+		return s, nil
+	}
+	syncSID, err := sid("sync", ids.Sync.GMSA)
+	if err != nil {
+		return "", "", err
+	}
+	psoSID, err := sid("pso", ids.PSO.GMSA)
+	if err != nil {
+		return "", "", err
+	}
+	staged, _ = substituteSIDs(PSOStagedSDDL, syncSID, "", psoSID)
+	due, _ = substituteSIDs(PSODueSDDL, syncSID, "", psoSID)
+	return staged, due, nil
 }

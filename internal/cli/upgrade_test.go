@@ -44,7 +44,11 @@ func (f *fakeSvc) State(name string) (string, error) {
 		}
 		return "running", nil
 	}
-	return f.states[name], nil
+	st, ok := f.states[name]
+	if !ok {
+		return "", errNoService
+	}
+	return st, nil
 }
 
 func (f *fakeSvc) Stop(_ context.Context, name string) error {
@@ -1571,5 +1575,57 @@ func TestUpgradeRollbackRestoreSnapshotRefusesWhilePaused(t *testing.T) {
 	}
 	if u.read(u.paths().ApplyDB()) != "apply-new" || u.read(u.installed) != "exe:v1.3.0" || u.svc.index("stop adhibp-sync") >= 0 {
 		t.Fatalf("refused rollback changed something\n%s", u.dump())
+	}
+}
+
+// adhibp-pso, when installed, is stopped before the swap and, being
+// demand-start, never started again.
+func TestUpgradeStopsPSOService(t *testing.T) {
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	u.svc.states[service.PSOServiceName] = "running"
+	stateAtSwap := ""
+	u.e.renameFile = func(old, new string) error {
+		if old == u.installed && stateAtSwap == "" {
+			stateAtSwap = u.svc.states[service.PSOServiceName]
+		}
+		return os.Rename(old, new)
+	}
+	if code := u.run("--yes"); code != 0 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if stateAtSwap != "stopped" {
+		t.Fatalf("adhibp-pso %q at the swap\n%s", stateAtSwap, u.dump())
+	}
+	stopAudit, stopPSO := u.svc.index("stop adhibp-audit"), u.svc.index("stop adhibp-pso")
+	if stopPSO < 0 || stopPSO < stopAudit || u.svc.index("start adhibp-pso") >= 0 || u.svc.states[service.PSOServiceName] != "stopped" {
+		t.Fatalf("calls %v", u.svc.calls)
+	}
+}
+
+// Without adhibp-pso installed, upgrade neither stops nor starts it.
+func TestUpgradeWithoutPSOService(t *testing.T) {
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	if code := u.run("--yes"); code != 0 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.svc.index("stop adhibp-pso") >= 0 || u.svc.index("start adhibp-pso") >= 0 {
+		t.Fatalf("calls %v", u.svc.calls)
+	}
+}
+
+// A running adhibp-pso that does not stop stops the upgrade like the other
+// services: nothing changes, and it is not started.
+func TestUpgradePSOStopFailureChangesNothing(t *testing.T) {
+	u := newUpgrade(t, "v1.2.0", "v1.3.0")
+	u.svc.states[service.PSOServiceName] = "running"
+	u.svc.stopErr = map[string]error{service.PSOServiceName: errors.New("access denied")}
+	if code := u.run("--yes"); code != 1 {
+		t.Fatalf("exit %d\n%s", code, u.dump())
+	}
+	if u.read(u.installed) != "exe:v1.2.0" || u.event(events.EvUpgradeRolledBack) != nil || u.svc.index("start adhibp-pso") >= 0 {
+		t.Fatalf("changed\n%s", u.dump())
+	}
+	if u.svc.states[service.SyncServiceName] != "running" || !strings.Contains(u.err.String(), "stop adhibp-pso: access denied") {
+		t.Fatalf("sync left stopped or no message\n%s", u.dump())
 	}
 }

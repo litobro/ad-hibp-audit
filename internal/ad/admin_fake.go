@@ -352,6 +352,27 @@ func (f *FakeAdmin) UpdatePSO(_ context.Context, dn string, s PSOSettings) error
 	return nil
 }
 
+// UpdatePSOSettings replaces only the named attributes of the PSO.
+func (f *FakeAdmin) UpdatePSOSettings(_ context.Context, dn string, s PSOSettings, attrs []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.fail("UpdatePSOSettings"); err != nil {
+		return err
+	}
+	p, ok := f.psos[CanonicalDN(dn)]
+	if !ok {
+		return ErrNotFound
+	}
+	m, err := mergeStageable(p.Settings, s, attrs)
+	if err != nil {
+		return err
+	}
+	p.Settings = m
+	f.changed[p.GUID]++
+	f.AdminCalls = append(f.AdminCalls, "update-pso-settings:"+p.Name)
+	return nil
+}
+
 func (f *FakeAdmin) LinkPSO(_ context.Context, psoDN, groupDN string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -498,7 +519,10 @@ type gmsaExtra struct {
 	spns     []string
 }
 
-var _ ObjectReader = (*FakeAdmin)(nil)
+var (
+	_ ObjectReader      = (*FakeAdmin)(nil)
+	_ PSOSettingsWriter = (*FakeAdmin)(nil)
+)
 
 // SetPSO stores p as the PSO with GUID g (replacing a PSO with that GUID).
 func (f *FakeAdmin) SetPSO(g GUID, p PSOInfo) {
@@ -542,6 +566,10 @@ func (f *FakeAdmin) hiddenAttr(g GUID, attrs ...string) string {
 
 func (f *FakeAdmin) ReadPSOByGUID(ctx context.Context, g GUID) (PSOInfo, error) {
 	f.mu.Lock()
+	if err := f.fail("ReadPSOByGUID"); err != nil {
+		f.mu.Unlock()
+		return PSOInfo{}, err
+	}
 	var found *PSOInfo
 	for _, p := range f.psos {
 		if p.GUID == g {

@@ -24,6 +24,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/hibp"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/schedule"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/syncer"
 	"github.com/litobro/ad-hibp-audit/internal/version"
@@ -62,6 +63,9 @@ type SyncService struct {
 	// Relay, when set, receives the audit service's alert-severity events
 	// (an email-only bus): the audit process sends no email itself.
 	Relay AlertSink
+	// PSORelay, when set, receives adhibp-pso's events (an email and
+	// syslog bus, psoRelayOutputs): adhibp-pso has neither.
+	PSORelay AlertSink
 
 	PickDC      func(ctx context.Context, realm, prefer string, fallbacks []string) (string, error)
 	OpenDir     func(ctx context.Context, server, realm string) (ad.Directory, error)
@@ -84,6 +88,20 @@ type SyncService struct {
 	jobWG   sync.WaitGroup
 	runCtx  context.Context // set by Serve; jobs started over the pipe stop with it
 	auditMu sync.Mutex      // serialises query-then-start of the audit service
+	psoMu   sync.Mutex      // the same for adhibp-pso
+
+	// psoDueLogged is when an unreadable due.json was last logged (once a day).
+	psoDueLogged time.Time
+	// psoAlerted is when each 1803 detail code last alerted (once a day);
+	// psoOldStarted is when adhibp-pso was last started for due times
+	// older than psoDueWindow only (once a day). Guarded by psoMu.
+	psoAlerted    map[string]time.Time
+	psoOldStarted time.Time
+	// psoPoll is how often, and psoWait how long at most, start-pso asks
+	// whether adhibp-pso has stopped (defaultPSOPoll and psoWaitMax when
+	// zero); psoRelayMu serialises the PSO relay.
+	psoPoll, psoWait time.Duration
+	psoRelayMu       sync.Mutex
 
 	mu         sync.Mutex
 	gaps       *int
@@ -151,7 +169,10 @@ func (s *SyncService) Jobs() []Job {
 		{Name: "start-audit", Spec: schedule.Daily(s.Cfg.Schedule.Audit, s.Loc), Window: &w, Run: s.startAuditJob, LastRun: s.lastNightly},
 		{Name: "nightly-watch", Spec: schedule.Hourly(), Run: s.nightlyWatchJob},
 	}
-	if s.Relay != nil {
+	if dom.Policies.Staging {
+		jobs = append(jobs, Job{Name: "start-pso", Spec: schedule.Hourly(), Run: s.startPSOJob})
+	}
+	if s.Relay != nil || dom.Policies.Staging && s.PSORelay != nil {
 		jobs = append(jobs, Job{Name: "relay-alerts", Spec: schedule.Hourly(), Run: s.relayJob})
 	}
 	if e := s.Cfg.Outputs.Email; e != nil && e.Digest == "daily" {
@@ -173,11 +194,31 @@ func (s *SyncService) versions() string {
 	return v
 }
 
-// relayJob sends new alert-severity audit events by email.
+// relayJob sends new alert-severity events of the audit service by email,
+// and the events of the PSO service when staging is on (relayPSO).
 func (s *SyncService) relayJob(ctx context.Context) error {
-	n, err := relayAuditAlerts(ctx, s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
+	var err error
+	if s.Relay != nil {
+		var n int
+		n, err = relayAuditAlerts(ctx, s.Paths.AuditEvents(), s.Paths.RelayCursor(), s.Now(), s.Relay)
+		if n > 0 {
+			s.logf("relay: %d audit alert(s) sent", n)
+		}
+	}
+	return errors.Join(err, s.relayPSO(ctx))
+}
+
+// relayPSO sends adhibp-pso's new events (psoRelay) to PSORelay when
+// staging is on.
+func (s *SyncService) relayPSO(ctx context.Context) error {
+	if !s.Cfg.Domain().Policies.Staging || s.PSORelay == nil {
+		return nil
+	}
+	s.psoRelayMu.Lock()
+	defer s.psoRelayMu.Unlock()
+	n, err := relayAlerts(ctx, s.Paths.PSOEvents(), s.Paths.PSORelayCursor(), s.Now(), s.PSORelay, psoRelay)
 	if n > 0 {
-		s.logf("relay: %d audit alert(s) sent", n)
+		s.logf("relay: %d pso event(s) sent", n)
 	}
 	return err
 }
@@ -338,6 +379,133 @@ func (s *SyncService) startAudit(why string) error {
 	}
 	s.logf("%s: started %s", why, AuditServiceName)
 	return nil
+}
+
+// psoDueWindow is how far back a due time starts adhibp-pso every hour;
+// an older one starts it at most once a day (it records the entry late).
+const psoDueWindow = 25 * time.Hour
+
+// 1803 detail codes: why a due staged change did not start adhibp-pso.
+const (
+	psoDueUnreadable = "due_unreadable"
+	psoQueryFailed   = "query_failed"
+	psoStartFailed   = "start_failed"
+)
+
+// defaultPSOPoll and psoWaitMax: start-pso asks every defaultPSOPoll, for
+// at most psoWaitMax, whether adhibp-pso has stopped, then relays its
+// events (the hourly relay sends whatever comes later).
+const (
+	defaultPSOPoll = 5 * time.Second
+	psoWaitMax     = 10 * time.Minute
+)
+
+// startPSOJob starts adhibp-pso when a staged change is due: every hour
+// for a due.json time in [now-25h, now], and at most once a day when every
+// due time is older (adhibp-pso then records it late, and the CLI import
+// removes it). The service itself handles pause, late and drift, so a
+// pause does not stop the start. A due change that cannot be started
+// raises 1803, at most once a day per cause. Once started, the job waits
+// for adhibp-pso to stop (psoWaitMax at most) and relays its events, so
+// they reach email and syslog within minutes.
+func (s *SyncService) startPSOJob(ctx context.Context) error {
+	started, err := s.startPSO()
+	if !started {
+		return err
+	}
+	s.waitPSO(ctx)
+	if err := s.relayPSO(ctx); err != nil {
+		s.logf("start-pso: relay: %v", err)
+	}
+	return nil
+}
+
+// waitPSO waits until adhibp-pso is no longer running, ctx is done or
+// psoWaitMax has passed.
+func (s *SyncService) waitPSO(ctx context.Context) {
+	poll, wait := s.psoPoll, s.psoWait
+	if poll <= 0 {
+		poll = defaultPSOPoll
+	}
+	if wait <= 0 {
+		wait = psoWaitMax
+	}
+	for start := time.Now(); time.Since(start) < wait; {
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if running, err := s.Starter.Running(PSOServiceName); err != nil || !running {
+			return
+		}
+	}
+	s.logf("start-pso: %s still running after %s; its events are relayed by the hourly relay", PSOServiceName, wait)
+}
+
+// startPSO is startPSOJob's start: it reports whether it started
+// adhibp-pso.
+func (s *SyncService) startPSO() (bool, error) {
+	now := s.Now()
+	s.psoMu.Lock()
+	defer s.psoMu.Unlock()
+	d, err := stage.ReadDue(s.Paths.PSODue())
+	if err != nil {
+		if s.psoDueLogged.IsZero() || now.Sub(s.psoDueLogged) >= 24*time.Hour {
+			s.psoDueLogged = now
+			s.logf("start-pso: due.json unreadable, not started: %v", err)
+		}
+		s.psoAlert(now, psoDueUnreadable)
+		return false, nil
+	}
+	recent, old := false, false
+	for _, t := range d.Due {
+		switch {
+		case t.After(now):
+		case !t.Before(now.Add(-psoDueWindow)):
+			recent = true
+		default:
+			old = true
+		}
+	}
+	if !recent && (!old || !s.psoOldStarted.IsZero() && now.Sub(s.psoOldStarted) < 24*time.Hour) {
+		return false, nil
+	}
+	running, err := s.Starter.Running(PSOServiceName)
+	if err != nil {
+		s.psoAlert(now, psoQueryFailed)
+		return false, fmt.Errorf("query %s: %w", PSOServiceName, err)
+	}
+	if running {
+		return false, fmt.Errorf("%w: pso already running", ErrSkipped)
+	}
+	if err := s.Starter.Start(PSOServiceName); err != nil {
+		if errors.Is(err, ErrAlreadyRunning) {
+			return false, fmt.Errorf("%w: pso already running", ErrSkipped)
+		}
+		s.psoAlert(now, psoStartFailed)
+		return false, fmt.Errorf("start %s: %w", PSOServiceName, err)
+	}
+	if !recent {
+		s.psoOldStarted = now
+	}
+	s.logf("start-pso: started %s", PSOServiceName)
+	return true, nil
+}
+
+// psoAlert raises 1803 with detail unless it was raised in the last 24 h.
+// The caller holds psoMu.
+func (s *SyncService) psoAlert(now time.Time, detail string) {
+	if t, ok := s.psoAlerted[detail]; ok && now.Sub(t) < 24*time.Hour {
+		return
+	}
+	if s.psoAlerted == nil {
+		s.psoAlerted = map[string]time.Time{}
+	}
+	s.psoAlerted[detail] = now
+	emit(s, s.logf, events.EvPSONotStarted, map[string]string{"detail": detail})
 }
 
 // hashesJob downloads a new hash store version (design section 6.2).

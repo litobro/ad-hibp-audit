@@ -15,7 +15,7 @@ import (
 
 func (e *env) desired(t *testing.T) drift.Desired {
 	t.Helper()
-	d, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 7, "cafe01")
+	d, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 7, "cafe01", Options{})
 	if err != nil {
 		t.Fatalf("DesiredState: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestDesiredStateFromConfig(t *testing.T) {
 		}
 		wantSDDL := ""
 		if spec.SDDL != "" {
-			wantSDDL, _ = substituteSIDs(spec.SDDL, syncSID, auditSID)
+			wantSDDL, _ = substituteSIDs(spec.SDDL, syncSID, auditSID, "")
 		}
 		if s.SDDL != wantSDDL {
 			t.Errorf("service %s sddl %q, want %q", s.Name, s.SDDL, wantSDDL)
@@ -170,7 +170,7 @@ func TestDesiredStateFromConfig(t *testing.T) {
 			t.Fatalf("no path %s", p.Path)
 		}
 		w := d.Paths[i]
-		res, _ := substituteSIDs(p.SDDL, syncSID, auditSID)
+		res, _ := substituteSIDs(p.SDDL, syncSID, auditSID, "")
 		if w.SDDL != res || w.Hourly != drift.HourlyReadable(p.SDDL) || strings.Contains(w.SDDL, "{") {
 			t.Errorf("path %+v, want sddl %q", w, res)
 		}
@@ -254,7 +254,7 @@ func TestDesiredStateKeepsRevokeTargets(t *testing.T) {
 // Before apply has created the objects there is no desired state.
 func TestDesiredStateRefusesUncreatedObjects(t *testing.T) {
 	e := newEnv(t)
-	if _, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 1, "x"); err == nil {
+	if _, err := DesiredState(context.Background(), e.cfg, e.ad, e.reg, e.host, 1, "x", Options{}); err == nil {
 		t.Fatal("desired state derived before apply")
 	}
 }

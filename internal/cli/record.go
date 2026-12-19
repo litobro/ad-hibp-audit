@@ -158,7 +158,8 @@ func changesEventLog(p *plan.Plan) bool {
 // desired.json is written for the latest version. It is always rewritten:
 // it is cheap, and an apply that recorded nothing may still have changed
 // what it holds (a moved group, a new build's format).
-func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, version int64) error {
+// opts carries the staged entries and time the apply planned with.
+func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, version int64, opts plan.Options) error {
 	path := plan.DesiredPath(host.Root())
 	if version == 0 {
 		latest, err := reg.LatestVersion()
@@ -167,7 +168,7 @@ func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyReg
 		}
 		version, sha = latest.ID, latest.SHA256
 	}
-	d, err := plan.DesiredState(ctx, cfg, adm, reg, host, version, sha)
+	d, err := plan.DesiredState(ctx, cfg, adm, reg, host, version, sha, opts)
 	if err != nil {
 		return err
 	}
@@ -178,11 +179,11 @@ func (e *env) writeDesired(ctx context.Context, adm ad.Admin, reg *plan.ApplyReg
 // desiredAfterApply writes desired.json once recordApplied has run: when it
 // recorded a version, or found the config identical to the latest one. A
 // failure is reported and returned (exit 1); the changes stay applied.
-func (e *env) desiredAfterApply(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, id int64, recErr error) error {
+func (e *env) desiredAfterApply(ctx context.Context, adm ad.Admin, reg *plan.ApplyRegistry, host plan.Host, cfg *config.Config, sha string, id int64, recErr error, opts plan.Options) error {
 	if id == 0 && recErr != nil {
 		return nil
 	}
-	err := e.writeDesired(ctx, adm, reg, host, cfg, sha, id)
+	err := e.writeDesired(ctx, adm, reg, host, cfg, sha, id, opts)
 	if err != nil {
 		fmt.Fprintf(e.errOut, "desired.json not written: %v; the hourly drift check reports it until the next apply\n", err)
 	}

@@ -44,6 +44,14 @@ var readerTable = map[string]Reader{
 	"domains[].identities.audit.gmsa": ReaderAudit,
 	"domains[].identities.audit.host": ReaderCLI,
 
+	// Staged PSO changes: plan/apply and the PSO service read the PSO
+	// identity. The sync service adds its start-pso job and relays
+	// events\pso only when policies.staging is on at its start, so turning
+	// staging on or off restarts it.
+	"domains[].identities.pso.gmsa": ReaderCLI,
+	"domains[].identities.pso.host": ReaderCLI,
+	"domains[].policies.staging":    ReaderSync,
+
 	// Policies: the PSOs are written to AD by apply; only the audit reads
 	// the rotate group name (service/audit.go).
 	"domains[].policies.baseline.group":             ReaderCLI,

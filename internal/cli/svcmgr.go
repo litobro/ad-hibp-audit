@@ -3,16 +3,21 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
 )
 
+// errNoService is State's error for a service that is not installed.
+var errNoService = errors.New("the service does not exist")
+
 // svcManager is the part of the Service Control Manager that upgrade uses.
 type svcManager interface {
 	// State is "stopped", "running" or "pending" (any start, stop, pause
-	// or continue in progress, or paused).
+	// or continue in progress, or paused); errNoService when name is not
+	// installed.
 	State(name string) (string, error)
 	// Stop stops a service and waits up to 30 s until it is stopped. A
 	// stopped service is left as it is.

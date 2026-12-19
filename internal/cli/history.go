@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -75,6 +76,7 @@ func runHistory(args []string, e *env) int {
 	if len(pos) > 0 || n < 0 {
 		return e.finish("history", usagef("usage: adhibp history [--all] [-n N]"))
 	}
+	e.importOrWarn(context.Background(), &c, "history")
 	rows, baseline, err := e.historyRowsN(&c, all, n)
 	if err != nil {
 		return e.finish("history", err)

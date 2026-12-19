@@ -112,14 +112,19 @@ const (
 	InitDir      Init = "dir"      // a directory
 	InitRandom32 Init = "random32" // a file of 32 bytes from crypto/rand
 	InitNone     Init = "none"     // ACL only; a missing file is left missing
+	InitText     Init = "text"     // a file holding PathSpec.Content
 )
 
 // PathSpec is one folder or file under the state directory.
 type PathSpec struct {
 	Path string `json:"path"`
 	Init Init   `json:"init"`
-	// SDDL is the template: {sync} and {audit} stand for the gMSA SIDs.
+	// SDDL is the template: {sync}, {audit} and {pso} stand for the gMSA
+	// SIDs.
 	SDDL string `json:"sddl"`
+	// Content is what an InitText file is created with; an existing file
+	// is never rewritten.
+	Content string `json:"content,omitempty"`
 	// Note says why the ACL is what it is (shown in the plan).
 	Note string `json:"note,omitempty"`
 	// Contents names service data files in this folder. When apply adopts

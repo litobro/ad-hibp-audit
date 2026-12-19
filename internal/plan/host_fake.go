@@ -103,8 +103,11 @@ func (h *FakeHost) EnsurePath(op PathOp, sddl string) error {
 		return nil
 	case !ok:
 		cur = FakePath{Dir: op.Spec.Init == InitDir}
-		if op.Spec.Init == InitRandom32 {
+		switch op.Spec.Init {
+		case InitRandom32:
 			cur.Generation = 1
+		case InitText:
+			cur.Data = []byte(op.Spec.Content)
 		}
 	default:
 		if err := checkExisting(path, PathInfo{Exists: true, Reparse: cur.Reparse, Owner: cur.owner()}, op.ForceAdopt); err != nil {

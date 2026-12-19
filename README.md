@@ -72,7 +72,8 @@ controls the host, or controls the audit service's gMSA, can do the same.
 | **Sync gMSA** (default `gmsa-hibp-sync`) | Password retrievable by the host's computer account. Write `member` on the shadow (baseline) groups. Start and query status of the `adhibp-audit` service. Default read access elsewhere. |
 | **Audit gMSA** (default `gmsa-hibp-aud`) | Password retrievable by the host's computer account and by itself. *Replicating Directory Changes* and *Replicating Directory Changes All* on the domain head. Write `member` on the rotate group. Write the `pwdLastSet` property and *Reset Password* on user objects in the audit scope's OUs (inherited ACEs): a flag restarts the password clock by writing `pwdLastSet = 0` then `-1` (a lone `-1` on a password that is not expired is ignored), and domain controllers refuse both writes unless the caller also holds *Reset Password* on the user. The audit never sets a password. A `-1` that fails for any reason other than access denied is retried once. If the `-1` is refused, or fails twice, the password is left expired (must change at next sign-in), the account is still flagged, 1107 `unexpire_failed` is raised at severity 7 (before the group add, so a failed add cannot hide it) and the unexpire brake trips for the rest of the run (see below). |
 | **Sync gMSA, additionally** | For the hourly drift check: Read (`GenericRead`) on each managed PSO, and List Contents plus Read Control (`0x20004`, this object only) on the Password Settings Container (`CN=Password Settings Container,CN=System,<domain>`), so the PSOs are visible to it where hardened domains remove the default list access and it can read the container's DACL. These are the only rights release 2 adds; no write right is added. `plan` grants them (the container grant is [DA]) before it revokes anything. |
-| **Services** | `adhibp-sync` and `adhibp-audit`. Both get "Log on as a service" granted locally. `plan` warns if a GPO defines that right, because the GPO overwrites local grants. |
+| **PSO gMSA** (only with `policies.staging`, default `gmsa-hibp-pso`) | Password retrievable by the host's computer account. Read and write-property on exactly the eight stageable attributes of each managed PSO (min length, history, complexity, max age, min age, lockout threshold, duration and observation window): 9 ACEs per PSO (one read, eight write-property). List Contents plus Read Control on the Password Settings Container (one ACE, the same as the sync gMSA's, so it can see the PSOs). Nothing on groups, users, `precedence`, `msDS-PSOAppliesTo` or any other PSO attribute. See "Staged PSO changes". |
+| **Services** | `adhibp-sync` and `adhibp-audit`, and with `policies.staging` `adhibp-pso` (demand start, started by `adhibp-sync`). Each gets "Log on as a service" granted locally. `plan` warns if a GPO defines that right, because the GPO overwrites local grants. |
 
 `apply` also creates the baseline and rotate groups and PSOs, the state
 folders and the admin-only registry. It records every object it created or
@@ -164,13 +165,13 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | Command | What it does |
 |---|---|
 | `init` | Writes the config and checks prerequisites. `init --modify -m <reason>` instead edits the existing config with validated answers (DC choice, shadow OUs, baseline policy numbers, PSO precedences, grace days, audit window ...; group, gMSA and domain names are not offered). It never applies: run `plan` and `apply` next. Flags: `--domain`, `--timezone`, `--include-ou` and `--exclude-ou` (repeatable), `--host`, `--baseline-group`, `--rotate-group`, `--sync-gmsa`, `--audit-gmsa`, `--grace-days`, `--window`, `--audit-time`, `--smtp`, `--mail-from`, `--mail-to`, `--syslog`, `--preset` (only `nist`), `--server`, `--no-checks`, `--force`, `--wizard`. |
-| `plan [-out file]` | Shows what `apply` would change. `--force-adopt` plans to adopt managed paths whose owner is not SYSTEM or Administrators. `--reset-ledger`: see "Ledger files and `--reset-ledger`" below. It also warns how many passwords would expire at once (see "Mass-expiry warnings" below). |
-| `apply [planfile] [--emit-ps1 out.ps1]` | Applies a saved plan, or re-plans if none is given. `--force-adopt` and `--reset-ledger` as for `plan`; a plan made with either must be applied with the same flag. |
+| `plan [-out file] [--include-staged]` | Shows what `apply` would change. Pending staged changes are not part of it (they show as `staged` lines); `--include-staged` plans them as changes now (see "Staged PSO changes"). `--force-adopt` plans to adopt managed paths whose owner is not SYSTEM or Administrators. `--reset-ledger`: see "Ledger files and `--reset-ledger`" below. It also warns how many passwords would expire at once (see "Mass-expiry warnings" below). |
+| `apply [planfile] [--emit-ps1 out.ps1] [--include-staged]` | Applies a saved plan, or re-plans if none is given. `--include-staged` applies the pending staged changes now, as the config says, and cancels those entries (1900 `stage_cancel`); a plan made with it must be applied with it, and it cannot be combined with `--emit-ps1`. `--force-adopt` and `--reset-ledger` as for `plan`; a plan made with either must be applied with the same flag. |
 | `import-v1 --host <PC$> task.xml ...` | See "Coming from v1". Also `--out` and `--force`. |
 | `status [user]` | Live state from the sync service's status pipe: mode, flagged count, coverage gaps, store version, count and age, last nightly audit, each job's next and last run. With a user: flagged or not, deadline, offences, whether the password changed since, and whether the password is expired (`pwdLastSet = 0`, must change at next sign-in). |
 | `enforce on\|off\|auto` | Sets the ledger's mode to `enforced`, `report-only` or `auto` (events 1910 and 1900). The sync follows at its next run: dry in `report-only`, writing in `auto` and `enforced`. In every mode the audit still releases flagged users who now have a clean password (removes them from the rotate group and closes the flag) on complete runs. If `enforce` cannot refresh `snapshot.json` it exits 1: after `off` it first removes the snapshot (a missing snapshot means a dry sync), and exits 1 only if that fails too, telling you to stop the sync service; after `on` or `auto` the sync stays dry until the next audit run. Fix the cause and run the same command again. |
 | `exception add <user> --owner --reason --expires <date\|90d>` | Exempts an account from enforcement (it is still reported). At most 365 days. `exception extend <user> --expires <date\|90d> -m <reason>` renews one (same owner and reason), `exception list` and `exception remove <user> -m <reason>` too. Expired exceptions lapse by themselves. |
-| `pause <duration> -m <reason>` | Stops the nightly pipeline from writing to AD for at most 7 days (`90m`, `36h`, `2d`). See "Pausing". Exit 0 on success, 2 on a usage error (bad or too long duration, a missing reason, a reason with control characters such as a newline). |
+| `pause <duration> -m <reason>` | Stops the nightly pipeline from writing to AD, and `adhibp-pso` from applying staged changes, for at most 7 days (`90m`, `36h`, `2d`). See "Pausing". Exit 0 on success, 2 on a usage error (bad or too long duration, a missing reason, a reason with control characters such as a newline). |
 | `resume -m <reason>` | Ends the pause now. Refuses with "not paused" when there is none or it has already ended. |
 | `ui` | The full-screen dashboard. See "Dashboard". Needs an interactive console. |
 | `unflag <user>` | Removes the account from the rotate group and records it in the ledger. If the password is expired (`pwdLastSet = 0`, for example after `unexpire_failed`), it says so: unflag does not undo that, and the user must change the password at next sign-in. |
@@ -187,6 +188,9 @@ Common flags: `--root` (state directory, default `C:\ProgramData\adhibp`),
 | `drift` | Compares live state with the last applied version and lists the differences (see "Drift detection"). Exit 0 none, 1 differences, 2 usage error, 3 only check errors (rows it could not read or derive), 4 it could not run (no applied version, no directory). |
 | `drift revert -m <reason> [--yes]` | Plans the last applied version against live state, shows the plan and the current differences, asks to confirm and applies, fixing only what drifted. Records a new version of kind `drift_revert`. |
 | `drift adopt <object> <attribute>... \| all -m <reason> [--yes] [--discard-edits]` | Writes the live values of the named drifted PSO settings into the config and applies that as a new version of kind `drift_adopt`. |
+| `stage --at <time> [--allow-weaken] -m <reason>` | Needs `policies.staging: true`. Stages the PSO setting changes in the config for `adhibp-pso` to apply at `<time>` instead of applying them now: only the eight stageable settings (min length, history, complexity, max and min age, lockout threshold, duration and window). `<time>` is RFC 3339 (`2027-01-12T06:00:00-07:00`) or `YYYY-MM-DD HH:MM` in the host's time zone; it must be in the future and at most 180 days ahead, and a local time a daylight saving change skips is refused. The due time is stored and printed in UTC; the change applies at the first hourly sync tick at or after it, and the command notes this when the time is not on the hour. A rotate PSO that inherits the change is staged too. Refused (exit 2): a config that differs from the latest applied version in any key but those eight settings (a schedule, output or audit edit ...: "apply the other edits first (adhibp apply), then stage"); any other pending change in the plan (a group, OU, `precedence`, `applies_to` ...: apply it normally first, then stage); a weakening change without `--allow-weaken` (the weakening settings are marked `weakens` and event 1802 is raised); and a config value that differs from the value an already pending entry sets ("cancel it first"). Exit 0 staged, 1 an error. See "Staged PSO changes". |
+| `stage list` | Lists the pending staged changes: id, due time (local and UTC), each PSO setting old → new, whether it weakens, caller and reason. |
+| `stage cancel <id> -m <reason>` | Removes a pending staged change (event 1900 `stage_cancel`) and rewrites `desired.json` without it. The edit to `adhibp.yaml` stays: the settings it holds are then planned as ordinary changes. An unknown id exits 1, and so does an entry already due while `adhibp-pso` is running (it may be applying it: retry once it has stopped). |
 | `version` | Prints the version, commit and build date. |
 | `upgrade <new.exe> -m <reason> [--yes] [--now] [--allow-dev] [--allow-downgrade]` | Replaces the installed `adhibp.exe` with a new build. Checks the new build's version and shows both versions and the new file's SHA-256, waits for a running audit (`--now` stops it and the run is marked partial), stops the services, snapshots the state to `admin\upgrade-<old version>\`, keeps the old exe as `adhibp.exe.prev`, starts `adhibp-sync` and waits up to 60 s for it to report the new version. If anything fails after the services stop, the old exe and snapshot are put back and the old version is started (event 1931). An unstamped `dev` build is refused without `--allow-dev`; an older build without `--allow-downgrade`. An installed build whose version does not parse is treated as `unknown` (with a warning) and also needs `--allow-downgrade`, since the new build may be older. Run it with the new build (`.\adhibp-new.exe upgrade .\adhibp-new.exe -m ...`): it finds the install from the service, and a build up to v2.3.0 cannot read the reply of a newer service whose status has new fields, so run by the installed build it waits 60 s and rolls back (1931 `no_answer`). |
 | `upgrade --rollback -m <reason> [--restore-snapshot] [--yes] [--now]` | Swaps `adhibp.exe.prev` back in (the build it replaces becomes the new `.prev`), once no database (`apply.db`, `state.db`, `audit.db`) is at a higher schema than its copy in the snapshot taken before the upgrade from that build (`admin\upgrade-<previous version>\`) and the previous build's `plan` accepts the current state. If either fails because of a newer database schema or config keys, the command refuses and names the reason; `--restore-snapshot` then also puts back the snapshot taken before the upgrade, after listing the config versions and ledger changes that are lost. The state it replaces is kept in `admin\rollback-<installed version>\`. A `plan` failure for any other reason (the directory unreachable, say) is shown with its first line: fix it and retry. Rolling back to a build from before config history always needs `--restore-snapshot`: its `apply.db` has no history tables, the new build adds them, and the old build refuses a schema newer than its own. It also recovers an install whose exe is missing while `.prev` exists. |
@@ -601,6 +605,8 @@ while it scans stops its writes (its 1001 carries `paused=true`); one that has
 already started writing finishes. Resuming never unpauses a run that started
 paused. `pause` says so.
 
+`adhibp-pso` honours the pause too: it writes nothing while paused (see "Staged PSO changes"). `pause` and `resume` write `state\pso\pause.json`, the file `adhibp-pso` reads (it cannot read `audit.db`), when `state\pso` exists (`policies.staging`); a failed write is a warning, and an unreadable `pause.json` holds staged changes (`adhibp-pso` fails closed).
+
 What continues: the hash refresh, the reports, the status pipe, drift checks,
 the heartbeat and the email digest. `adhibp status` leads with `PAUSED until ... (since ...) by <caller>: <reason>`.
 The dashboard header shows a bare `PAUSED`, and its Dashboard tab a line
@@ -620,6 +626,186 @@ pause that runs out stops affecting the sync at its end time, but nothing
 records that until the **next audit run**, which clears it and raises 1921
 `detail=expired`. `resume` after the end time answers "not paused: the pause
 ended at ...".
+
+## Staged PSO changes
+
+A change to a password policy normally applies the moment you run `apply`.
+With staging you instead record the change now and let a small service apply
+it at a time you choose, for example 06:00 on a Monday after a change notice
+went out. Staging covers only the eight PSO settings a policy change usually
+touches: minimum length, history, complexity, maximum and minimum age, and
+the lockout threshold, duration and observation window. It is off by default.
+
+**Turning it on.** Add to the domain config, then `plan` and `apply`:
+
+```yaml
+policies:
+  staging: true
+identities:
+  pso:
+    gmsa: gmsa-hibp-pso
+    host: HOST01$
+```
+
+The PSO gMSA must differ from the sync and audit gMSAs and obeys the same
+15-character limit. `plan` shows the gMSA, its "Log on as a service" right,
+the `adhibp-pso` service (demand start), the folders and files below and the
+ACEs; `apply` creates them and `plan` then says "No changes". The PSO gMSA
+gets, on each managed PSO, read plus write-property on exactly the eight
+attributes (9 ACEs per PSO), and List Contents plus Read Control on the
+Password Settings Container (one ACE, the same grant the sync gMSA has, so it
+can see the PSOs on hardened domains). The container ACE is [DA]. It can write
+no other attribute of a PSO (`precedence`, `msDS-PSOAppliesTo` and the rest
+are out of its reach), nothing on groups or users, and it reads nothing the
+sync gMSA can write.
+
+**Staging a change.** Edit the PSO settings in `adhibp.yaml` as usual, then
+stage instead of applying:
+
+```powershell
+adhibp plan                      # shows the edit as "update pso ..."
+adhibp stage --at "2027-01-12 06:00" --allow-weaken -m "change 4711: relax history"
+adhibp stage list
+adhibp plan                      # "staged" lines, and "No changes"
+```
+
+`stage` shows each setting it stages (`old → new`, `weakens` when the change
+lowers the policy) and prints the due time in UTC and local. `--at` is RFC
+3339 (`2027-01-12T06:00:00-07:00`) or `YYYY-MM-DD HH:MM` in the host's time
+zone; it must be in the future and at most 180 days ahead, and a local time
+that daylight saving skips is refused. `adhibp-pso` is started by the sync's
+hourly tick, so a time that is not on the hour applies at the first tick at or
+after it, and `stage` says so. When the baseline change is inherited by the
+rotate PSO, the rotate PSO is staged in the same entry.
+
+`stage` refuses, with exit 2 and nothing written:
+
+- a config that differs from the latest applied version in a key other than
+  the eight stageable settings (`adhibp diff` shows them): apply the other
+  edits first (`adhibp apply`), then stage. The version the import records
+  holds the whole file, so an unapplied edit would otherwise be recorded as
+  applied;
+- a plan that holds anything besides PSO setting changes (a group, an OU, a
+  `precedence` or `applies_to` change ...): apply that normally first, then
+  stage;
+- a change that weakens the policy (lower minimum length or history, complexity
+  turned off, a longer maximum age or none, a shorter minimum age, shorter observation window, a higher lockout threshold
+  or none, a shorter lockout duration) without `--allow-weaken`; with the flag it
+  raises event 1802 at severity 7;
+- a config value that differs from what an already pending entry sets for that
+  PSO: cancel that entry first (`stage cancel <id> -m <reason>`).
+
+**While a change is pending.** It is not desired yet. `stage` (and `stage
+cancel`) rewrite `desired.json` for the latest version with the pending
+entries, so no `apply` is needed between staging and the due time. `plan` shows `staged`
+lines (`staged  pso baseline  history 24 → 15 for 2027-01-12 06:00 MST (id)`)
+and plans no change for those settings, so `apply` leaves them alone; the
+config says the new value, the PSO still holds the old one, and drift accepts
+the old value before the due time and either value after it (the hourly drift
+job raises no 1400). `plan` warns about a YAML edit to a staged setting that
+no longer matches the entry (cancel and re-stage to change it) and about an
+entry made for a PSO that has since been deleted and recreated (a different
+objectGUID: the entry is ignored and `adhibp-pso` will refuse it). To apply a
+pending change now, `plan --include-staged` and `apply --include-staged -m
+<reason>` apply it as the config says and cancel the entry (1900
+`stage_cancel`); this cannot be combined with `--emit-ps1`.
+
+**What `adhibp-pso` does.** The sync's hourly `start-pso` job starts it every
+hour while a due time in `due.json` is at most 25 hours old, and once a day
+while only older ones remain (it then records them `late`). The job exists only
+when `policies.staging` was on when `adhibp-sync` started; an `apply` that turns
+staging on or off restarts the sync, and `adhibp status` then lists
+`start-pso`. When `due.json` cannot be read or `adhibp-pso` cannot be queried or
+started, the sync raises 1803 (severity 7, at most once a day per cause:
+`detail` = `due_unreadable`, `query_failed` or `start_failed`). Once it has
+started `adhibp-pso`, the job waits for it to stop (10 minutes at most) and
+relays its events at once. It runs as the PSO gMSA, handles
+each due entry without a final result in due order, and exits. For each entry
+it reads every PSO of the entry by objectGUID and writes only when each holds
+exactly the values the entry expects; it then writes the eight attributes and
+reads each PSO back. It writes nothing unless it can open `results.jsonl` for
+append first, so a write is never left without its result. Outcomes, recorded in `results.jsonl` and as an event:
+
+| Outcome | Event | Meaning |
+|---|---|---|
+| `applied` | 1800, one per PSO (severity 5; 7 for a weakening change) | Written and read back. `before` and `after` carry the values. Also when every PSO already holds every new value (an earlier run wrote them but could not record the result): nothing is written, the result's detail is `already applied` and 1800 carries `detail=already_applied`. |
+| `drifted` | 1801 `detail=drifted` | A PSO no longer holds the expected values (hand edit, recreated PSO, or an unreadable PSO: the read error is in the result's detail). Nothing is written. |
+| `paused` | 1801 `detail=paused` | `pause` is active, or `pause.json` is unreadable (fail closed). Nothing is written; once, not every start. After `resume` the entry applies at the next start, provided it is still within 24 hours of its due time. |
+| `write_failed` | 1801 `detail=write_failed` | A write or the read-back failed. The first failure stops the entry: no later PSO is written, and nothing is rolled back. |
+| `late` | 1801 `detail=late` | The entry is more than 24 hours past its due time (service down, or a long pause). Not applied, so a weakening never lands unexpectedly. Raised at the first start after that: within the next day, since `start-pso` keeps starting `adhibp-pso` once a day for old due times. If `adhibp-pso` cannot be started at all, 1803 is raised instead, and `plan`, `apply` and `stage list` warn "staged change <id> was due <time> and has no result: check adhibp-pso, then cancel or re-stage". |
+
+`drifted`, `write_failed` and `late` are final: there are no retries, and the
+next import (below) removes the entry. Re-stage if the change is still
+wanted. `adhibp-pso` writes its events to the Event Log and to
+`events\pso\`; it has no email or syslog output of its own. The sync relays
+from `events\pso\` to its email and syslog outputs (only 1800, 1801 and 1310,
+whatever else that folder holds, since the PSO gMSA writes it): right after
+each `start-pso` run and in the hourly relay. Syslog gets every one; email
+applies `outputs.email.alerts` (1801 is severity 7, so it is emailed). `adhibp-pso` does not read
+`snapshot.json` or any file the sync gMSA can write.
+
+**Importing the result.** `adhibp-pso` cannot write `apply.db` or
+`staged.json`, so the CLI imports `results.jsonl` the next time it runs `plan`,
+`apply`, `history` or any `stage` command (it connects to AD only when
+something is final):
+
+- `applied`: the live PSOs are read back first. If they hold the values, a
+  config version of kind `staged_pso` is recorded: the `adhibp.yaml` as it was
+  staged when the file is unchanged since, else the latest version's config
+  with the change's new values written in, as `drift adopt` writes them (for
+  example after a `rollback` or `drift adopt --discard-edits` while the change
+  was pending). When `adhibp.yaml` is that latest version with no edits of its
+  own it is updated the same way (the previous file in `adhibp.yaml.bak`), so
+  `plan` does not propose reverting the change. Only when the values cannot be
+  written without changing another setting is the latest version's config
+  recorded as is, with a warning: drift reports the staged value until you
+  run `apply`. If they do not, an admin action `staged_unverified` is recorded
+  and no config version; check the PSO and run `plan`.
+- `drifted`, `write_failed` or `late`: an admin action `staged_<outcome>`
+  (visible in `history --all`; no 1900, since `adhibp-pso` raised 1801).
+- Every imported entry leaves `staged.json` and `due.json`, and
+  `desired.json` is rewritten without it.
+- An entry more than 24 hours past due with no final result is not imported;
+  the warning "staged change <id> was due <time> and has no result: check
+  adhibp-pso, then cancel or re-stage" is printed each time.
+
+`results.jsonl` is written by the PSO gMSA and the CLI treats it as untrusted.
+An unknown outcome, a final result dated before the entry was due, or one dated
+in the future is ignored with a warning on every run until it is resolved
+(cancel the entry); treat that warning as an alarm, since it means something
+wrote that file other than `adhibp-pso`.
+
+**Pausing.** `pause` and `resume` write `state\pso\pause.json`, which
+`adhibp-pso` reads. While paused it applies nothing (outcome `paused`).
+
+**Turning staging off.** Set `policies.staging: false` (and remove
+`identities.pso`), then `plan` and `apply`. `plan` revokes the PSO gMSA's ACEs,
+but only those of a gMSA that `adhibp` created and whose objectGUID still
+matches the one it recorded, and warns that the `adhibp-pso` service, its "Log
+on as a service" right, the gMSA and the folders `state\pso`, `events\pso` and
+`logs\pso` remain: stop and delete the service (`sc.exe stop adhibp-pso`,
+`sc.exe delete adhibp-pso`) and remove the rest by hand (`uninstall --plan`
+lists them). `plan` also warns when `staged.json` still holds entries: they
+will not be applied; re-enable staging and `stage cancel` them, or delete the
+file.
+
+**Files.** All are created by `apply` with valid empty contents, because the
+PSO gMSA cannot create files; `results.jsonl` is never overwritten.
+
+| Path | Contents and access |
+|---|---|
+| `state\pso\` | SYSTEM and Administrators full control; the PSO gMSA lists it; the sync gMSA traverses it (it reads `due.json` alone). |
+| `state\pso\staged.json` | The pending entries. Administrators write; the PSO gMSA reads. |
+| `state\pso\due.json` | The due times only. Administrators write; the sync gMSA reads. |
+| `state\pso\pause.json` | The pause end time. Administrators write; the PSO gMSA reads. |
+| `state\pso\results.jsonl` | One line per outcome. The PSO gMSA reads and appends (never writes in place); SYSTEM and Administrators read. |
+| `events\pso\` | `adhibp-pso`'s events as JSON lines. The PSO gMSA writes; the sync gMSA and Administrators read. |
+| `logs\pso\` | The service's diagnostic log. The PSO gMSA writes; Administrators read. |
+| `state\sync\relay-pso.cursor` | How far the sync has relayed `events\pso` (email and syslog; syslog spool in `spool\sync\pso`). Written by the sync gMSA. |
+
+The PSO gMSA also reads `adhibp.yaml` and traverses the root, `state`,
+`events` and `logs`. It has no access to `snapshot.json`, `state\sync` or
+`state\audit`.
 
 ## Dashboard
 
@@ -716,6 +902,10 @@ stays at 6; `store_aging` catches one that keeps failing.
 | 1400 / 1401 / 1402 | Drift detected / drift cleared / drift check failed | 7 / 1 / 6 |
 | 1600 / 1601 | Sync summary / sync aborted by a safety limit | 1 / 7 |
 | 1700 | Heartbeat (hourly) | 0 |
+| 1800 | Staged PSO change applied by `adhibp-pso`, one per PSO (`id`, `pso`, `weaken`, `before`, `after`; `detail=already_applied` when an earlier run wrote the values) | 5 (7 for a weakening change) |
+| 1801 | Staged PSO change not applied (`id`, `detail` = `drifted`, `paused`, `write_failed` or `late`; `pso` and `settings` where known) | 7 |
+| 1802 | Weakening PSO change staged (`id`, `settings`, `due`, `caller`) | 7 |
+| 1803 | Staged PSO change service not started by the sync (`detail` = `due_unreadable`, `query_failed` or `start_failed`; at most once a day per cause) | 7 |
 | 1900 | Admin action from the CLI or pipe | 3 |
 | 1910 | Enforcement mode changed (from, to, caller) | 5 |
 | 1920 | Paused (`until`, `since`, `reason`, `caller`, `via`) | 5 |
@@ -725,7 +915,7 @@ stays at 6; `store_aging` catches one that keeps failing.
 | 1931 | Upgrade rolled back (automatic after a failed upgrade, or `upgrade --rollback`) | 7 |
 
 **1900 fields.** `caller` (the identity that ran the command), `action` (a
-fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`, `pause`, `resume`, `exception_extend`), `via` (`cli`, or `ui` for an action started from the dashboard), `reason` (your `-m`
+fixed code such as `apply`, `enforce_on`, `run_audit`, `reset_ledger`, `pause`, `resume`, `exception_extend`, `stage`, `stage_cancel`), `via` (`cli`, or `ui` for an action started from the dashboard), `reason` (your `-m`
 text), and where relevant `user` (the target account), `outcome` (`partial` or
 `failed`) and `detail` (a short code, such as `outside_window`). The `user`
 field follows `outputs.account_names`, so it is hashed or dropped when those
@@ -843,6 +1033,24 @@ from their next start. Drift checks the channels only after the next `apply`
 hand leaves its `.evtx` file locked by the Event Log service until the next
 reboot; it is not deleted.
 
+## Upgrading from v2.3.x
+
+- `upgrade` stops `adhibp-pso` (when it exists) with the other services and
+  does not start it again: the sync starts it when a staged change is due.
+- Staging is opt-in. Until you set `policies.staging: true` and
+  `identities.pso`, nothing changes. Then `plan` and `apply` as in "Staged PSO
+  changes".
+- No database schema changes: the databases keep their schemas (`audit.db` stays at 7) and `apply.db` gains
+  only rows (config versions of kind `staged_pso`, admin actions
+  `staged_<outcome>`).
+- **Rollback to v2.3.1 is exe-only** (`upgrade --rollback`, no
+  `--restore-snapshot`), provided staging is gone first: remove
+  `policies.staging` and `identities.pso` from the YAML (v2.3.1 rejects them as
+  unknown keys), then `plan` and `apply`, which revokes the PSO gMSA's ACEs. Then
+  stop and delete the `adhibp-pso` service by hand as the plan's warning says.
+  Cancel or let finish any staged change first: v2.3.1 does not know
+  `staged.json`.
+
 ## Upgrading from v2.2.x
 
 - Run `adhibp apply -m "upgrade"` after `upgrade`: it creates the Event Log
@@ -876,6 +1084,8 @@ Under `C:\ProgramData\adhibp\`:
 | `state\audit\snapshot.json` | Mode, open flags and last nightly, published by the audit (and by `enforce`) for the sync, which reads nothing else in that folder. |
 | `state\audit\override.json` | One-shot permission for `run audit --outside-window`. |
 | `state\names.key` | Reserved for hashed account names (not selectable yet). |
+| `state\pso\` | With `policies.staging`: `staged.json` (pending changes), `due.json` (their due times), `pause.json` (the pause end `adhibp-pso` honours) and `results.jsonl` (what `adhibp-pso` did, untrusted by the CLI). ACLs and access are listed under "Staged PSO changes". |
+| `events\pso\`, `logs\pso\` | With `policies.staging`: `adhibp-pso`'s events (relayed by the sync, cursor `state\sync\relay-pso.cursor`) and its diagnostic log. |
 | `state\desired.json` | The values drift compares against, by objectGUID, for the last applied version (version id and config hash included). Written atomically by `apply`, `drift revert` and `drift adopt`. Administrators write, the sync gMSA reads. It is trusted for nothing but the hourly comparison; `adhibp drift` derives its own from `apply.db`. |
 | `state\sync\drift.json` | The open drift findings and the 1402 alert times (sync only). |
 | `admin\apply.db` | What `apply` created or adopted, for `plan` and `uninstall --plan`. Administrators and SYSTEM only. If it is lost, `plan` re-adopts the ledger files that pass the trust checks (see `--reset-ledger`). |

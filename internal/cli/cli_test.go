@@ -74,7 +74,7 @@ func newHarness(t *testing.T) *harness {
 		openAdmin: func(context.Context, string, string) (ad.Admin, error) {
 			return h.adm, nil
 		},
-		newHost: func(string) (plan.Host, error) { return h.host, nil },
+		newHost: func(string) (plan.Host, error) { return psoDiskHost{h.host, h.paths().PSODir()}, nil },
 		readDesired: func(path string) (drift.Desired, error) {
 			fp, ok := h.host.Paths[path]
 			if !ok {
@@ -119,6 +119,27 @@ func newHarness(t *testing.T) *harness {
 }
 
 // run executes fn with fresh output buffers.
+// psoDiskHost is the fake host that also writes the files of state\pso to
+// disk when that folder exists there: the CLI and adhibp-pso read them from
+// disk.
+type psoDiskHost struct {
+	*plan.FakeHost
+	dir string
+}
+
+func (h psoDiskHost) WriteFileAtomic(path, sddl string, b []byte) error {
+	if err := h.FakeHost.WriteFileAtomic(path, sddl, b); err != nil {
+		return err
+	}
+	if filepath.Dir(path) != h.dir {
+		return nil
+	}
+	if _, err := os.Stat(h.dir); err != nil {
+		return nil
+	}
+	return os.WriteFile(path, b, 0o600)
+}
+
 func (h *harness) reset() { h.out.Reset(); h.err.Reset(); h.events = nil }
 
 func (h *harness) ids() []int {

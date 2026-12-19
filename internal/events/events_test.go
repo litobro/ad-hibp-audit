@@ -64,7 +64,7 @@ func TestSyslogSeverity(t *testing.T) {
 
 func TestSeverityTable(t *testing.T) {
 	want := map[int]int{1000: 1, 1001: 1, 1100: 5, 1101: 1, 1102: 9, 1103: 5, 1104: 5, 1105: 5, 1106: 6, 1107: 7,
-		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1400: 7, 1401: 1, 1402: 6, 1600: 1, 1601: 7, 1700: 0, 1900: 3, 1910: 5, 1920: 5, 1921: 3, 1922: 7, 1930: 3, 1931: 7}
+		1200: 8, 1300: 6, 1301: 6, 1302: 6, 1303: 7, 1304: 6, 1305: 7, 1310: 8, 1400: 7, 1401: 1, 1402: 6, 1600: 1, 1601: 7, 1700: 0, 1800: 5, 1801: 7, 1802: 7, 1803: 7, 1900: 3, 1910: 5, 1920: 5, 1921: 3, 1922: 7, 1930: 3, 1931: 7}
 	if len(want) != len(table) {
 		t.Errorf("table has %d ids, want %d", len(table), len(want))
 	}
@@ -285,5 +285,21 @@ func TestEventsPauseFieldsSurviveHashedNames(t *testing.T) {
 	}
 	if _, err := New(EvStillPaused, nil); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestStagedEventsKeepSafeFields(t *testing.T) {
+	for _, id := range []int{EvStagedApplied, EvStagedNotApplied, EvWeakenStaged} {
+		e := mk(t, id, map[string]string{"id": "s20270101T000000-abcd", "pso": "PSO-Baseline", "before": "12", "after": "15",
+			"weaken": "false", "settings": "min_length", "due": "2027-01-01T00:00:00Z", "detail": "late", "dn": "CN=x"})
+		out := ApplyNames(e, "none", nil)
+		for _, k := range []string{"id", "pso", "before", "after", "weaken", "settings", "due", "detail"} {
+			if out.Fields[k] != e.Fields[k] {
+				t.Errorf("%d: field %s dropped", id, k)
+			}
+		}
+		if _, ok := out.Fields["dn"]; ok {
+			t.Errorf("%d: dn kept", id)
+		}
 	}
 }

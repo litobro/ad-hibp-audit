@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 )
@@ -48,7 +49,13 @@ const (
 // finding. Host rows are skipped when h is nil. adminRows selects the rows
 // only an administrator can read (host rows; every AD row is hourly).
 func Compare(ctx context.Context, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
-	c := &comparer{ctx: ctx, want: want, r: r, found: map[string]Finding{},
+	return CompareAt(ctx, time.Now(), want, r, h, adminRows)
+}
+
+// CompareAt is Compare with now as the time staged values are judged
+// against (PSOWant.Staged: accepted once due).
+func CompareAt(ctx context.Context, now time.Time, want Desired, r ad.ObjectReader, h HostReader, adminRows bool) ([]Finding, []CheckError) {
+	c := &comparer{ctx: ctx, now: now, want: want, r: r, found: map[string]Finding{},
 		missing: map[ad.GUID]bool{}, seen: map[ad.GUID]bool{}, sds: map[ad.GUID]sdResult{}, invisible: map[ad.GUID]bool{},
 		wantedAny: map[string]map[ad.GUID]bool{}}
 	for _, t := range want.Targets {
@@ -82,6 +89,7 @@ type sdResult struct {
 
 type comparer struct {
 	ctx     context.Context
+	now     time.Time // staged values are accepted once due (PSOWant.Staged)
 	want    Desired
 	r       ad.ObjectReader
 	found   map[string]Finding
@@ -264,7 +272,7 @@ func (c *comparer) pso(w PSOWant) {
 			c.errs = append(c.errs, CheckError{Row: "pso " + w.Name + " " + f, Detail: "unknown field"})
 			continue
 		}
-		if lv, _ := psoValue(f, p.Settings); lv != wv {
+		if lv, _ := psoValue(f, p.Settings); lv != wv && !c.stagedDue(w, f, p.Settings) {
 			c.add(Finding{Object: w.Name, Attribute: f, Expected: FormatPSOValue(f, w.Settings),
 				Found: FormatPSOValue(f, p.Settings), Kind: "pso", Adoptable: true})
 		}
@@ -303,6 +311,18 @@ func (c *comparer) pso(w PSOWant) {
 		c.add(Finding{Object: w.Name, Attribute: "applies_to", Expected: list(expected, "; "),
 			Found: list(found, "; "), Kind: "pso"})
 	}
+}
+
+// stagedDue reports whether live holds the value a staged change of w sets
+// for field f whose due time has passed: the PSO service may have written
+// it before apply records it (before due, the old value alone is desired).
+func (c *comparer) stagedDue(w PSOWant, f string, live ad.PSOSettings) bool {
+	for _, s := range w.Staged {
+		if s.Attr == f && !s.Due.After(c.now) && FormatPSOValue(f, live) == s.Value {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *comparer) group(w GroupWant) {
@@ -399,19 +419,20 @@ func unparsed(e ad.ACE) string {
 }
 
 func (c *comparer) guardHole(e ad.ACE) string {
-	_, found := GuardHole(e, c.want.SyncSID, c.want.AuditSID, c.want.DomainAdminsSID)
+	_, found := GuardHole(e, c.want.SyncSID, c.want.AuditSID, c.want.PSOSID, c.want.DomainAdminsSID)
 	return found
 }
 
 // GuardHole reports whether e is an explicit ACE that lets a non-tier-0
-// trustee other than the adhibp identities (syncSID, auditSID) change a
-// managed group's membership, DACL or owner, and returns its display.
+// trustee other than the adhibp identities (syncSID, auditSID, psoSID; an
+// empty SID matches nothing) change a managed group's membership, DACL or
+// owner, and returns its display.
 // Inherited ACEs (domain-wide delegations) and inherit-only ACEs (they
 // grant nothing on the group itself) are ignored. An ACE this package
 // cannot decode (callback types, application data) fails closed: its
 // trustee cannot be ruled out. plan uses it for its guard warnings and
 // changes.
-func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, string) {
+func GuardHole(e ad.ACE, syncSID, auditSID, psoSID, domainAdminsSID string) (bool, string) {
 	if e.Flags&(ad.AceInherited|ad.AceInheritOnly) != 0 {
 		return false, ""
 	}
@@ -421,7 +442,7 @@ func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, strin
 	if e.Type != ad.AceAccessAllowed && e.Type != ad.AceAccessAllowedObject {
 		return false, ""
 	}
-	if IsPrivileged(e.SID, domainAdminsSID) || isSID(e.SID, syncSID) || isSID(e.SID, auditSID) {
+	if IsPrivileged(e.SID, domainAdminsSID) || isSID(e.SID, syncSID) || isSID(e.SID, auditSID) || isSID(e.SID, psoSID) {
 		return false, ""
 	}
 	if e.Mask&(ad.RightWriteDAC|ad.RightWriteOwner|ad.RightGenericAll|ad.RightGenericWrite) != 0 {
@@ -439,7 +460,7 @@ func GuardHole(e ad.ACE, syncSID, auditSID, domainAdminsSID string) (bool, strin
 func isSID(sid, want string) bool { return want != "" && strings.EqualFold(sid, want) }
 
 func (c *comparer) isAdhibp(sid string) bool {
-	return isSID(sid, c.want.SyncSID) || isSID(sid, c.want.AuditSID)
+	return isSID(sid, c.want.SyncSID) || isSID(sid, c.want.AuditSID) || isSID(sid, c.want.PSOSID)
 }
 
 // wantedElsewhere reports whether the inheritable ACE key is wanted on a

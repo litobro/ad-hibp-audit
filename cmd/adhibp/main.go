@@ -34,6 +34,7 @@ var commands = map[string]subcommand{
 	"run":       cli.Run,
 	"secrets":   cli.Secrets,
 	"service":   service.Main,
+	"stage":     cli.Stage,
 	"status":    cli.Status,
 	"sync":      cli.Sync,
 	"test":      cli.Test,

@@ -41,8 +41,16 @@ const (
 	EvSyncSummary   = 1600
 	EvSyncAborted   = 1601
 	EvHeartbeat     = 1700
-	EvAdminAction   = 1900
-	EvEnforceMode   = 1910
+	// Staged PSO changes (design R4 10): applied (severity 7 when it
+	// weakens; the service sets it), not applied (drifted, paused,
+	// write_failed or late), a weakening change staged, and adhibp-pso
+	// not started by the sync for a due change.
+	EvStagedApplied    = 1800
+	EvStagedNotApplied = 1801
+	EvWeakenStaged     = 1802
+	EvPSONotStarted    = 1803
+	EvAdminAction      = 1900
+	EvEnforceMode      = 1910
 	// Pause (design R3): an operator pause of the nightly pipeline, its
 	// end (manual resume or expiry) and a pause still in force at a run.
 	EvPaused      = 1920
@@ -83,6 +91,10 @@ var table = map[int]def{
 	EvSyncSummary:       {"Sync summary", 1},
 	EvSyncAborted:       {"Sync aborted by safety limit", 7},
 	EvHeartbeat:         {"Heartbeat", 0},
+	EvStagedApplied:     {"Staged PSO change applied", 5},
+	EvStagedNotApplied:  {"Staged PSO change not applied", 7},
+	EvWeakenStaged:      {"Weakening PSO change staged", 7},
+	EvPSONotStarted:     {"Staged PSO change service not started", 7},
 	EvAdminAction:       {"Admin action", 3},
 	EvEnforceMode:       {"Enforcement mode changed", 5},
 	EvPaused:            {"Paused", 5},
@@ -209,4 +221,8 @@ var safeFields = map[string]bool{
 	// Pause (1920-1922): RFC 3339 times and the console or CLI origin.
 	"until": true, "since": true, "via": true, "paused": true,
 	"object": true, "attribute": true, "change": true, "kind": true, "rows": true,
+	// Staged PSO changes (1800-1802): the entry id, the PSO's name, setting
+	// values and names, whether it weakens, and its RFC 3339 due time. None
+	// names an account (the 1802 caller is hashed above).
+	"id": true, "pso": true, "before": true, "after": true, "weaken": true, "settings": true, "due": true,
 }

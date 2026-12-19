@@ -77,7 +77,7 @@ func (s *SyncService) driftJob(ctx context.Context) error {
 	if s.NewHostReader != nil {
 		hr = s.NewHostReader
 	}
-	findings, errs := drift.Compare(ctx, want, r, hr(), false)
+	findings, errs := drift.CompareAt(ctx, now, want, r, hr(), false)
 	if ctx.Err() != nil {
 		return ctx.Err() // stopping: the next run checks again
 	}

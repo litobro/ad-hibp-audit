@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"encoding/hex"
 	"os"
 	"strings"
 	"testing"
-
-	"github.com/litobro/ad-hibp-audit/internal/state"
 	"time"
+
+	"github.com/litobro/ad-hibp-audit/internal/ad"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
+	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
 func (h *harness) cmdOut(f func([]string, *env) int, a ...string) (int, string) {
@@ -238,5 +241,50 @@ func TestHistoryAllShowsPauses(t *testing.T) {
 	}
 	if strings.Count(out, "\npause ") == 0 && !strings.Contains(out, "  pause  ") {
 		t.Fatalf("no pause row:\n%s", out)
+	}
+}
+
+// history imports adhibp-pso's results first: an applied staged change is a
+// staged_pso version, a failed one (with --all) a staged_<outcome> row.
+func TestHistoryAllShowsStagedOutcomes(t *testing.T) {
+	h, p, ent := importReady(t)
+	late := stage.Entry{ID: "s20261204T120100-cd34", Due: ent.Due, Created: h.now.Add(-72 * time.Hour), Caller: `CORP\bob`,
+		Reason: "longer history", PSOs: []stage.PSOChange{{Role: "baseline", GUID: hex.EncodeToString(p.GUID[:]), Name: p.Name, DN: p.DN,
+			Attrs: []string{"msDS-PasswordHistoryLength"}, Expected: ad.PSOSettings{History: 24}, New: ad.PSOSettings{History: 30}}}}
+	h.writeStaged(ent, late)
+	h.applied(ent, ent.Due.Add(time.Minute))
+	h.addResult(stage.Result{ID: late.ID, At: ent.Due.Add(2 * time.Minute), Outcome: "write_failed", Detail: "baseline PSO-Baseline: write failed: unwilling to perform"})
+
+	code, out := h.cmdOut(runHistory)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	rows := strings.Split(strings.TrimSpace(out), "\n")
+	var vrow string
+	for _, r := range rows {
+		if strings.Contains(r, "staged_pso") {
+			vrow = r
+		}
+	}
+	if vrow == "" || !strings.HasPrefix(vrow, "2 ") || !strings.Contains(vrow, `CORP\alice`) || !strings.Contains(vrow, "staged "+ent.ID+": longer passwords") {
+		t.Fatalf("history:\n%s", out)
+	}
+	if strings.Contains(out, "staged_write_failed") {
+		t.Fatalf("history without --all shows admin actions:\n%s", out)
+	}
+
+	code, out = h.cmdOut(runHistory, "--all")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, h.err.String())
+	}
+	var arow string
+	for _, r := range strings.Split(out, "\n") {
+		if strings.Contains(r, "staged_write_failed") {
+			arow = r
+		}
+	}
+	if arow == "" || !strings.HasPrefix(arow, "- ") || !strings.Contains(arow, `CORP\bob`) || !strings.Contains(arow, "staged "+late.ID+": longer history") ||
+		!strings.Contains(arow, ent.Due.Add(2*time.Minute).Format(time.RFC3339)) || !strings.Contains(out, "staged_pso") {
+		t.Fatalf("history --all:\n%s", out)
 	}
 }

@@ -150,10 +150,15 @@ type DC struct {
 	Replicate string `yaml:"replicate,omitempty"`
 }
 
-// Identities names the two service gMSAs.
+// DefaultPSOGMSA is the suggested name of the PSO service gMSA.
+const DefaultPSOGMSA = "gmsa-hibp-pso"
+
+// Identities names the service gMSAs. PSO is set only when staged PSO changes
+// are enabled (policies.staging).
 type Identities struct {
 	Sync  Identity `yaml:"sync"`
 	Audit Identity `yaml:"audit"`
+	PSO   Identity `yaml:"pso,omitempty"`
 }
 
 // Identity is a gMSA and the host that retrieves its password.
@@ -166,6 +171,8 @@ type Identity struct {
 type Policies struct {
 	Baseline PSO    `yaml:"baseline"`
 	Rotate   Rotate `yaml:"rotate"`
+	// Staging enables staged PSO changes (identities.pso is then required).
+	Staging bool `yaml:"staging,omitempty"`
 }
 
 // Lockout is the account lockout setting of a PSO.

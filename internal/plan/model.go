@@ -15,6 +15,7 @@ import (
 
 	"github.com/litobro/ad-hibp-audit/internal/ad"
 	"github.com/litobro/ad-hibp-audit/internal/config"
+	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
@@ -43,6 +44,7 @@ var adKinds = map[string]bool{KindGMSA: true, KindGroup: true, KindPSO: true, Ki
 const (
 	SyncService     = "adhibp-sync"
 	AuditService    = "adhibp-audit"
+	PSOService      = "adhibp-pso" // applies due staged PSO changes (policies.staging only)
 	EventSourceName = "adhibp"
 )
 
@@ -90,7 +92,7 @@ var _ Unregisterer = (*ApplyRegistry)(nil)
 
 // identity is one service gMSA.
 type identity struct {
-	Role       string // sync | audit
+	Role       string // sync | audit | pso
 	Name       string // without $
 	SAM        string // with $
 	HostSAM    string // computer account, with $
@@ -189,7 +191,26 @@ const (
 	// rightUnexpirePassword was granted on the domain head by early v2
 	// builds; Reset Password on the include OUs replaced it.
 	rightUnexpirePassword = "Unexpire-Password"
+	// rightReadPSOSettings lets the PSO gMSA read a managed PSO, and
+	// rightWritePSO+<attribute> write one of its settings
+	// (ad.StageableAttributes, policies.staging only).
+	rightReadPSOSettings = "read PSO settings"
+	rightWritePSO        = "write PSO "
 )
+
+// psoSettingAttrs are the schema GUIDs of ad.StageableAttributes: the only
+// attributes the PSO gMSA may write. Never precedence, msDS-PSOAppliesTo,
+// reversible encryption, the DACL or the owner.
+var psoSettingAttrs = map[string]ad.GUID{
+	"msDS-MinimumPasswordLength":     ad.AttrMinPwdLength,
+	"msDS-PasswordHistoryLength":     ad.AttrPwdHistoryLength,
+	"msDS-PasswordComplexityEnabled": ad.AttrPwdComplexity,
+	"msDS-MaximumPasswordAge":        ad.AttrMaxPwdAge,
+	"msDS-MinimumPasswordAge":        ad.AttrMinPwdAge,
+	"msDS-LockoutThreshold":          ad.AttrLockoutThreshold,
+	"msDS-LockoutDuration":           ad.AttrLockoutDuration,
+	"msDS-LockoutObservationWindow":  ad.AttrLockoutWindow,
+}
 
 var rightCatalog = map[string]ACESpec{
 	rightReplGetChanges:    {Right: rightReplGetChanges, Mask: ad.RightDSControlAccess, ObjectType: ad.RightReplGetChanges},
@@ -200,6 +221,23 @@ var rightCatalog = map[string]ACESpec{
 	rightReadPSO:           {Right: rightReadPSO, Mask: ad.RightGenericRead},
 	rightListPSOContainer:  {Right: rightListPSOContainer, Mask: ad.RightDSListChildren | ad.RightReadControl},
 	rightUnexpirePassword:  {Right: rightUnexpirePassword, Mask: ad.RightDSControlAccess, ObjectType: ad.MustGUID("ccc2dc7d-a6ad-4a7a-8846-c04e3cc53501")},
+	rightReadPSOSettings:   {Right: rightReadPSOSettings, Mask: ad.RightGenericRead},
+}
+
+// The write right of each stageable PSO attribute: write property on that
+// attribute alone.
+func init() {
+	if len(psoSettingAttrs) != len(ad.StageableAttributes) {
+		panic("plan: psoSettingAttrs does not match ad.StageableAttributes")
+	}
+	for _, a := range ad.StageableAttributes {
+		g, ok := psoSettingAttrs[a]
+		if !ok {
+			panic("plan: no schema GUID for " + a)
+		}
+		r := rightWritePSO + a
+		rightCatalog[r] = ACESpec{Right: r, Mask: ad.RightDSWriteProperty, ObjectType: g}
+	}
 }
 
 // grant returns the catalog right placed on a target for a trustee.
@@ -214,7 +252,10 @@ func grant(right, targetDN, targetName, trustee string) ACESpec {
 // shadow groups (sync) and the rotate group (audit), pwdLastSet write and
 // Reset Password inherited to users of each pwdLastSet target (audit), and
 // read on each managed PSO and List Contents plus Read Control on the
-// Password Settings Container (sync, for the hourly drift check). It is the one
+// Password Settings Container (sync, for the hourly drift check), and with
+// policies.staging read plus write property on each of
+// ad.StageableAttributes of each managed PSO and List Contents plus Read
+// Control on the Password Settings Container (pso), nothing else. It is the one
 // source for grant, revoke and the desired state. Group and PSO DNs are
 // those the plan found or will create.
 func WantedACEs(m *model) []ACESpec {
@@ -238,6 +279,17 @@ func WantedACEs(m *model) []ACESpec {
 		specs = append(specs, grant(rightReadPSO, p.DN, "PSO "+p.Name, sync.SAM))
 	}
 	specs = append(specs, grant(rightListPSOContainer, ad.PSOContainer(m.DomainDN), pscName, sync.SAM))
+	if m.PSO != nil {
+		for _, p := range m.psoTargets {
+			specs = append(specs, grant(rightReadPSOSettings, p.DN, "PSO "+p.Name, m.PSO.SAM))
+			for _, a := range ad.StageableAttributes {
+				specs = append(specs, grant(rightWritePSO+a, p.DN, "PSO "+p.Name, m.PSO.SAM))
+			}
+		}
+		// As for the sync gMSA: without List Contents on the container a
+		// hardened domain hides the PSOs from it.
+		specs = append(specs, grant(rightListPSOContainer, ad.PSOContainer(m.DomainDN), pscName, m.PSO.SAM))
+	}
 	return specs
 }
 
@@ -247,6 +299,7 @@ type model struct {
 	Domain      string
 	DomainDN    string
 	Identities  []identity // sync, audit
+	PSO         *identity  // the PSO gMSA with policies.staging, else nil; not in Identities
 	Groups      []string   // groups apply creates or adopts, in order
 	Shadow      []string   // shadow groups (sync writes member)
 	ScopeOnly   []string   // audit scope groups that must already exist
@@ -270,12 +323,36 @@ type model struct {
 	psoTargets []psoTarget
 }
 
+// identities returns every service gMSA: sync, audit and, with
+// policies.staging, the PSO gMSA.
+func (m *model) identities() []identity {
+	if m.PSO == nil {
+		return m.Identities
+	}
+	return append(append([]identity(nil), m.Identities...), *m.PSO)
+}
+
+// psoSAM is the PSO gMSA's sAMAccountName, "" unless policies.staging.
+func (m *model) psoSAM() string {
+	if m.PSO == nil {
+		return ""
+	}
+	return m.PSO.SAM
+}
+
 // pscName names the Password Settings Container as a grant target.
 const pscName = "Password Settings Container"
 
 // psoTarget is a managed PSO by name and DN (planned DN if the plan
 // creates it).
-type psoTarget struct{ Name, DN string }
+type psoTarget struct {
+	Name, DN string
+	// Want is what plan wants the PSO's settings to be: the config's,
+	// with staged settings not yet desired (Options.Staged) left as they
+	// are; Staged are those settings as drift rows.
+	Want   ad.PSOSettings
+	Staged []drift.StagedWant
+}
 
 func (m *model) warn(format string, a ...any) {
 	m.warnings = append(m.warnings, fmt.Sprintf(format, a...))
@@ -402,8 +479,26 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 	if strings.EqualFold(m.Identities[0].Name, m.Identities[1].Name) {
 		return nil, errors.New("plan: the sync and audit identities must be different gMSAs")
 	}
+	hosts := []string{m.Identities[0].HostSAM, m.Identities[1].HostSAM}
+	if dom.Policies.Staging {
+		c := dom.Identities.PSO
+		name := strings.TrimSuffix(c.GMSA, "$")
+		switch {
+		case name == "" || c.Host == "":
+			return nil, errors.New("plan: policies.staging needs identities.pso (gmsa and host)")
+		case len(name) > config.MaxGMSANameLen:
+			return nil, fmt.Errorf("plan: gMSA %s is longer than %d characters", name, config.MaxGMSANameLen)
+		case strings.EqualFold(name, m.Identities[0].Name) || strings.EqualFold(name, m.Identities[1].Name):
+			return nil, errors.New("plan: the pso identity must be a gMSA other than the sync and audit identities")
+		}
+		// The host alone retrieves its password: never the gMSA itself.
+		i := identity{Role: "pso", Name: name, SAM: name + "$", HostSAM: samOf(c.Host), DNSDomain: dnsDomain, ParentDN: gmsaContainer + "," + m.DomainDN}
+		i.Retrievers = []string{i.HostSAM}
+		m.PSO = &i
+		hosts = append(hosts, i.HostSAM)
+	}
 	if cn, err := host.ComputerName(); err == nil {
-		for _, h := range uniq([]string{m.Identities[0].HostSAM, m.Identities[1].HostSAM}) {
+		for _, h := range uniq(hosts) {
 			if !strings.EqualFold(cn+"$", h) {
 				m.warn("this host is %s but the config names host %s: run apply on the audit host", cn, h)
 			}
@@ -442,6 +537,9 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 		return nil, err
 	}
 	m.Paths = layout(host.Root())
+	if m.PSO != nil {
+		m.Paths = withStaging(host.Root(), m.Paths)
+	}
 	m.SeedMode = dom.Enforcement.Mode
 	if cfg.Outputs.EventLog.Enabled && cfg.Outputs.EventLog.LegacyApplicationLog {
 		m.LegacyApplicationLog = true
@@ -474,6 +572,14 @@ func buildModel(ctx context.Context, cfg *config.Config, d ad.Admin, host Host) 
 		{Name: AuditService, DisplayName: "adhibp audit", Description: "adhibp: breached-password audit (started by adhibp-sync)",
 			Command: `"` + bin + `" service audit`, Account: nb + `\` + m.Identities[1].SAM, StartType: StartDemand,
 			SDDL: auditServiceSDDL, Recovery: recovery, ResetPeriod: 24 * time.Hour},
+	}
+	if m.PSO != nil {
+		// Like the audit service: demand start, started by the sync gMSA
+		// only (the same DACL), and it ignores start arguments.
+		m.Services = append(m.Services, ServiceSpec{Name: PSOService, DisplayName: "adhibp pso",
+			Description: "adhibp: applies due staged PSO changes (started by adhibp-sync)",
+			Command:     `"` + bin + `" service pso`, Account: nb + `\` + m.PSO.SAM, StartType: StartDemand,
+			SDDL: auditServiceSDDL, Recovery: recovery, ResetPeriod: 24 * time.Hour})
 	}
 	if others, err := host.OtherServices(); err != nil {
 		m.warn("could not list other services on this host: %v", err)

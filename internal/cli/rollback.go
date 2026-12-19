@@ -136,7 +136,12 @@ func runRollback(args []string, e *env) int {
 	if err != nil {
 		return restore(err)
 	}
-	opts := plan.Options{}
+	// Staged entries still pending stay pending (design 8.2).
+	staged, err := stagedEntries(cfg, c.paths())
+	if err != nil {
+		return restore(err)
+	}
+	opts := plan.Options{Staged: staged, Now: e.now()}
 	p, err := plan.BuildWith(ctx, cfg, hash, adm, reg, host, opts)
 	if err != nil {
 		return restore(hintRegistry(err))
@@ -166,7 +171,7 @@ func runRollback(args []string, e *env) int {
 	if newID > 0 {
 		ver = strconv.FormatInt(newID, 10)
 	}
-	desErr := e.desiredAfterApply(ctx, adm, reg, host, cfg, hash, newID, recErr)
+	desErr := e.desiredAfterApply(ctx, adm, reg, host, cfg, hash, newID, recErr, opts)
 	e.adminAction("rollback", reason, "config_version", ver, "from_version", strconv.FormatInt(id, 10), "config_sha256", hash)
 	if recErr == nil && desErr != nil {
 		return 1 // reported by desiredAfterApply

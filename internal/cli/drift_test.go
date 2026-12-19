@@ -826,3 +826,21 @@ func TestDriftAdoptNamesInheritingPSO(t *testing.T) {
 		t.Fatalf("rotate min_length %d", got)
 	}
 }
+
+// A PSO setting a pending staged change sets cannot be adopted: the entry
+// is named, with the way to cancel it.
+func TestDriftAdoptRefusesStagedSetting(t *testing.T) {
+	h, p, ent := stagingInstalled(t)
+	h.host.Paths[h.root+`\adhibp.yaml`] = plan.FakePath{}
+	// The entry expects 12; the PSO drifted to 13.
+	p = h.setBase(func(s *ad.PSOSettings) { s.MinLength = 13 })
+	before := h.configBytes()
+	code, out := h.driftAdopt("", "--yes", "-m", "keep it", p.Name, "min_length")
+	want := "drift adopt: staged change " + ent.ID + " sets min_length of pso " + p.Name + ": cancel it first (adhibp stage cancel " + ent.ID + " -m <reason>), then adopt"
+	if code != 2 || !strings.Contains(h.err.String(), want) {
+		t.Fatalf("exit %d\n%s%s", code, out, h.err.String())
+	}
+	if string(h.configBytes()) != string(before) || len(h.versions()) != 1 {
+		t.Fatal("config or history changed")
+	}
+}

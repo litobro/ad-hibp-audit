@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -54,6 +55,43 @@ const (
 	desiredSDDL = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sync})"
 )
 
+// With policies.staging the PSO gMSA ({pso}) reads adhibp.yaml and
+// traverses the root, state and events, and these are added:
+//
+//   - state\pso: SYSTEM and Administrators full control; the PSO gMSA lists
+//     it, the sync gMSA traverses it (it reads due.json alone);
+//   - staged.json and pause.json: Administrators write, the PSO gMSA reads;
+//   - due.json: Administrators write, the sync gMSA reads;
+//   - results.jsonl: the PSO gMSA reads and appends (0x12019d: read plus
+//     FILE_APPEND_DATA, FILE_WRITE_EA and FILE_WRITE_ATTRIBUTES, what an
+//     O_APPEND open asks for; never FILE_WRITE_DATA), SYSTEM and
+//     Administrators read;
+//   - events\pso: the PSO gMSA writes, sync and Administrators read (as
+//     events\audit);
+//   - logs\pso: the PSO gMSA writes, Administrators read (as logs\audit).
+//
+// The PSO gMSA also traverses logs. It gets nothing else: no access to
+// snapshot.json, state\sync or anything else a sync gMSA can write. apply creates the four files with
+// valid empty contents, since the PSO gMSA cannot create files.
+const (
+	psoReadSDDL   = "(A;;FR;;;{pso})"
+	psoTravSDDL   = "(A;;0x1200a9;;;{pso})"
+	psoDirSDDL    = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;{pso})(A;;0x100020;;;{sync})"
+	psoInputSDDL  = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{pso})"
+	psoDueSDDL    = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sync})"
+	psoResultSDDL = "O:BAD:PAI(A;;FR;;;SY)(A;;FR;;;BA)(A;;0x12019d;;;{pso})"
+	psoEventsSDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{pso})(A;OICI;0x1200a9;;;{sync})(A;OICI;0x1200a9;;;BA)"
+	psoLogsSDDL   = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{pso})(A;OICI;0x1200a9;;;BA)"
+)
+
+// Templates of the staged change files' ACLs, for the CLI, which rewrites
+// them atomically ({pso} and {sync} stand for the gMSA SIDs).
+const (
+	PSOStagedSDDL = psoInputSDDL
+	PSOPauseSDDL  = psoInputSDDL
+	PSODueSDDL    = psoDueSDDL
+)
+
 // DesiredSDDL is the template of desired.json's ACL ({sync} stands for the
 // sync gMSA's SID).
 const DesiredSDDL = desiredSDDL
@@ -86,6 +124,50 @@ func layout(root string) []PathSpec {
 		{Path: j(`logs\audit`), Init: InitDir, SDDL: logsAuditSDDL, Note: "audit diagnostic log and stop-hang dumps: audit writes, Administrators read"},
 	}
 }
+
+// withStaging returns the layout l of root with the PSO gMSA's entries
+// (policies.staging): its read of adhibp.yaml, its traverse of the root,
+// state, events and logs, state\pso with its files (after state\names.key),
+// events\pso (after events\audit), logs\pso (after logs\audit), and the
+// sync's relay-pso.cursor among the state\sync service data files.
+func withStaging(root string, l []PathSpec) []PathSpec {
+	j := func(rel string) string { return root + `\` + rel }
+	var withPSO []PathSpec
+	for _, p := range l {
+		switch p.Path {
+		case root, j("state"), j("events"), j("logs"):
+			p.SDDL += psoTravSDDL
+		case j(`state\sync`):
+			p.Contents = append(slices.Clone(p.Contents), "relay-pso.cursor")
+		case j("adhibp.yaml"):
+			p.SDDL += psoReadSDDL
+			p.Note = "Administrators write, the gMSAs read"
+		}
+		withPSO = append(withPSO, p)
+		switch p.Path {
+		case j(`state\names.key`):
+			withPSO = append(withPSO,
+				PathSpec{Path: j(`state\pso`), Init: InitDir, SDDL: psoDirSDDL, Note: "staged PSO changes: the PSO gMSA lists, the sync gMSA traverses"},
+				PathSpec{Path: j(`state\pso\staged.json`), Init: InitText, Content: emptyStaged, SDDL: psoInputSDDL, Note: "staged changes: Administrators write, the PSO gMSA reads"},
+				PathSpec{Path: j(`state\pso\due.json`), Init: InitText, Content: emptyDue, SDDL: psoDueSDDL, Note: "due times: Administrators write, the sync gMSA reads"},
+				PathSpec{Path: j(`state\pso\pause.json`), Init: InitText, Content: emptyPause, SDDL: psoInputSDDL, Note: "pause: Administrators write, the PSO gMSA reads"},
+				PathSpec{Path: j(`state\pso\results.jsonl`), Init: InitText, SDDL: psoResultSDDL, Note: "results: the PSO gMSA reads and appends, Administrators read"})
+		case j(`events\audit`):
+			withPSO = append(withPSO, PathSpec{Path: j(`events\pso`), Init: InitDir, SDDL: psoEventsSDDL, Note: "PSO service writes; sync and Administrators read"})
+		case j(`logs\audit`):
+			withPSO = append(withPSO, PathSpec{Path: j(`logs\pso`), Init: InitDir, SDDL: psoLogsSDDL, Note: "PSO service diagnostic log and stop-hang dumps: PSO writes, Administrators read"})
+		}
+	}
+	return withPSO
+}
+
+// The contents apply gives a new staged.json, due.json and pause.json: no
+// entries, no due times, not paused (the formats of package stage).
+const (
+	emptyStaged = `{"version":1,"entries":[]}` + "\n"
+	emptyDue    = `{"version":1,"due":[]}` + "\n"
+	emptyPause  = `{"until":"0001-01-01T00:00:00Z"}` + "\n"
+)
 
 // CheckAdminFolder reports whether path, a folder under the host root, is
 // safe for an administrator to write into: it exists as a directory, is not

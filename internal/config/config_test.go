@@ -411,3 +411,66 @@ func TestEventLogMappingRejectsUnknownKeys(t *testing.T) {
 		}
 	}
 }
+
+const (
+	auditLine = "      audit: { gmsa: gmsa-hibp-aud,  host: PWAUDIT01$ }\n"
+	psoLine   = "      pso:   { gmsa: gmsa-hibp-pso, host: HOST$ }\n"
+)
+
+// loadStaging loads the example with policies.staging on, the pso identity
+// line (when pso is non-empty, replacing the default) and the extra edits.
+func loadStaging(t *testing.T, pso string, staging bool) (*Config, error) {
+	t.Helper()
+	src := example(t)
+	if staging {
+		src = strings.Replace(src, "    policies:\n", "    policies:\n      staging: true\n", 1)
+	}
+	src = strings.Replace(src, auditLine, auditLine+pso, 1)
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(p)
+}
+
+func TestStagingKeys(t *testing.T) {
+	c, err := loadStaging(t, psoLine, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := c.Domain()
+	if !d.Policies.Staging || d.Identities.PSO.GMSA != DefaultPSOGMSA || d.Identities.PSO.Host != "HOST$" {
+		t.Fatalf("%+v %+v", d.Policies, d.Identities.PSO)
+	}
+
+	_, err = loadStaging(t, "", true)
+	if err == nil || !strings.Contains(err.Error(), "identities.pso") {
+		t.Fatalf("staging without pso identity: %v", err)
+	}
+	for _, same := range []string{"gmsa-hibp-sync", "gmsa-hibp-aud"} {
+		_, err = loadStaging(t, strings.Replace(psoLine, "gmsa-hibp-pso", same, 1), true)
+		if err == nil || !strings.Contains(err.Error(), "must differ") {
+			t.Fatalf("pso gmsa equal to %s: %v", same, err)
+		}
+	}
+	_, err = loadStaging(t, strings.Replace(psoLine, "gmsa-hibp-pso", "gmsa-hibp-pso-xx", 1), true)
+	if err == nil || !strings.Contains(err.Error(), "limit is 15") {
+		t.Fatalf("long pso gmsa: %v", err)
+	}
+
+	// Absent is false, and a config marshalled back has neither key.
+	c, err = loadStaging(t, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Domain().Policies.Staging {
+		t.Fatal("staging defaults to true")
+	}
+	b, err := yaml.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "staging") || strings.Contains(string(b), "pso:") {
+		t.Fatalf("keys marshalled:\n%s", b)
+	}
+}

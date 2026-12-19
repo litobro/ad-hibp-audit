@@ -28,6 +28,7 @@ type Desired struct {
 	Written         time.Time `json:"written"`
 	SyncSID         string    `json:"sync_sid"`
 	AuditSID        string    `json:"audit_sid"`
+	PSOSID          string    `json:"pso_sid,omitempty"` // the PSO gMSA (policies.staging only)
 	DomainAdminsSID string    `json:"domain_admins_sid"`
 	// PSOContainer is the objectGUID of the Password Settings Container:
 	// a managed PSO the sync identity cannot find is drift only when it
@@ -59,6 +60,19 @@ type PSOWant struct {
 	Settings  ad.PSOSettings `json:"settings"`
 	Fields    []string       `json:"fields"`
 	AppliesTo []GroupRef     `json:"applies_to"`
+	// Staged are the PSO's staged changes (policies.staging): Settings
+	// holds the value before each one, and once its due time has passed
+	// the staged value is accepted too.
+	Staged []StagedWant `json:"staged,omitempty"`
+}
+
+// StagedWant is one setting of a staged PSO change: Attr is a PSOFields
+// name and Value the staged value as FormatPSOValue renders it.
+type StagedWant struct {
+	Attr  string    `json:"attr"`
+	Value string    `json:"value"`
+	Due   time.Time `json:"due"`
+	ID    string    `json:"id"`
 }
 
 // GroupRef is a group by objectGUID, with its name for display.

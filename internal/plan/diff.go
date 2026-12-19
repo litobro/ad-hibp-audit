@@ -15,6 +15,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/outputs"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 	"github.com/litobro/ad-hibp-audit/internal/syncer"
 )
@@ -34,12 +35,21 @@ type Plan struct {
 	// RevertGuards records Options.RevertGuards; apply must be given the
 	// same.
 	RevertGuards bool `json:"revert_guards,omitempty"`
+	// IncludeStaged records Options.IncludeStaged; apply must be given the
+	// same. IncludedStaged are the ids of the staged entries the plan
+	// applies now: the CLI cancels them after a successful apply.
+	IncludeStaged  bool     `json:"include_staged,omitempty"`
+	IncludedStaged []string `json:"included_staged,omitempty"`
 	// SyncGMSA and AuditGMSA (sAMAccountNames) resolve the {sync} and
 	// {audit} tokens in ACL templates.
 	SyncGMSA  string   `json:"sync_gmsa"`
 	AuditGMSA string   `json:"audit_gmsa"`
+	PSOGMSA   string   `json:"pso_gmsa,omitempty"` // {pso}, with policies.staging only
 	Changes   []Change `json:"changes"`
-	Warnings  []string `json:"warnings"`
+	// Staged are the staged PSO settings the plan leaves to adhibp-pso (or
+	// with IncludeStaged applies now), one line per setting.
+	Staged   []string `json:"staged,omitempty"`
+	Warnings []string `json:"warnings"`
 	// ExpiryWarnings count passwords that would expire at once when a PSO
 	// takes effect (design section 3). The counts move as passwords age, so
 	// apply does not compare them; they never block it.
@@ -65,6 +75,17 @@ type Options struct {
 	// Admins and remove ace. Without it they are warnings, so a normal apply
 	// never removes someone's delegation silently.
 	RevertGuards bool
+	// Staged are the entries of staged.json (policies.staging). A setting of
+	// an entry not yet due is not desired yet: plan wants the entry's
+	// expected value. Once due (until the result is imported), a live value
+	// equal to the expected or the staged one is no change.
+	Staged []stage.Entry
+	// IncludeStaged plans the config as written, staged settings included
+	// (plan/apply --include-staged).
+	IncludeStaged bool
+	// Now is the time staged entries are judged against (zero: the clock).
+	// plan and apply must be given the same entries and time.
+	Now time.Time
 	// desired (DesiredStateAdmin) lets the differ carry on past a group
 	// renamed since apply: it keeps the registry objectGUID for the config
 	// name, so drift reports the rename instead of failing.
@@ -164,8 +185,8 @@ func build(ctx context.Context, cfg *config.Config, cfgHash string, d ad.Admin, 
 		return nil, nil, err
 	}
 	return &Plan{Format: planFormat, CfgHash: cfgHash, ADFingerprint: fp, DC: d.Server(), ForceAdopt: opts.ForceAdopt, ResetLedger: opts.ResetLedger,
-		RevertGuards: opts.RevertGuards, Changes: df.changes,
-		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM,
+		RevertGuards: opts.RevertGuards, IncludeStaged: opts.IncludeStaged, IncludedStaged: df.included, Staged: df.staged, Changes: df.changes,
+		SyncGMSA: m.Identities[0].SAM, AuditGMSA: m.Identities[1].SAM, PSOGMSA: m.psoSAM(),
 		Warnings: append(m.warnings, df.warnings...), ExpiryWarnings: df.expiry}, m, nil
 }
 
@@ -177,7 +198,11 @@ func runDiffer(ctx context.Context, cfg *config.Config, d ad.Admin, reg Registry
 	if err != nil {
 		return nil, err
 	}
-	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: time.Now, sids: map[string]string{}, groupDN: m.groupDN, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
+	now := time.Now
+	if !opts.Now.IsZero() {
+		now = func() time.Time { return opts.Now }
+	}
+	df := &differ{ctx: ctx, m: m, d: d, reg: reg, host: host, opts: opts, now: now, sids: map[string]string{}, groupDN: m.groupDN, groupGUID: map[string]ad.GUID{}, pending: map[string]bool{}}
 	if err := df.run(); err != nil {
 		// df is returned with the error: after ErrLedgerReset every step
 		// has run, and DesiredStateAdmin uses what it resolved.
@@ -276,6 +301,10 @@ type differ struct {
 	now    func() time.Time
 	// targets are the objects whose DACLs revokes read (revokeTargets).
 	targets []revokeTarget
+	// staged are the staged-setting lines (Plan.Staged); included the ids
+	// of the entries an IncludeStaged plan applies now.
+	staged   []string
+	included []string
 }
 
 func (df *differ) add(c Change) { df.changes = append(df.changes, c) }
@@ -580,7 +609,7 @@ func (df *differ) kds() error {
 }
 
 func (df *differ) gmsas() error {
-	for _, id := range df.m.Identities {
+	for _, id := range df.m.identities() {
 		info, err := df.d.FindGMSA(df.ctx, id.SAM)
 		reg := df.registered(KindGMSA, id.SAM)
 		if errors.Is(err, ad.ErrNotFound) {
@@ -868,13 +897,16 @@ func (df *differ) psos() error {
 		if err != nil {
 			return err
 		}
+		// A staged max age is not applied yet: count against what is.
+		p := role.p
+		p.MaxAge = config.Duration(df.m.psoTargets[len(df.m.psoTargets)-1].Want.MaxAge)
 		var cur *ad.PSOInfo
 		for i := range all {
 			if g != (ad.GUID{}) && all[i].GUID == g {
 				cur = &all[i]
 			}
 		}
-		df.countExpiry(role.name, role.p, cur)
+		df.countExpiry(role.name, p, cur)
 		if g != (ad.GUID{}) {
 			if chosen[g] {
 				return fmt.Errorf("%w: one PSO (objectGUID %s) serves both baseline and rotate; they must be separate PSOs", ErrPrecedenceTie, g)
@@ -1043,15 +1075,19 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 		}
 	}
 	if pick == nil {
+		df.warnOrphanStaged(role, ad.GUID{})
 		dn := "CN=" + escapeRDN(p.Group) + "," + ad.PSOContainer(df.m.DomainDN)
 		df.pending[strings.ToLower(dn)] = true
-		df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: p.Group, DN: dn})
+		df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: p.Group, DN: dn, Want: want})
 		df.add(Change{Kind: "pso", Action: "create", Target: p.Group, NeedsDA: true,
 			Detail: describePSO(want) + "; applies to " + p.Group,
 			Op:     &Op{Type: opPSOCreate, Name: p.Group, ParentDN: ad.PSOContainer(df.m.DomainDN), PSO: &want, GroupDN: groupDN}})
 		return ad.GUID{}, nil
 	}
-	df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: pick.Name, DN: pick.DN})
+	df.warnOrphanStaged(role, pick.GUID)
+	var rows []drift.StagedWant
+	want, rows = df.stagedSettings(role, pick, want)
+	df.m.psoTargets = append(df.m.psoTargets, psoTarget{Name: pick.Name, DN: pick.DN, Want: want, Staged: rows})
 	if diffs := psoDiff(pick.Settings, want); len(diffs) > 0 {
 		df.add(Change{Kind: "pso", Action: "update", Target: pick.Name, NeedsDA: true, Detail: strings.Join(diffs, "; "),
 			Op: &Op{Type: opPSOUpdate, Name: pick.Name, DN: pick.DN, PSO: &want}})
@@ -1066,6 +1102,91 @@ func (df *differ) pso(role string, p config.PSO, all []ad.PSOInfo) (ad.GUID, err
 		}
 	}
 	return pick.GUID, nil
+}
+
+// stagedSettings applies the staged entries (Options.Staged) for role's
+// PSO pick to yaml, the config's settings, and returns what plan wants and
+// the staged settings as drift rows. An entry for another PSO (its
+// objectGUID differs) is left to adhibp-pso, which refuses it.
+//   - Not yet due: the setting is not desired yet; the entry's expected
+//     value is wanted.
+//   - Due (its result not imported yet): a live value equal to the
+//     expected or the staged value is wanted as it is, so plan neither
+//     applies the change early nor reverts it; any other is planned
+//     against the config.
+//   - IncludeStaged: the config is wanted as written and the entry is
+//     recorded as included (Plan.IncludedStaged).
+//
+// A config value that differs from the staged one is a warning, never a
+// change.
+func (df *differ) stagedSettings(role string, pick *ad.PSOInfo, yaml ad.PSOSettings) (ad.PSOSettings, []drift.StagedWant) {
+	guid := hex.EncodeToString(pick.GUID[:])
+	now := df.now()
+	want := yaml
+	var rows []drift.StagedWant
+	var pending []stage.Entry
+	for _, e := range df.opts.Staged {
+		for _, c := range e.PSOs {
+			if c.Role != role || !strings.EqualFold(c.GUID, guid) {
+				continue
+			}
+			due := !e.Due.After(now)
+			if !due && !df.opts.IncludeStaged {
+				pending = append(pending, stage.Entry{ID: e.ID, PSOs: []stage.PSOChange{c}})
+			}
+			if df.opts.IncludeStaged && !slices.Contains(df.included, e.ID) {
+				df.included = append(df.included, e.ID)
+			}
+			for _, attr := range c.Attrs {
+				f := stage.Field(attr)
+				line := fmt.Sprintf("staged  pso %s  %s %s → %s", pick.Name, f, drift.FormatPSOValue(f, c.Expected), drift.FormatPSOValue(f, c.New))
+				switch {
+				case df.opts.IncludeStaged:
+					df.staged = append(df.staged, fmt.Sprintf("%s included in this apply (%s)", line, e.ID))
+					continue
+				case due:
+					df.staged = append(df.staged, fmt.Sprintf("%s (%s) due, awaiting adhibp-pso", line, e.ID))
+					if stage.SameValue(attr, pick.Settings, c.Expected) || stage.SameValue(attr, pick.Settings, c.New) {
+						want = withAttr(role, attr, want, pick.Settings)
+					}
+				default:
+					df.staged = append(df.staged, fmt.Sprintf("%s for %s (%s)", line, e.Due.Local().Format("2006-01-02 15:04 MST"), e.ID))
+				}
+				if !stage.SameValue(attr, c.New, yaml) {
+					df.warn("staged change %s sets %s to %s, the config now says %s: cancel and re-stage to change it",
+						e.ID, f, drift.FormatPSOValue(f, c.New), drift.FormatPSOValue(f, yaml))
+				}
+				rows = append(rows, drift.StagedWant{Attr: f, Value: drift.FormatPSOValue(f, c.New), Due: e.Due, ID: e.ID})
+			}
+		}
+	}
+	return stage.Effective(role, want, pending), rows
+}
+
+// warnOrphanStaged warns about each staged entry for role made for another
+// PSO than the role's live one (live; zero when plan creates it): the PSO
+// was deleted and recreated, so plan ignores the entry and adhibp-pso
+// will refuse it.
+func (df *differ) warnOrphanStaged(role string, live ad.GUID) {
+	want := hex.EncodeToString(live[:])
+	for _, e := range df.opts.Staged {
+		for _, c := range e.PSOs {
+			if c.Role != role || (live != (ad.GUID{}) && strings.EqualFold(c.GUID, want)) {
+				continue
+			}
+			old := c.GUID
+			if b, err := hex.DecodeString(c.GUID); err == nil && len(b) == len(ad.GUID{}) {
+				old = ad.GUID(b).String()
+			}
+			df.warn("staged change %s was staged for PSO %s (objectGUID %s), which no longer exists: it is ignored here and adhibp-pso will refuse it as drifted; cancel it (adhibp stage cancel %s) and re-stage",
+				e.ID, c.Name, old, e.ID)
+		}
+	}
+}
+
+// withAttr returns s with the stageable attribute attr taken from src.
+func withAttr(role, attr string, s, src ad.PSOSettings) ad.PSOSettings {
+	return stage.Effective(role, s, []stage.Entry{{PSOs: []stage.PSOChange{{Role: role, Attrs: []string{attr}, Expected: src}}}})
 }
 
 // fmtDur renders a duration for display; drift uses the same formatter so
@@ -1180,24 +1301,34 @@ func (df *differ) eventChannels() error {
 	return nil
 }
 
-// resolveSDDL replaces {sync} and {audit}; ok is false if a gMSA has no SID yet.
+// resolveSDDL replaces {sync}, {audit} and {pso}; ok is false if a gMSA has
+// no SID yet (or, for {pso}, staging is off).
 func (df *differ) resolveSDDL(t string) (string, bool) {
-	return substituteSIDs(t, df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)])
+	return substituteSIDs(t, df.sids[strings.ToLower(df.m.Identities[0].SAM)], df.sids[strings.ToLower(df.m.Identities[1].SAM)], df.psoSID())
 }
 
-func substituteSIDs(t, syncSID, auditSID string) (string, bool) {
-	if (strings.Contains(t, "{sync}") && syncSID == "") || (strings.Contains(t, "{audit}") && auditSID == "") {
+// psoSID is the PSO gMSA's SID, "" if staging is off or it does not exist.
+func (df *differ) psoSID() string {
+	if df.m.PSO == nil {
+		return ""
+	}
+	return df.sids[strings.ToLower(df.m.PSO.SAM)]
+}
+
+func substituteSIDs(t, syncSID, auditSID, psoSID string) (string, bool) {
+	if (strings.Contains(t, "{sync}") && syncSID == "") || (strings.Contains(t, "{audit}") && auditSID == "") ||
+		(strings.Contains(t, "{pso}") && psoSID == "") {
 		return "", false
 	}
-	return strings.NewReplacer("{sync}", syncSID, "{audit}", auditSID).Replace(t), true
+	return strings.NewReplacer("{sync}", syncSID, "{audit}", auditSID, "{pso}", psoSID).Replace(t), true
 }
 
 // displaySDDL shows a template with account names in place of the tokens.
 func (df *differ) displaySDDL(t string) string {
-	return strings.NewReplacer("{sync}", "<"+df.m.Identities[0].SAM+">", "{audit}", "<"+df.m.Identities[1].SAM+">").Replace(t)
+	return strings.NewReplacer("{sync}", "<"+df.m.Identities[0].SAM+">", "{audit}", "<"+df.m.Identities[1].SAM+">", "{pso}", "<"+df.m.psoSAM()+">").Replace(t)
 }
 
-var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes", InitNone: "file"}
+var initText = map[Init]string{InitDir: "folder", InitRandom32: "32 random bytes", InitNone: "file", InitText: "file"}
 
 // paths plans every managed folder and file. A missing path is created
 // with its descriptor in one step. An existing one must not be a reparse
@@ -1371,7 +1502,7 @@ func (df *differ) database(p PathSpec, folderForced bool) error {
 }
 
 func (df *differ) logonRights() error {
-	for _, id := range df.m.Identities {
+	for _, id := range df.m.identities() {
 		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
 			ok, err := df.host.HasLogonRight(sid)
 			if err != nil {
@@ -1388,8 +1519,13 @@ func (df *differ) logonRights() error {
 	if err != nil {
 		df.warn("could not tell whether a GPO defines Log on as a service: %v", err)
 	} else if gpo {
+		var sams []string
+		for _, id := range df.m.identities() {
+			sams = append(sams, id.SAM)
+		}
+		last := len(sams) - 1
 		df.warn("a GPO defines Log on as a service on this host and replaces local grants at the next refresh: add %s and %s to that GPO",
-			df.m.Identities[0].SAM, df.m.Identities[1].SAM)
+			strings.Join(sams[:last], ", "), sams[last])
 	}
 	return nil
 }
@@ -1431,6 +1567,25 @@ func (df *differ) services() error {
 		}
 		if len(diffs) > 0 {
 			df.add(Change{Kind: "service", Action: "update", Target: s.Name, Detail: strings.Join(diffs, "; "), Op: &Op{Type: opService, Service: &spec}})
+		}
+	}
+	if df.m.PSO == nil {
+		// Staging was turned off (or identities.pso removed): plan revokes
+		// the PSO gMSA's ACEs, but removing a service is left to the
+		// administrator, as uninstall leaves every removal.
+		cur, exists, err := df.host.Service(PSOService)
+		if err != nil {
+			return fmt.Errorf("plan: service %s: %w", PSOService, err)
+		}
+		if exists {
+			acct := cur.Account
+			if acct == "" {
+				acct = "its gMSA"
+			}
+			root := df.host.Root()
+			df.warn("service %s is installed but policies.staging is off (or identities.pso is removed): stop and delete it by hand (sc.exe stop %s, sc.exe delete %s), "+
+				"then remove by hand, if nothing else uses them, the \"log on as a service\" right of %s, %s itself and the folders %s, %s and %s (adhibp uninstall --plan lists them)",
+				PSOService, PSOService, PSOService, acct, acct, root+`\state\pso`, root+`\events\pso`, root+`\logs\pso`)
 		}
 	}
 	return nil
@@ -1559,7 +1714,8 @@ func revokeTargets(ctx context.Context, m *model, reg []state.Object, d ad.Admin
 
 // revokes plans, after the grants:
 //   - a revoke ace change for every explicit allow ACE on a revoke target
-//     whose trustee is the sync or audit gMSA and which is not exactly a
+//     whose trustee is an adhibp gMSA (sync, audit, pso, or one apply.db
+//     records that the config no longer names) and which is not exactly a
 //     WantedACEs entry for that target. Because the gMSAs are adhibp's,
 //     every such ACE is treated as adhibp's, recorded or not. Grants run
 //     first, so a broader ACE is replaced, never lost: the exact one is
@@ -1585,10 +1741,37 @@ func (df *differ) revokes() error {
 			Op:     &Op{Type: opForgetACE, Name: o.Name}})
 	}
 	sams := map[string]string{} // upper SID → sAMAccountName
-	for _, id := range df.m.Identities {
+	for _, id := range df.m.identities() {
 		if sid := df.sids[strings.ToLower(id.SAM)]; sid != "" {
 			sams[strings.ToUpper(sid)] = id.SAM
 		}
+	}
+	// A gMSA apply created that the config no longer names (the PSO gMSA
+	// once policies.staging is turned off) is still adhibp's: its ACEs are
+	// revoked like any other the config does not call for. It must still be
+	// the object apply created (same objectGUID), never a later account
+	// with its name. An adopted gMSA existed before apply and may hold
+	// delegations of its own, so its ACEs are left alone, with a warning.
+	for _, o := range df.objs {
+		if o.Kind != KindGMSA || slices.ContainsFunc(df.m.identities(), func(id identity) bool { return strings.EqualFold(id.SAM, o.Name) }) {
+			continue
+		}
+		if o.Adopted {
+			df.warn("adopted gMSA %s is no longer named by the config: adhibp does not revoke its ACEs (it existed before apply); remove what adhibp granted it by hand", o.Name)
+			continue
+		}
+		info, err := df.d.FindGMSA(df.ctx, o.Name)
+		if errors.Is(err, ad.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("plan: find registered gMSA %s: %w", o.Name, err)
+		}
+		if info.GUID != o.GUID {
+			df.warn("registered gMSA %s (objectGUID %s) is gone and its name now belongs to objectGUID %s: its ACEs are not revoked", o.Name, o.GUID, info.GUID)
+			continue
+		}
+		sams[strings.ToUpper(info.SID)] = o.Name
 	}
 	if len(sams) == 0 {
 		return nil
@@ -1746,7 +1929,7 @@ func (df *differ) guards() error {
 			continue
 		}
 		for _, e := range sd.DACL.ACEs {
-			hole, shown := drift.GuardHole(e, syncSID, auditSID, da)
+			hole, shown := drift.GuardHole(e, syncSID, auditSID, df.psoSID(), da)
 			if !hole {
 				continue
 			}

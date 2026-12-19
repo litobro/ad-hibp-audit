@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/litobro/ad-hibp-audit/internal/config"
 	"github.com/litobro/ad-hibp-audit/internal/drift"
 	"github.com/litobro/ad-hibp-audit/internal/plan"
+	"github.com/litobro/ad-hibp-audit/internal/stage"
 	"github.com/litobro/ad-hibp-audit/internal/state"
 )
 
@@ -65,6 +67,16 @@ type driftSource struct {
 	cfg    *config.Config
 	host   plan.Host
 	adm    ad.Admin
+	// staged are the staged PSO changes (policies.staging) and now the
+	// time they are judged against: a staged setting is not desired yet.
+	staged []stage.Entry
+	now    time.Time
+}
+
+// opts returns plan options with the staged entries and time.
+func (s *driftSource) opts(o plan.Options) plan.Options {
+	o.Staged, o.Now = s.staged, s.now
+	return o
 }
 
 // openLatest loads the latest applied version (never the file on disk) and
@@ -85,6 +97,10 @@ func (e *env) openLatest(ctx context.Context, c *common) (*driftSource, error) {
 	if err != nil {
 		return nil, fmt.Errorf("version %d does not validate with this build: %w", latest.ID, err)
 	}
+	staged, err := stagedEntries(cfg, c.paths())
+	if err != nil {
+		return nil, err
+	}
 	host, err := e.newHost(c.root)
 	if err != nil {
 		return nil, err
@@ -93,14 +109,14 @@ func (e *env) openLatest(ctx context.Context, c *common) (*driftSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &driftSource{reg: reg, latest: latest, cfg: cfg, host: host, adm: adm}, nil
+	return &driftSource{reg: reg, latest: latest, cfg: cfg, host: host, adm: adm, staged: staged, now: e.now()}, nil
 }
 
 // desired is the state the latest version describes, built even when
 // managed objects are missing or renamed; what cannot be derived comes back
 // as check errors.
 func (s *driftSource) desired(ctx context.Context) (drift.Desired, []drift.CheckError, error) {
-	want, cerrs, err := plan.DesiredStateAdmin(ctx, s.cfg, s.adm, s.reg, s.host, s.latest.ID, s.latest.SHA256)
+	want, cerrs, err := plan.DesiredStateAdmin(ctx, s.cfg, s.adm, s.reg, s.host, s.latest.ID, s.latest.SHA256, s.opts(plan.Options{}))
 	if err != nil {
 		return drift.Desired{}, nil, hintRegistry(err)
 	}
@@ -330,7 +346,7 @@ func (e *env) driftRevert(c *common, yes bool) int {
 	}
 	defer src.adm.Close()
 	v := src.latest
-	opts := plan.Options{RevertGuards: true}
+	opts := src.opts(plan.Options{RevertGuards: true})
 	p, err := plan.BuildWith(ctx, src.cfg, v.SHA256, src.adm, src.reg, src.host, opts)
 	if err != nil {
 		return e.finish(cmd, hintRegistry(err))
@@ -380,7 +396,7 @@ func (e *env) driftRevert(c *common, yes bool) int {
 	if newID > 0 {
 		ver = strconv.FormatInt(newID, 10)
 	}
-	desErr := e.desiredAfterApply(ctx, src.adm, src.reg, src.host, src.cfg, v.SHA256, newID, recErr)
+	desErr := e.desiredAfterApply(ctx, src.adm, src.reg, src.host, src.cfg, v.SHA256, newID, recErr, opts)
 	e.adminAction("drift_revert", reason, "config_version", ver, "from_version", from, "config_sha256", v.SHA256)
 	if recErr != nil {
 		return e.finish(cmd, recErr)
@@ -579,6 +595,29 @@ func adoptValue(attr string, s ad.PSOSettings) any {
 	return nil
 }
 
+// adoptStagedConflict refuses to adopt a PSO setting that a pending staged
+// change sets (on that PSO, or on the rotate PSO when the baseline setting
+// is inherited): the staged change would then overwrite the adopted value
+// at its due time, or the adopted value make it drift.
+func adoptStagedConflict(items []adoptItem, staged []stage.Entry) error {
+	for _, it := range items {
+		g := hex.EncodeToString(it.guid[:])
+		for _, en := range staged {
+			for _, pc := range en.PSOs {
+				if !strings.EqualFold(pc.GUID, g) && !(it.inherited && pc.Role == "rotate") {
+					continue
+				}
+				for _, a := range pc.Attrs {
+					if stage.Field(a) == it.attr {
+						return usagef("drift adopt: staged change %s sets %s of pso %s: cancel it first (adhibp stage cancel %s -m <reason>), then adopt", en.ID, it.attr, pc.Name, en.ID)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // adoptItem is one finding chosen for adoption.
 type adoptItem struct {
 	label     string // "<object> <attribute>"
@@ -731,6 +770,9 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	if err != nil {
 		return e.finish(cmd, err)
 	}
+	if err := adoptStagedConflict(items, src.staged); err != nil {
+		return e.finish(cmd, err)
+	}
 	for _, l := range left {
 		fmt.Fprintf(e.out, "not adopted: %s\n", l)
 	}
@@ -773,7 +815,8 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 
 	// The plan is built from the config in memory; adhibp.yaml and its .bak
 	// are written only once the changes are confirmed.
-	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, plan.Options{})
+	opts := src.opts(plan.Options{})
+	p, err := plan.BuildWith(ctx, cfg, hash, src.adm, src.reg, src.host, opts)
 	if err != nil {
 		return e.finish(cmd, hintRegistry(err))
 	}
@@ -814,7 +857,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 		return e.finish(cmd, cause)
 	}
 	from := strconv.FormatInt(v.ID, 10)
-	if err := plan.ApplyWith(ctx, p, cfg, hash, src.adm, src.reg, src.host, plan.Options{}); err != nil {
+	if err := plan.ApplyWith(ctx, p, cfg, hash, src.adm, src.reg, src.host, opts); err != nil {
 		if !errors.As(err, new(*plan.ExecError)) {
 			return restore(hintRegistry(err))
 		}
@@ -829,7 +872,7 @@ func (e *env) driftAdopt(c *common, args []string, yes, discard bool) int {
 	if newID > 0 {
 		ver = strconv.FormatInt(newID, 10)
 	}
-	desErr := e.desiredAfterApply(ctx, src.adm, src.reg, src.host, cfg, hash, newID, recErr)
+	desErr := e.desiredAfterApply(ctx, src.adm, src.reg, src.host, cfg, hash, newID, recErr, opts)
 	e.adminAction("drift_adopt", reason, "config_version", ver, "from_version", from, "config_sha256", hash, "adopted", strings.Join(attrs, ","))
 	if recErr != nil {
 		return e.finish(cmd, recErr)

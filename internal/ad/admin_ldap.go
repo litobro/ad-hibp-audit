@@ -209,6 +209,31 @@ func (d *ldapDir) UpdatePSO(ctx context.Context, dn string, s PSOSettings) error
 	return mapErr(d.conn.Modify(req))
 }
 
+// psoSettingsModify builds one Modify with a replace per named attribute,
+// encoded as PSOAttributes does.
+func psoSettingsModify(dn string, s PSOSettings, attrs []string) (*ldap.ModifyRequest, error) {
+	if err := checkStageable(attrs); err != nil {
+		return nil, err
+	}
+	req := ldap.NewModifyRequest(dn, nil)
+	enc := PSOAttributes(s)
+	for _, n := range attrs {
+		req.Replace(n, []string{enc[n]})
+	}
+	return req, nil
+}
+
+func (d *ldapDir) UpdatePSOSettings(ctx context.Context, dn string, s PSOSettings, attrs []string) error {
+	req, err := psoSettingsModify(dn, s, attrs)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return mapErr(d.conn.Modify(req))
+}
+
 func (d *ldapDir) LinkPSO(ctx context.Context, psoDN, groupDN string) error {
 	req := ldap.NewModifyRequest(psoDN, nil)
 	req.Add("msDS-PSOAppliesTo", []string{groupDN})

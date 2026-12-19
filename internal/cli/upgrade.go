@@ -47,9 +47,16 @@ listing the config versions and ledger changes that are lost; the state it
 replaces is kept in admin\rollback-<installed version>\.`
 
 // serviceNames are the services upgrade stops, in stop order: sync first, so
-// it cannot start an audit while upgrade waits for or stops one.
-func serviceNames() []string {
-	return []string{service.SyncServiceName, service.AuditServiceName}
+// it cannot start an audit (or adhibp-pso) while upgrade waits for or stops
+// one; adhibp-pso (policies.staging) last, when it exists. adhibp-pso is
+// demand-start: upgrade never starts it again, the sync starts it when a
+// staged change is due.
+func (e *env) serviceNames() []string {
+	names := []string{service.SyncServiceName, service.AuditServiceName}
+	if _, err := e.svc.State(service.PSOServiceName); !errors.Is(err, errNoService) {
+		names = append(names, service.PSOServiceName)
+	}
+	return names
 }
 
 const (
@@ -365,7 +372,7 @@ func (u *upgrade) rollBack(ctx context.Context, files []snapFile, cause error) i
 	e := u.e
 	fmt.Fprintf(e.errOut, "upgrade failed: %v\nrolling back to %s\n", cause, u.from)
 	var problems []string
-	for _, name := range serviceNames() {
+	for _, name := range e.serviceNames() {
 		if err := e.svc.Stop(ctx, name); err != nil {
 			problems = append(problems, fmt.Sprintf("stop %s: %v", name, err))
 		}
@@ -441,7 +448,7 @@ func (u *upgrade) rolledBack(detail string, exeBack bool) int {
 // as it is.
 func (u *upgrade) stopServices(ctx, work context.Context, now bool) (stopped []string, err error) {
 	e := u.e
-	for _, name := range serviceNames() {
+	for _, name := range e.serviceNames() {
 		if name == service.AuditServiceName && !now {
 			if err := u.waitAudit(ctx); err != nil {
 				return stopped, err
@@ -451,7 +458,7 @@ func (u *upgrade) stopServices(ctx, work context.Context, now bool) (stopped []s
 		if err != nil {
 			return stopped, failed("stop_failed", fmt.Errorf("query %s: %w", name, err))
 		}
-		if st != "stopped" {
+		if st != "stopped" && name != service.PSOServiceName { // demand-start: never started again
 			stopped = append(stopped, name)
 		}
 		// Stop is sent even to a stopped service: it is a no-op then.
@@ -1131,7 +1138,7 @@ func (u *upgrade) undoRollback(ctx context.Context, cause error, swapped, restor
 	var problems []string
 	rb := exchangeTemp(u.installed)
 	if swapped {
-		for _, name := range serviceNames() {
+		for _, name := range e.serviceNames() {
 			if err := e.svc.Stop(ctx, name); err != nil {
 				problems = append(problems, fmt.Sprintf("stop %s: %v", name, err))
 			}

@@ -243,6 +243,33 @@ function Set-AdhibpService([string]$Name, [string]$DisplayName, [string]$Descrip
 }
 `
 
+// psoSddlLine resolves {pso}; EmitPS1 adds it to Resolve-AdhibpSddl, after
+// auditSddlLine, only for a plan with policies.staging, so a plan without it
+// gives the same script as before.
+const (
+	auditSddlLine = "    if ($s.Contains('{audit}')) { $s = $s.Replace('{audit}', (Get-AdhibpSid $AuditGmsa)) }\n"
+	psoSddlLine   = "    if ($s.Contains('{pso}')) { $s = $s.Replace('{pso}', (Get-AdhibpSid $PsoGmsa)) }\n"
+)
+
+// ps1StagingHelpers create the staged PSO change files (policies.staging
+// only). Their contents hold newlines, so they are passed as base64 bytes.
+const ps1StagingHelpers = `
+# Creates a new file holding the given bytes, with its ACL set at creation.
+function Write-AdhibpTextFile([string]$Path, [string]$B64, [string]$Sddl) {
+    $b = [System.Convert]::FromBase64String($B64)
+    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::CreateNew, [System.Security.AccessControl.FileSystemRights]::Write,
+        [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, (New-AdhibpSecurity $false $Sddl))
+    try { $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+}
+
+# A missing file is created with its contents and ACL in one step; an
+# existing one keeps its contents and gets the ACL, as Set-AdhibpPath does.
+function Set-AdhibpTextPath([string]$Path, [string]$B64, [string]$Sddl, [bool]$ForceAdopt) {
+    if (-not (Test-Path -LiteralPath $Path)) { Write-AdhibpTextFile $Path $B64 $Sddl; return }
+    Set-AdhibpPath -Path $Path -Init 'none' -Sddl $Sddl -Regenerate $false -ForceAdopt $ForceAdopt
+}
+`
+
 // EmitPS1 writes a PowerShell script that makes the plan's changes. Each
 // step checks for the object or setting first, so the script is
 // idempotent. Values from the config or the directory are embedded as
@@ -259,8 +286,18 @@ func EmitPS1(p *Plan, w io.Writer) error {
 	e.WriteString(ps1Header)
 	fmt.Fprintf(e, "# Config sha256 %s\n", p.CfgHash)
 	// The helpers define D, so every (D '...') value comes after them.
-	e.WriteString(ps1Helpers)
+	helpers := ps1Helpers
+	if p.PSOGMSA != "" {
+		if strings.Count(helpers, auditSddlLine) != 1 {
+			return errors.New("plan: internal error: Resolve-AdhibpSddl not found")
+		}
+		helpers = strings.Replace(helpers, auditSddlLine, auditSddlLine+psoSddlLine, 1) + ps1StagingHelpers
+	}
+	e.WriteString(helpers)
 	fmt.Fprintf(e, "\n$SyncGmsa = %s\n$AuditGmsa = %s\n", e.v(p.SyncGMSA), e.v(p.AuditGMSA))
+	if p.PSOGMSA != "" {
+		fmt.Fprintf(e, "$PsoGmsa = %s\n", e.v(p.PSOGMSA))
+	}
 	order := ps1Order(p.Changes)
 	seen := 0
 	for _, i := range order {
@@ -530,6 +567,11 @@ func (e *emitter) op(op *Op) error {
 		log, src := psq(op.Name), psq(outputs.SourceOf(op.Name))
 		fmt.Fprintf(e, "if (-not ([System.Diagnostics.EventLog]::Exists(%s) -and [System.Diagnostics.EventLog]::SourceExists(%s))) {\n    New-EventLog -LogName %s -Source %s\n}\nLimit-EventLog -LogName %s -MaximumSize 20MB\n", log, src, log, src, log)
 	case opPath:
+		if op.Path.Init == InitText {
+			fmt.Fprintf(e, "Set-AdhibpTextPath -Path %s -B64 %s -Sddl %s -ForceAdopt %s\n",
+				e.v(op.Path.Path), psq(base64.StdEncoding.EncodeToString([]byte(op.Path.Content))), e.v(op.Path.SDDL), psBool(op.ForceAdopt))
+			break
+		}
 		fmt.Fprintf(e, "Set-AdhibpPath -Path %s -Init %s -Sddl %s -Regenerate %s -ForceAdopt %s\n",
 			e.v(op.Path.Path), psq(string(op.Path.Init)), e.v(op.Path.SDDL), psBool(op.Regenerate), psBool(op.ForceAdopt))
 	case opInitDB:
